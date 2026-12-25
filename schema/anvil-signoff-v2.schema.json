@@ -1,0 +1,68 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://blood-sim.local/schema/anvil-signoff-v2.schema.json",
+  "title": "Anvil sign-off pack v2",
+  "type": "object",
+  "required": [
+    "schema", "product", "version", "contract", "run_id", "id", "verdict",
+    "approval_mode", "plan_hash", "spec_sha256", "geometry_sha256",
+    "mesh_sha256", "recipe_sha256", "units_basis", "mesh_units", "target",
+    "dimension", "element_order", "output_format", "sizing", "gmsh_version",
+    "gmsh_policy", "physical_groups", "element_counts", "metrics",
+    "checks_total", "checks_passed", "failed_checks", "caveats",
+    "limitations", "determinism", "artifacts", "evidence_hash"
+  ],
+  "properties": {
+    "schema": { "const": "anvil.signoff.v2" },
+    "product": { "const": "anvil" },
+    "version": { "type": "string" },
+    "contract": { "const": "anvil-contract-v2" },
+    "run_id": { "type": "string" },
+    "id": { "type": "string" },
+    "verdict": { "const": "verified" },
+    "approval_mode": { "enum": ["auto", "explicit"] },
+    "plan_hash": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+    "spec_sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+    "geometry_sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+    "mesh_sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+    "recipe_sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+    "units_basis": { "type": "string" },
+    "mesh_units": { "enum": ["m", "mm"] },
+    "target": { "type": "string" },
+    "dimension": { "type": "integer" },
+    "element_order": { "type": "integer" },
+    "output_format": { "type": "string" },
+    "sizing": { "type": "object" },
+    "gmsh_version": { "type": "string" },
+    "gmsh_policy": { "type": "string" },
+    "physical_groups": { "type": "array" },
+    "element_counts": { "type": "object" },
+    "metrics": { "type": "object" },
+    "checks_total": { "type": "integer", "minimum": 0 },
+    "checks_passed": { "type": "integer", "minimum": 0 },
+    "failed_checks": { "type": "array", "items": { "type": "string" } },
+    "caveats": { "type": "array", "items": { "type": "string" } },
+    "limitations": { "type": "array", "items": { "type": "string" } },
+    "determinism": {
+      "type": "object",
+      "required": ["threads_used", "deterministic_mesh_hash"],
+      "properties": {
+        "threads_used": { "type": "integer" },
+        "deterministic_mesh_hash": { "type": "boolean" }
+      }
+    },
+    "artifacts": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["path", "sha256", "size"],
+        "properties": {
+          "path": { "type": "string" },
+          "sha256": { "type": "string" },
+          "size": { "type": "integer" }
+        }
+      }
+    },
+    "evidence_hash": { "type": "string", "pattern": "^[0-9a-f]{64}$" }
+  }
+}

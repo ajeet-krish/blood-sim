@@ -1,0 +1,47 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://blood-sim.local/schema/anvil-plan-v2.schema.json",
+  "title": "Anvil plan v2",
+  "type": "object",
+  "required": [
+    "schema", "id", "target", "dimension", "element_order", "output_format",
+    "geometry_sha256", "spec_sha256", "gmsh_version", "plan_hash",
+    "approval", "approval_reasons", "confirmations_needed", "assumptions",
+    "units_basis", "sizing", "estimated_elements", "quality_gates",
+    "resources", "target_out", "out_explicit", "overwrite", "policy"
+  ],
+  "properties": {
+    "schema": { "const": "anvil.plan.v2" },
+    "id": { "type": "string" },
+    "target": { "type": "string" },
+    "dimension": { "type": "integer", "enum": [2, 3] },
+    "element_order": { "type": "integer", "enum": [1, 2] },
+    "output_format": { "type": "string" },
+    "geometry_sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+    "spec_sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+    "gmsh_version": { "type": "string" },
+    "plan_hash": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+    "approval": { "enum": ["auto", "confirm", "blocked"] },
+    "approval_reasons": { "type": "array", "items": { "type": "string" } },
+    "confirmations_needed": { "type": "array" },
+    "assumptions": { "type": "array" },
+    "units_basis": { "type": "string" },
+    "sizing": { "type": "object" },
+    "estimated_elements": { "type": "integer", "minimum": 0 },
+    "quality_gates": { "type": "object" },
+    "resources": {
+      "type": "object",
+      "required": ["profile", "timeout_s", "threads"],
+      "properties": {
+        "profile": { "const": "balanced" },
+        "timeout_s": { "type": "integer" },
+        "threads": { "type": "integer" }
+      }
+    },
+    "target_out": { "type": "string" },
+    "out_explicit": { "type": "boolean" },
+    "overwrite": { "type": "boolean" },
+    "policy": { "type": "string" },
+    "next": { "type": "object" }
+  }
+}

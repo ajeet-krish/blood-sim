@@ -1,0 +1,128 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://blood-sim.local/schema/anvil-inspect-v2.schema.json",
+  "title": "Anvil geometry inspection v2",
+  "type": "object",
+  "required": [
+    "schema", "file", "format", "bytes", "sha256",
+    "units_inferred", "units_basis", "units_confidence",
+    "bbox_min", "bbox_max", "bbox_volume",
+    "solid_volume", "free_volume", "volume_count", "volumes",
+    "curve_count", "curves", "surface_count", "surfaces",
+    "physical_groups", "assumptions", "confirmations_needed"
+  ],
+  "properties": {
+    "schema": { "const": "anvil.inspect.geometry.v2" },
+    "file": { "type": "string" },
+    "format": { "enum": ["step", "brep", "iges", "msh41"] },
+    "bytes": { "type": "integer", "minimum": 0 },
+    "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+    "units_inferred": { "type": "string" },
+    "units_basis": { "type": "string" },
+    "units_confidence": { "enum": ["declared", "default"] },
+    "bbox_min": { "type": "array", "minItems": 3, "maxItems": 3, "items": { "type": "number" } },
+    "bbox_max": { "type": "array", "minItems": 3, "maxItems": 3, "items": { "type": "number" } },
+    "bbox_volume": { "type": "number", "minimum": 0 },
+    "solid_volume": { "type": ["number", "null"] },
+    "free_volume": { "type": ["number", "null"] },
+    "volume_count": { "type": "integer", "minimum": 0 },
+    "volumes": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["entity_id", "volume", "centroid", "bbox_min", "bbox_max"],
+        "properties": {
+          "entity_id": { "type": "integer" },
+          "volume": { "type": "number" },
+          "centroid": { "type": "array", "minItems": 3, "maxItems": 3, "items": { "type": "number" } },
+          "bbox_min": { "type": "array", "minItems": 3, "maxItems": 3, "items": { "type": "number" } },
+          "bbox_max": { "type": "array", "minItems": 3, "maxItems": 3, "items": { "type": "number" } }
+        }
+      }
+    },
+    "curve_count": { "type": "integer", "minimum": 0 },
+    "curves": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["entity_id", "length", "centroid", "bbox_min", "bbox_max"],
+        "properties": {
+          "entity_id": { "type": "integer" },
+          "length": { "type": "number" },
+          "centroid": { "type": "array", "minItems": 3, "maxItems": 3, "items": { "type": "number" } },
+          "bbox_min": { "type": "array", "minItems": 3, "maxItems": 3, "items": { "type": "number" } },
+          "bbox_max": { "type": "array", "minItems": 3, "maxItems": 3, "items": { "type": "number" } }
+        }
+      }
+    },
+    "surface_count": { "type": "integer", "minimum": 0 },
+    "surfaces": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["entity_id", "triangles", "area", "centroid", "avg_normal", "bbox_min", "bbox_max"],
+        "properties": {
+          "entity_id": { "type": "integer" },
+          "triangles": { "type": "integer", "minimum": 0 },
+          "area": { "type": "number", "minimum": 0 },
+          "centroid": { "type": "array", "minItems": 3, "maxItems": 3, "items": { "type": "number" } },
+          "avg_normal": { "type": "array", "minItems": 3, "maxItems": 3, "items": { "type": "number" } },
+          "bbox_min": { "type": "array", "minItems": 3, "maxItems": 3, "items": { "type": "number" } },
+          "bbox_max": { "type": "array", "minItems": 3, "maxItems": 3, "items": { "type": "number" } }
+        }
+      }
+    },
+    "physical_groups": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["name", "dim", "kind", "elements", "nodes"],
+        "properties": {
+          "name": { "type": "string" },
+          "dim": { "type": "integer" },
+          "kind": { "type": "string" },
+          "elements": { "type": "integer", "minimum": 0 },
+          "nodes": { "type": "integer", "minimum": 0 }
+        }
+      }
+    },
+    "mesh": {
+      "type": ["object", "null"],
+      "required": ["nodes", "elements", "domain_elements", "boundary_elements", "element_types"],
+      "properties": {
+        "nodes": { "type": "integer", "minimum": 0 },
+        "elements": { "type": "integer", "minimum": 0 },
+        "domain_elements": { "type": "integer", "minimum": 0 },
+        "boundary_elements": { "type": "integer", "minimum": 0 },
+        "element_types": { "type": "object" }
+      }
+    },
+    "assumptions": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["id", "field", "value", "basis"],
+        "properties": {
+          "id": { "type": "string" },
+          "field": { "type": "string" },
+          "value": { "type": "string" },
+          "basis": { "type": "string" }
+        }
+      }
+    },
+    "confirmations_needed": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["id", "severity", "field", "message", "resolution"],
+        "properties": {
+          "id": { "type": "string" },
+          "severity": { "enum": ["blocking", "advisory"] },
+          "field": { "type": "string" },
+          "message": { "type": "string" },
+          "resolution": { "type": "string" }
+        }
+      }
+    }
+  }
+}

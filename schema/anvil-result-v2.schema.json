@@ -1,0 +1,109 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://blood-sim.local/schema/anvil-result-v2.schema.json",
+  "title": "Anvil result v2",
+  "type": "object",
+  "required": [
+    "schema", "run_id", "id", "verdict", "approval", "plan_hash",
+    "spec_sha256", "geometry_sha256", "mesh_sha256", "recipe_sha256",
+    "target", "dimension", "element_order", "output_format",
+    "units", "units_basis", "scale_to_si", "sizing", "gmsh",
+    "num_nodes", "domain_elements", "boundary_elements", "num_elements",
+    "element_types", "physical_groups", "metrics", "checks",
+    "failed_checks", "quality_gates", "artifacts", "explanation",
+    "limitations", "caveats", "evidence_hash", "starter_case"
+  ],
+  "properties": {
+    "schema": { "const": "anvil.result.v2" },
+    "run_id": { "type": "string" },
+    "id": { "type": "string" },
+    "verdict": { "enum": ["verified", "failed"] },
+    "approval": {
+      "type": "object",
+      "required": ["mode", "plan_hash"],
+      "properties": {
+        "mode": { "enum": ["auto", "explicit"] },
+        "plan_hash": { "type": "string", "pattern": "^[0-9a-f]{64}$" }
+      }
+    },
+    "plan_hash": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+    "spec_sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+    "geometry_sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+    "mesh_sha256": { "type": "string" },
+    "recipe_sha256": { "type": "string" },
+    "target": { "type": "string" },
+    "dimension": { "type": "integer" },
+    "element_order": { "type": "integer" },
+    "output_format": { "type": "string" },
+    "units": { "enum": ["m", "mm"] },
+    "units_basis": { "type": "string" },
+    "scale_to_si": { "type": "boolean" },
+    "geometry_units_inferred": { "type": "string" },
+    "geometry_units_basis": { "type": "string" },
+    "sizing": { "type": "object" },
+    "gmsh": {
+      "type": "object",
+      "required": ["version", "policy"],
+      "properties": {
+        "version": { "type": "string" },
+        "policy": { "type": "string" }
+      }
+    },
+    "num_nodes": { "type": "integer", "minimum": 0 },
+    "domain_elements": { "type": "integer", "minimum": 0 },
+    "boundary_elements": { "type": "integer", "minimum": 0 },
+    "num_elements": { "type": "integer", "minimum": 0 },
+    "element_types": { "type": "object", "additionalProperties": { "type": "integer" } },
+    "physical_groups": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["name", "dim", "elements"],
+        "properties": {
+          "name": { "type": "string" },
+          "dim": { "type": "integer" },
+          "elements": { "type": "integer", "minimum": 0 }
+        }
+      }
+    },
+    "metrics": { "type": "object", "additionalProperties": { "type": "number" } },
+    "checks": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["id", "mandatory", "status", "value", "limit", "comparison", "unit", "detail", "override"],
+        "properties": {
+          "id": { "type": "string" },
+          "mandatory": { "const": true },
+          "status": { "enum": ["pass", "fail"] },
+          "value": { "type": "number" },
+          "limit": { "type": "number" },
+          "comparison": { "enum": ["le", "ge", "eq_true"] },
+          "unit": { "type": "string" },
+          "detail": { "type": "string" },
+          "override": { "type": "boolean" }
+        }
+      }
+    },
+    "failed_checks": { "type": "array", "items": { "type": "string" } },
+    "quality_gates": { "type": "object" },
+    "artifacts": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["path", "media_type", "size", "sha256"],
+        "properties": {
+          "path": { "type": "string" },
+          "media_type": { "type": "string" },
+          "size": { "type": "integer" },
+          "sha256": { "type": "string" }
+        }
+      }
+    },
+    "explanation": { "type": "object" },
+    "limitations": { "type": "array", "items": { "type": "string" } },
+    "caveats": { "type": "array", "items": { "type": "string" } },
+    "evidence_hash": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+    "starter_case": { "type": ["string", "null"] }
+  }
+}
