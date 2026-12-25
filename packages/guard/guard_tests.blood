@@ -1,0 +1,93 @@
+namespace guard
+
+test "test_safe_laptop_budget_16gb_apple_silicon" {
+    let host = HostCapabilities {
+        total_ram_mb: 16384u64,
+        avail_ram_mb: 12000u64,
+        cpu_cores: 8u64,
+        unified_memory: true,
+        gpu_vram_mb: 16384u64,
+    }
+    let b = safe_laptop_budget(host)
+    assert b.os_headroom_ram_mb >= 4096u64
+    assert b.max_total_sim_ram_mb <= 8192u64
+    assert b.max_single_job_ram_mb <= 5734u64
+    assert b.max_total_sim_threads <= 4u64
+    assert b.max_single_job_threads <= 3u64
+    assert b.gpu_batch_ms_cap == 50u64
+    assert b.lower_priority
+}
+
+test "test_workstation_budget_and_rss_watchdog" {
+    let host = HostCapabilities {
+        total_ram_mb: 131072u64,
+        avail_ram_mb: 120000u64,
+        cpu_cores: 32u64,
+        unified_memory: false,
+        gpu_vram_mb: 24576u64,
+    }
+    let b = workstation_budget(host)
+    assert b.os_headroom_ram_mb >= 8192u64
+    assert b.max_total_sim_ram_mb <= 104857u64
+    assert b.max_total_sim_threads == 27u64
+    assert b.max_gpu_vram_mb == 19660u64
+    assert b.gpu_batch_ms_cap == 250u64
+    assert !b.lower_priority
+    assert check_rss_watchdog(4000u64, 5000u64)
+    assert !check_rss_watchdog(5001u64, 5000u64)
+}
+
+test "test_multi_sim_lease_arbitration_and_stale_pruning" {
+    let host = HostCapabilities {
+        total_ram_mb: 16384u64,
+        avail_ram_mb: 12000u64,
+        cpu_cores: 8u64,
+        unified_memory: true,
+        gpu_vram_mb: 16384u64,
+    }
+    let b = safe_laptop_budget(host)
+    provide { std.sys.MemFs } {
+        let lp = "guard_leases.json"
+        let alive2: [u64; 2] = [101u64, 102u64]
+        let e1 = LeaseEntry { pid: 101u64, solver: "crucible".clone(), job_id: "j1".clone(), ram_mb: 3000u64, threads: 8u64, gpu_vram_mb: 500u64, started_ms: 1000u64 }
+        let d1 = match acquire_lease_file(lp, b, move e1, true, alive2) {
+            .Ok(d) => d,
+            .Err(_) => { assert false; return }
+        }
+        assert d1.allowed
+        assert d1.granted_threads == 3u64
+        assert d1.active_jobs == 1u64
+
+        let e2 = LeaseEntry { pid: 102u64, solver: "bloodcfd".clone(), job_id: "j2".clone(), ram_mb: 3000u64, threads: 4u64, gpu_vram_mb: 500u64, started_ms: 1001u64 }
+        let d2 = match acquire_lease_file(lp, b, move e2, true, alive2) {
+            .Ok(d) => d,
+            .Err(_) => { assert false; return }
+        }
+        assert d2.allowed
+        assert d2.granted_threads == 1u64
+        assert d2.active_jobs == 2u64
+
+        // Sim 3 must fail closed: RAM/threads exhausted.
+        let alive3: [u64; 3] = [101u64, 102u64, 103u64]
+        let e3 = LeaseEntry { pid: 103u64, solver: "anvil".clone(), job_id: "j3".clone(), ram_mb: 3000u64, threads: 2u64, gpu_vram_mb: 0u64, started_ms: 1002u64 }
+        let d3 = match acquire_lease_file(lp, b, move e3, true, alive3) {
+            .Ok(d) => d,
+            .Err(_) => { assert false; return }
+        }
+        assert !d3.allowed
+        assert d3.code == "resource_budget_exceeded"
+
+        // If PID 101 died, pruning stale lease lets Sim 3 acquire cleanly.
+        let alive_after_crash: [u64; 2] = [102u64, 103u64]
+        let e3b = LeaseEntry { pid: 103u64, solver: "anvil".clone(), job_id: "j3".clone(), ram_mb: 3000u64, threads: 2u64, gpu_vram_mb: 0u64, started_ms: 1003u64 }
+        let d3b = match acquire_lease_file(lp, b, move e3b, true, alive_after_crash) {
+            .Ok(d) => d,
+            .Err(_) => { assert false; return }
+        }
+        assert d3b.allowed
+        assert d3b.granted_threads == 2u64
+
+        assert release_lease_file(lp, 102u64, "j2") is .Ok(())
+        assert release_lease_file(lp, 103u64, "j3") is .Ok(())
+    }
+}

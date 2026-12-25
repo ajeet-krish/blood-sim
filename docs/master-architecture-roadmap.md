@@ -63,6 +63,7 @@ remain read-only baselines for parity checking and V&V cross-validation.
 | D-08 | Agent Contract & DX | Keep strict `sim-contract-v2` (fail-closed exit `8`, `plan_hash` approval, compact JSON <= 2 KB, sign-off packs, MCP stdio, V&V packs, GCI) plus a first-class Blood/Python Study SDK and unified multiphysics pipeline driver | Preserves trust and reproducibility for autonomous engineering agents while making parametric sweeps and coupled studies ergonomic. |
 | D-09 | Toolchain Policy | Deliberately pin Blood releases (starting at `0.0.22` in `workspace.blood`); isolate compiler/stdlib workarounds in small adapter modules; upgrade only on full suite + V&V + benchmark gates | Balances stability on a pre-alpha compiler against steady adoption of future Blood SIMD, allocator, and FFI improvements. |
 | D-10 | Delivery Sequencing | Drive implementation order from real flagship projects: (1) cold plate + QDD actuator + humanoid hand, (2) motorsport rear wing, (3) rocket thrust chamber, (4) full Blood-native CAD kernel, SDK, and workstation scale | Front-loads the shared HPC spine and highest-reuse multiphysics blocks before specialized GPU LBM, composites, and compressible shock-capturing. |
+| D-11 | System & Device Safety Guardrails | Shared `packages/guard` budget & multi-simulation lease manager (`LaptopSafe` vs `Workstation` profiles) with OS RAM headroom, CPU thread caps, unified-memory GPU accounting, Metal/Vulkan batch time caps (`50 ms` on laptop), and RSS watchdog | Prevents single or concurrent simulations from exhausting RAM, CPU, or GPU memory and freezing the laptop while browsing or coding; fails closed before allocation. |
 
 ## 3. Target Workspace and Shared Package Architecture
 
@@ -80,6 +81,8 @@ blood-sim/
                              physical sets, quality gates, MSH 4.1/2.2/SU2/VTU, BVH
     exchange/                native in-memory and on-disk fsi-cht-exchange-v2
                              conservative surface/volume mapper (BVH + k-NN/RBF/mortar)
+    guard/                   system/device safety guardrails: LaptopSafe & Workstation
+                             budgets, cross-process lease store, RSS & GPU batch caps
     gpu/                     thin C-FFI seam: Metal (macOS) + Vulkan Compute (Linux),
                              buffer lifecycle, shader dispatch, CPU fallback
     vv/                      benchmark harness, ASME V&V 20 GCI, negative tests,

@@ -1,0 +1,335 @@
+namespace guard
+
+// System and device safety guardrails for single and concurrent simulations.
+// Protects OS/interactive headroom (RAM, CPU cores, unified/discrete GPU VRAM,
+// and GPU dispatch duration) and fails closed before heavy allocation.
+
+@derive(std.Json, Show, Eq, Copy)
+pub enum HostProfile { LaptopSafe, Workstation, Custom }
+
+@derive(std.Json, Show, Copy)
+pub struct HostCapabilities {
+    pub total_ram_mb: u64
+    pub avail_ram_mb: u64
+    pub cpu_cores: u64
+    pub unified_memory: bool
+    pub gpu_vram_mb: u64
+}
+
+@derive(std.Json, Show, Copy)
+pub struct DeviceBudget {
+    pub profile: HostProfile
+    pub os_headroom_ram_mb: u64
+    pub max_total_sim_ram_mb: u64
+    pub max_single_job_ram_mb: u64
+    pub max_total_sim_threads: u64
+    pub max_single_job_threads: u64
+    pub max_gpu_vram_mb: u64
+    pub gpu_batch_ms_cap: u64
+    pub lower_priority: bool
+}
+
+@derive(std.Json, Show)
+pub struct LeaseEntry {
+    pub pid: u64
+    pub solver: str
+    pub job_id: str
+    pub ram_mb: u64
+    pub threads: u64
+    pub gpu_vram_mb: u64
+    pub started_ms: u64
+}
+
+@derive(std.Json, Show)
+pub struct LeaseStore {
+    pub schema: str
+    pub leases: Vec<LeaseEntry>
+}
+
+@derive(std.Json, Show)
+pub struct LeaseDecision {
+    pub allowed: bool
+    pub granted_threads: u64
+    pub remaining_ram_mb: u64
+    pub remaining_threads: u64
+    pub remaining_gpu_mb: u64
+    pub active_jobs: u64
+    pub code: str
+    pub reason: str
+}
+
+fn u64_max(a: u64, b: u64) -> u64 { if a > b { a } else { b } }
+fn u64_min(a: u64, b: u64) -> u64 { if a < b { a } else { b } }
+
+// Conservative laptop budget leaving >= 50% CPU and >= max(4 GB, 30%) RAM
+// free for OS, browser, and IDE, plus 50 ms GPU batch caps to avoid UI freezes.
+pub fn safe_laptop_budget(host: HostCapabilities) -> DeviceBudget {
+    let pct30 = (host.total_ram_mb * 30u64) / 100u64
+    let os_headroom = u64_max(4096u64, pct30)
+    let headroom_cap = if host.total_ram_mb > os_headroom { host.total_ram_mb - os_headroom } else { 0u64 }
+    let pct50 = (host.total_ram_mb * 50u64) / 100u64
+    let max_total_ram = u64_min(headroom_cap, pct50)
+    let pct35 = (host.total_ram_mb * 35u64) / 100u64
+    let max_single_ram = u64_min(max_total_ram, pct35)
+
+    let cores = u64_max(1u64, host.cpu_cores)
+    let max_total_threads = u64_max(1u64, cores / 2u64)
+    let max_single_threads = u64_max(1u64, u64_min(max_total_threads, (cores * 3u64) / 8u64))
+
+    let max_gpu = if host.unified_memory {
+        u64_min(max_single_ram / 2u64, (host.total_ram_mb * 25u64) / 100u64)
+    } else {
+        (host.gpu_vram_mb * 60u64) / 100u64
+    }
+
+    DeviceBudget {
+        profile: .LaptopSafe,
+        os_headroom_ram_mb: os_headroom,
+        max_total_sim_ram_mb: max_total_ram,
+        max_single_job_ram_mb: max_single_ram,
+        max_total_sim_threads: max_total_threads,
+        max_single_job_threads: max_single_threads,
+        max_gpu_vram_mb: max_gpu,
+        gpu_batch_ms_cap: 50u64,
+        lower_priority: true,
+    }
+}
+
+// Workstation / GPU server budget keeping >= max(8 GB, 15%) OS headroom.
+pub fn workstation_budget(host: HostCapabilities) -> DeviceBudget {
+    let pct15 = (host.total_ram_mb * 15u64) / 100u64
+    let os_headroom = u64_max(8192u64, pct15)
+    let headroom_cap = if host.total_ram_mb > os_headroom { host.total_ram_mb - os_headroom } else { 0u64 }
+    let pct80 = (host.total_ram_mb * 80u64) / 100u64
+    let max_total_ram = u64_min(headroom_cap, pct80)
+    let max_single_ram = max_total_ram
+
+    let cores = u64_max(1u64, host.cpu_cores)
+    let max_total_threads = u64_max(1u64, (cores * 85u64) / 100u64)
+    let max_single_threads = max_total_threads
+
+    let max_gpu = if host.unified_memory {
+        u64_min(max_single_ram / 2u64, (host.total_ram_mb * 50u64) / 100u64)
+    } else {
+        (host.gpu_vram_mb * 80u64) / 100u64
+    }
+
+    DeviceBudget {
+        profile: .Workstation,
+        os_headroom_ram_mb: os_headroom,
+        max_total_sim_ram_mb: max_total_ram,
+        max_single_job_ram_mb: max_single_ram,
+        max_total_sim_threads: max_total_threads,
+        max_single_job_threads: max_single_threads,
+        max_gpu_vram_mb: max_gpu,
+        gpu_batch_ms_cap: 250u64,
+        lower_priority: false,
+    }
+}
+
+// Evaluate whether a new simulation request fits inside remaining device budgets.
+// On unified_memory hosts, ram_mb + gpu_vram_mb are charged against the shared RAM pool.
+pub fn evaluate_lease(
+    budget: DeviceBudget,
+    active: [LeaseEntry],
+    req_ram_mb: u64,
+    req_threads: u64,
+    req_gpu_mb: u64,
+    unified_memory: bool,
+) -> LeaseDecision {
+    let used_ram: u64 = 0
+    let used_threads: u64 = 0
+    let used_gpu: u64 = 0
+    for i in 0..active.len() {
+        let e = active[i]
+        used_ram += e.ram_mb + (if unified_memory { e.gpu_vram_mb } else { 0u64 })
+        used_threads += e.threads
+        used_gpu += e.gpu_vram_mb
+    }
+    let rem_ram = if budget.max_total_sim_ram_mb > used_ram { budget.max_total_sim_ram_mb - used_ram } else { 0u64 }
+    let rem_threads = if budget.max_total_sim_threads > used_threads { budget.max_total_sim_threads - used_threads } else { 0u64 }
+    let rem_gpu = if budget.max_gpu_vram_mb > used_gpu { budget.max_gpu_vram_mb - used_gpu } else { 0u64 }
+
+    let eff_req_ram = req_ram_mb + (if unified_memory { req_gpu_mb } else { 0u64 })
+    if eff_req_ram > budget.max_single_job_ram_mb {
+        return LeaseDecision {
+            allowed: false,
+            granted_threads: 0u64,
+            remaining_ram_mb: rem_ram,
+            remaining_threads: rem_threads,
+            remaining_gpu_mb: rem_gpu,
+            active_jobs: active.len(),
+            code: "resource_budget_exceeded".clone(),
+            reason: "requested memory (${eff_req_ram} MB) exceeds single-job cap (${budget.max_single_job_ram_mb} MB)".clone(),
+        }
+    }
+    if eff_req_ram > rem_ram {
+        return LeaseDecision {
+            allowed: false,
+            granted_threads: 0u64,
+            remaining_ram_mb: rem_ram,
+            remaining_threads: rem_threads,
+            remaining_gpu_mb: rem_gpu,
+            active_jobs: active.len(),
+            code: "resource_budget_exceeded".clone(),
+            reason: "requested memory (${eff_req_ram} MB) exceeds remaining concurrent RAM budget (${rem_ram} MB)".clone(),
+        }
+    }
+    if req_gpu_mb > rem_gpu {
+        return LeaseDecision {
+            allowed: false,
+            granted_threads: 0u64,
+            remaining_ram_mb: rem_ram,
+            remaining_threads: rem_threads,
+            remaining_gpu_mb: rem_gpu,
+            active_jobs: active.len(),
+            code: "resource_budget_exceeded".clone(),
+            reason: "requested GPU memory (${req_gpu_mb} MB) exceeds remaining GPU budget (${rem_gpu} MB)".clone(),
+        }
+    }
+    if rem_threads == 0u64 {
+        return LeaseDecision {
+            allowed: false,
+            granted_threads: 0u64,
+            remaining_ram_mb: rem_ram,
+            remaining_threads: 0u64,
+            remaining_gpu_mb: rem_gpu,
+            active_jobs: active.len(),
+            code: "resource_budget_exceeded".clone(),
+            reason: "no CPU thread budget remaining while ${active.len()} job(s) are active".clone(),
+        }
+    }
+
+    let want_t = u64_max(1u64, req_threads)
+    let granted_t = u64_min(want_t, u64_min(budget.max_single_job_threads, rem_threads))
+    LeaseDecision {
+        allowed: true,
+        granted_threads: granted_t,
+        remaining_ram_mb: rem_ram - eff_req_ram,
+        remaining_threads: rem_threads - granted_t,
+        remaining_gpu_mb: rem_gpu - req_gpu_mb,
+        active_jobs: active.len() + 1u64,
+        code: "ok".clone(),
+        reason: "within device safety budget".clone(),
+    }
+}
+
+// Iteration-boundary RSS watchdog check before swap/OOM.
+pub fn check_rss_watchdog(current_rss_mb: u64, job_limit_mb: u64) -> bool {
+    current_rss_mb <= job_limit_mb
+}
+
+fn pid_is_alive(pid: u64, alive_pids: [u64]) -> bool {
+    if alive_pids.len() == 0 { return true }
+    for i in 0..alive_pids.len() {
+        if alive_pids[i] == pid { return true }
+    }
+    false
+}
+
+fn load_store(lease_path: str) -> Result<LeaseStore, str> needs { std.sys.Fs } {
+    let exists = try {
+        std.sys.Fs.exists(lease_path)?
+    } catch {
+        std.sys.IoError { .. } => return .Err("failed to stat lease file".clone()),
+    }
+    if !exists {
+        return .Ok(LeaseStore { schema: "blood-sim.guard-lease.v1".clone(), leases: Vec.new<LeaseEntry>() })
+    }
+    let text = try {
+        std.sys.Fs.read_text(lease_path)?
+    } catch {
+        std.sys.IoError { .. } => return .Err("failed to read lease file".clone()),
+        std.Malformed { .. } => return .Err("malformed UTF-8 in lease file".clone()),
+    }
+    if text.trim().is_empty() {
+        return .Ok(LeaseStore { schema: "blood-sim.guard-lease.v1".clone(), leases: Vec.new<LeaseEntry>() })
+    }
+    try {
+        .Ok(std.json.decode<LeaseStore>(text)?)
+    } catch {
+        std.json.Bad { .. } => .Err("corrupt lease store JSON".clone()),
+    }
+}
+
+fn save_store(lease_path: str, store: LeaseStore) -> Result<(), str> needs { std.sys.Fs } {
+    let json = std.json.encode(store)
+    let bytes = std.bytes.of_str(json)
+    let v = Vec.with_capacity<u8>(bytes.len())
+    for i in 0..bytes.len() { v.push(bytes[i]) }
+    try {
+        std.sys.Fs.write(lease_path, v)?
+        .Ok(())
+    } catch {
+        std.sys.IoError { .. } => .Err("failed to write lease file".clone()),
+    }
+}
+
+pub fn acquire_lease_file(
+    lease_path: str,
+    budget: DeviceBudget,
+    move entry: LeaseEntry,
+    unified_memory: bool,
+    alive_pids: [u64],
+) -> Result<LeaseDecision, str> needs { std.sys.Fs } {
+    let store = match load_store(lease_path) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(e),
+    }
+    let active = Vec.new<LeaseEntry>()
+    for i in 0..store.leases.len() {
+        let le = store.leases[i]
+        if pid_is_alive(le.pid, alive_pids) {
+            active.push(LeaseEntry {
+                pid: le.pid,
+                solver: le.solver.clone(),
+                job_id: le.job_id.clone(),
+                ram_mb: le.ram_mb,
+                threads: le.threads,
+                gpu_vram_mb: le.gpu_vram_mb,
+                started_ms: le.started_ms,
+            })
+        }
+    }
+    let dec = evaluate_lease(budget, active.view_of(), entry.ram_mb, entry.threads, entry.gpu_vram_mb, unified_memory)
+    if dec.allowed {
+        active.push(LeaseEntry {
+            pid: entry.pid,
+            solver: entry.solver.clone(),
+            job_id: entry.job_id.clone(),
+            ram_mb: entry.ram_mb,
+            threads: dec.granted_threads,
+            gpu_vram_mb: entry.gpu_vram_mb,
+            started_ms: entry.started_ms,
+        })
+        let next_store = LeaseStore { schema: "blood-sim.guard-lease.v1".clone(), leases: active }
+        match save_store(lease_path, next_store) {
+            .Ok(()) => {}
+            .Err(e) => return .Err(e),
+        }
+    }
+    .Ok(dec)
+}
+
+pub fn release_lease_file(lease_path: str, pid: u64, job_id: str) -> Result<(), str> needs { std.sys.Fs } {
+    let store = match load_store(lease_path) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(e),
+    }
+    let kept = Vec.new<LeaseEntry>()
+    for i in 0..store.leases.len() {
+        let le = store.leases[i]
+        if !(le.pid == pid && le.job_id == job_id) {
+            kept.push(LeaseEntry {
+                pid: le.pid,
+                solver: le.solver.clone(),
+                job_id: le.job_id.clone(),
+                ram_mb: le.ram_mb,
+                threads: le.threads,
+                gpu_vram_mb: le.gpu_vram_mb,
+                started_ms: le.started_ms,
+            })
+        }
+    }
+    save_store(lease_path, LeaseStore { schema: "blood-sim.guard-lease.v1".clone(), leases: kept })
+}
