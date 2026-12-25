@@ -100,4 +100,15 @@ test "test_probe_host_capabilities_and_safe_budget" {
     assert b.os_headroom_ram_mb >= 4096u64
     assert b.max_total_sim_threads <= host.cpu_cores
     assert b.gpu_batch_ms_cap == 50u64
+
+    let (ok_under, _) = check_rss_watchdog_msg(b, b.max_single_job_ram_mb)
+    assert ok_under
+    let (ok_over, msg_over) = check_rss_watchdog_msg(b, b.max_single_job_ram_mb + 1u64)
+    assert !ok_over
+    assert msg_over.len() > 0
+
+    let pid = provide { std.sys.SystemProcess } { current_pid() }
+    assert pid > 1u64
+    let rss = provide { std.sys.SystemProcess } { probe_current_rss_mb() }
+    assert rss is .Some(_)
 }

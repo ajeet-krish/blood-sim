@@ -55,7 +55,7 @@ fn fs_exists(path: str) -> bool needs { std.sys.Fs } {
     r
 }
 
-pub fn dispatch(args: Vec<str>) -> (str, u8) needs { std.sys.Fs, std.sys.Stdio } {
+pub fn dispatch(args: Vec<str>) -> (str, u8) needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } {
     let ps = parse_args(args)
     let res = route(ps)
     match res {
@@ -71,7 +71,45 @@ fn err_envelope(move e: CliError) -> str {
 pub struct Parsed { pub verb: str, pub pos: Vec<str>, pub opts: Map<str, str>, pub flags: Map<str, bool> }
 
 fn is_value_flag(name: str) -> bool {
-    name == "approve" || name == "out" || name == "section" || name == "threads" || name == "memory-mb" || name == "timeout-s" || name == "mesh" || name == "crucible-path" || name == "run-dir"
+    name == "approve" || name == "out" || name == "section" || name == "threads" || name == "memory-mb" || name == "timeout-s" || name == "mesh" || name == "crucible-path" || name == "run-dir" || name == "profile" || name == "lease-file"
+}
+
+fn guard_host() -> guard.HostCapabilities needs { std.sys.Process } {
+    guard.probe_host_capabilities()
+}
+
+fn guard_pid() -> u64 needs { std.sys.Process } {
+    guard.current_pid()
+}
+
+fn guard_rss_mb() -> Option<u64> needs { std.sys.Process } {
+    guard.probe_current_rss_mb()
+}
+
+fn guard_lease_path(ps: Parsed) -> str {
+    get_opt(ps, "lease-file") ?? "/tmp/blood_sim_guard_leases.json".clone()
+}
+
+fn guard_budget_for(ps: Parsed, host: guard.HostCapabilities) -> Result<(guard.DeviceBudget, str), CliError> {
+    let prof = get_opt(ps, "profile") ?? "laptop_safe".clone()
+    if prof == "laptop_safe" {
+        return .Ok((guard.safe_laptop_budget(host), prof))
+    }
+    if prof == "workstation" {
+        return .Ok((guard.workstation_budget(host), prof))
+    }
+    .Err(bad_err("usage_error".clone(), "unknown guard profile '${prof}'".clone(), .Some("--profile".clone()), .Some("use laptop_safe or workstation".clone()), 2))
+}
+
+fn load_active_leases(lease_path: str) -> Vec<guard.LeaseEntry> needs { std.sys.Fs } {
+    if !fs_exists(lease_path.clone()) { return Vec.new<guard.LeaseEntry>() }
+    let raw = match fs_read_text(lease_path) {
+        .Ok(t) => t,
+        .Err(_) => return Vec.new<guard.LeaseEntry>(),
+    }
+    if raw.trim().len() == 0 { return Vec.new<guard.LeaseEntry>() }
+    let st = try { std.json.decode<guard.LeaseStore>(raw)? } catch { _ => return Vec.new<guard.LeaseEntry>() }
+    st.leases
 }
 
 fn parse_args(args: Vec<str>) -> Parsed {
@@ -111,7 +149,7 @@ fn get_opt(ps: Parsed, name: str) -> Option<str> {
     ps.opts.lookup(name).clone()
 }
 
-fn route(ps: Parsed) -> Result<str, CliError> needs { std.sys.Fs, std.sys.Stdio } {
+fn route(ps: Parsed) -> Result<str, CliError> needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } {
     let verb = ps.verb
     if verb == "version" { return handle_version() }
     if verb == "capabilities" { return handle_capabilities(ps) }
@@ -182,15 +220,27 @@ fn handle_capabilities(ps: Parsed) -> Result<str, CliError> {
 }
 
 @derive(std.Json)
-struct DoctorOut { pub schema: str, pub product: str, pub version: str, pub default_profile: str, pub default_threads: u64, pub default_memory_mb: u64, pub default_timeout_s: u64, pub backends: Vec<str>, pub toolchain: str }
+struct DoctorOut {
+    pub schema: str, pub product: str, pub version: str, pub default_profile: str,
+    pub default_threads: u64, pub default_memory_mb: u64, pub default_timeout_s: u64,
+    pub guard_profile: str, pub host_ram_mb: u64, pub host_cpu_cores: u64,
+    pub os_headroom_ram_mb: u64, pub max_total_sim_ram_mb: u64, pub max_single_job_ram_mb: u64,
+    pub max_total_sim_threads: u64, pub max_single_job_threads: u64, pub gpu_batch_ms_cap: u64,
+    pub backends: Vec<str>, pub toolchain: str,
+}
 
-fn handle_doctor() -> Result<str, CliError> {
-    let b = Vec.with_capacity<str>(1)
-    b.push("pure_blood".clone())
+fn handle_doctor() -> Result<str, CliError> needs { std.sys.Process } {
+    let host = guard_host()
+    let b = guard.safe_laptop_budget(host)
+    let bk = Vec.with_capacity<str>(1)
+    bk.push("pure_blood".clone())
     let d = DoctorOut {
         schema: "crucible.doctor.v2".clone(), product: "crucible".clone(), version: "0.2.0".clone(),
-        default_profile: "balanced".clone(), default_threads: 4, default_memory_mb: 4096, default_timeout_s: 600,
-        backends: b, toolchain: "blood 0.0.22".clone(),
+        default_profile: "laptop_safe".clone(), default_threads: b.max_single_job_threads, default_memory_mb: b.max_single_job_ram_mb, default_timeout_s: 600,
+        guard_profile: "laptop_safe".clone(), host_ram_mb: host.total_ram_mb, host_cpu_cores: host.cpu_cores,
+        os_headroom_ram_mb: b.os_headroom_ram_mb, max_total_sim_ram_mb: b.max_total_sim_ram_mb, max_single_job_ram_mb: b.max_single_job_ram_mb,
+        max_total_sim_threads: b.max_total_sim_threads, max_single_job_threads: b.max_single_job_threads, gpu_batch_ms_cap: b.gpu_batch_ms_cap,
+        backends: bk, toolchain: "blood 0.0.22".clone(),
     }
     .Ok(std.json.encode(d))
 }
@@ -374,6 +424,7 @@ struct PlanOut {
     pub approval: str, pub approval_reasons: Vec<str>, pub confirmations_needed: Vec<ConfirmOut>,
     pub assumptions: Vec<str>, pub units_basis: str, pub n_nodes: u64, pub n_elements: u64, pub domain_elements: u64,
     pub n_dof: u64, pub estimated_memory_mb: u64, pub resources: ResourceOut, pub outputs: OutputOut,
+    pub guard_profile: str, pub guard_allowed: bool, pub guard_granted_threads: u64, pub guard_reason: str,
     pub solver_policy: str, pub target_out: str, pub out_explicit: bool,
 }
 
@@ -400,9 +451,9 @@ fn apply_resource_flags(ps: Parsed, mut c: crucible.case.Case) -> Result<(), Cli
 fn estimate_memory_mb(c: crucible.case.Case, m: mesh.Mesh) -> u64 {
     let dom = domain_count(c, m)
     let ndof = if c.kind is .StaticLinear { m.nodes.len() * c.ndim } else { m.nodes.len() }
-    let trip_bytes = dom * 900u64 * 24u64
-    let vec_bytes = ndof * 90u64
-    (trip_bytes + vec_bytes) / (1024u64 * 1024u64) + 8u64
+    let bytes_per_dof: u64 = if c.kind is .StaticLinear && c.ndim == 3 { 2560u64 } else { 1536u64 }
+    let csr_bytes = ndof * bytes_per_dof + dom * 64u64
+    csr_bytes / (1024u64 * 1024u64) + 8u64
 }
 
 fn balanced_reasons(c: crucible.case.Case, est_mem: u64, out_dir: str, out_exists: bool, overwrite: bool, force: bool) -> Vec<str> {
@@ -416,7 +467,7 @@ fn balanced_reasons(c: crucible.case.Case, est_mem: u64, out_dir: str, out_exist
     reasons
 }
 
-fn build_plan(ld: Loaded, ps: Parsed, out_dir: str, out_explicit: bool, plan_hash_value: str, ccjson: str, approval: str, reasons: Vec<str>, est_mem: u64) -> PlanOut {
+fn build_plan(ld: Loaded, ps: Parsed, out_dir: str, out_explicit: bool, plan_hash_value: str, ccjson: str, approval: str, reasons: Vec<str>, est_mem: u64, guard_profile: str, guard_dec: guard.LeaseDecision) -> PlanOut {
     let c = ld.case
     let mim = if c.outputs.display_si { "si".clone() } else { "mm_t_s".clone() }
     let ndof = if c.kind is .StaticLinear { ld.mesh.nodes.len() * c.ndim } else { ld.mesh.nodes.len() }
@@ -428,20 +479,23 @@ fn build_plan(ld: Loaded, ps: Parsed, out_dir: str, out_explicit: bool, plan_has
         n_dof: ndof, estimated_memory_mb: est_mem,
         resources: ResourceOut { profile: c.resources.profile.clone(), threads: c.resources.threads, memory_mb: c.resources.memory_mb, timeout_s: c.resources.timeout_s },
         outputs: OutputOut { vtu: c.outputs.vtu, report: c.outputs.report, plots: c.outputs.plots, display_units: mim },
+        guard_profile: guard_profile.clone(), guard_allowed: guard_dec.allowed, guard_granted_threads: guard_dec.granted_threads, guard_reason: guard_dec.reason.clone(),
         solver_policy: "pure_blood|sparse_ldlt<=4000|pcg_ic0_amg_jacobi|tol=1e-10|max_iter=4000".clone(),
         target_out: out_dir.clone(), out_explicit,
     }
 }
 
-fn handle_plan(ps: Parsed) -> Result<str, CliError> needs { std.sys.Fs } {
+fn handle_plan(ps: Parsed) -> Result<str, CliError> needs { std.sys.Fs, std.sys.Process } {
     if ps.pos.len() < 1 { return .Err(bad_err("usage_error".clone(), "plan requires a case path".clone(), .Some("usage".clone()), .Some("crucible plan case.json".clone()), 2)) }
     let ld = load_json_case(ps.pos[0].clone())?
     plan_loaded(ps, mut ld)
 }
 
-fn plan_loaded(ps: Parsed, mut ld: Loaded) -> Result<str, CliError> needs { std.sys.Fs } {
+fn plan_loaded(ps: Parsed, mut ld: Loaded) -> Result<str, CliError> needs { std.sys.Fs, std.sys.Process } {
     apply_resource_flags(ps, mut ld.case)?
     if has_flag(ps, "no-vtu") { ld.case.outputs.vtu = false }
+    let host = guard_host()
+    let (budget, gprof) = guard_budget_for(ps, host)?
     let overwrite = has_flag(ps, "overwrite")
     let force = has_flag(ps, "force-budget")
     let out_opt = get_opt(ps, "out")
@@ -452,6 +506,8 @@ fn plan_loaded(ps: Parsed, mut ld: Loaded) -> Result<str, CliError> needs { std.
     let out_dir = match out_opt { .Some(o) => o.clone(), .None => join_path(ld.case_dir.clone(), "runs/${ld.case.name}-${ph[0..12]}") }
     let out_exists = fs_exists(out_dir.clone())
     let est = estimate_memory_mb(ld.case, ld.mesh)
+    let active = load_active_leases(guard_lease_path(ps))
+    let gdec = guard.evaluate_lease(budget, active.view_of(), est, ld.case.resources.threads, 0u64, host.unified_memory)
     let mut_app = "auto".clone()
     let mut_reasons = Vec.new<str>()
     if ld.case.confirmations.len() > 0 {
@@ -459,6 +515,9 @@ fn plan_loaded(ps: Parsed, mut ld: Loaded) -> Result<str, CliError> needs { std.
         mut_reasons.push("unresolved_confirmations".clone())
     } else {
         mut_reasons = balanced_reasons(ld.case, est, out_dir.clone(), out_exists, overwrite, force)
+        if !gdec.allowed {
+            mut_reasons.push("guard_budget_exceeded".clone())
+        }
         if out_exists && !overwrite {
             let rj = join_path(out_dir.clone(), "result.json")
             if fs_exists(rj) {
@@ -469,7 +528,7 @@ fn plan_loaded(ps: Parsed, mut ld: Loaded) -> Result<str, CliError> needs { std.
         }
         if mut_reasons.len() > 0 { mut_app = "confirm".clone() }
     }
-    let plan = build_plan(ld, ps, out_dir, out_explicit, ph, cc, mut_app, mut_reasons, est)
+    let plan = build_plan(ld, ps, out_dir, out_explicit, ph, cc, mut_app, mut_reasons, est, gprof, gdec)
     .Ok(std.json.encode(plan))
 }
 
@@ -522,13 +581,13 @@ fn default_out_dir(ld: Loaded, ph: str, out_opt: Option<str>) -> str {
     match out_opt { .Some(o) => o.clone(), .None => join_path(ld.case_dir.clone(), "runs/${ld.case.name}-${ph[0..12]}") }
 }
 
-fn handle_run(ps: Parsed) -> Result<str, CliError> needs { std.sys.Fs, std.sys.Stdio } {
+fn handle_run(ps: Parsed) -> Result<str, CliError> needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } {
     if ps.pos.len() < 1 { return .Err(bad_err("usage_error".clone(), "run requires a case path".clone(), .Some("usage".clone()), .Some("crucible run case.json [--approve hash]".clone()), 2)) }
     let ld = load_json_case(ps.pos[0].clone())?
     run_loaded(ps, mut ld)
 }
 
-fn run_loaded(ps: Parsed, mut ld: Loaded) -> Result<str, CliError> needs { std.sys.Fs, std.sys.Stdio } {
+fn run_loaded(ps: Parsed, mut ld: Loaded) -> Result<str, CliError> needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } {
     apply_resource_flags(ps, mut ld.case)?
     let no_vtu = has_flag(ps, "no-vtu")
     if no_vtu { ld.case.outputs.vtu = false }
@@ -574,6 +633,26 @@ fn run_loaded(ps: Parsed, mut ld: Loaded) -> Result<str, CliError> needs { std.s
         return .Err(bad_err("approval_required".clone(), "run needs explicit approval; reasons: ${std.text.join(mut_reasons.clone(), ",")}; plan_hash ${ph}".clone(), .Some("--approve".clone()), .Some("re-run plan and pass --approve ${ph}".clone()), 4))
     }
     let approval_mode = if approve_opt is .Some(_) { "explicit".clone() } else { "auto".clone() }
+    let host = guard_host()
+    let (budget, gprof) = guard_budget_for(ps, host)?
+    let lease_path = guard_lease_path(ps)
+    let pid = guard_pid()
+    let run_id = "${ld.case.name}-${ph[0..12]}"
+    let lease_entry = guard.LeaseEntry {
+        pid, solver: "crucible".clone(), job_id: run_id.clone(),
+        ram_mb: est, threads: ld.case.resources.threads, gpu_vram_mb: 0u64, started_ms: 0u64,
+    }
+    let empty_alive = Vec.new<u64>()
+    let gdec = match guard.acquire_lease_file(lease_path.clone(), budget, move lease_entry, host.unified_memory, empty_alive.view_of()) {
+        .Ok(d) => d,
+        .Err(msg) => return .Err(bad_err("guard_lease_error".clone(), msg, .Some("guard".clone()), .None, 4)),
+    }
+    if !gdec.allowed && !force {
+        return .Err(bad_err("resource_budget_exceeded".clone(), gdec.reason.clone(), .Some("guard".clone()), .Some("reduce mesh size, wait for active simulations, or pass --force-budget with approval".clone()), 4))
+    }
+    if gdec.granted_threads > 0 && ld.case.resources.threads > gdec.granted_threads {
+        ld.case.resources.threads = gdec.granted_threads
+    }
     // execute solve
     let nnode = ld.mesh.nodes.len()
     let ne = ld.mesh.elements.len()
@@ -597,6 +676,7 @@ fn run_loaded(ps: Parsed, mut ld: Loaded) -> Result<str, CliError> needs { std.s
         let sr = crucible.static_solver.solve_static(ld.case, ld.mesh)
         let fc = sr.failure_code.clone()
         if fc == "singular_system" || fc == "nonfinite" {
+            let _ = guard.release_lease_file(lease_path.clone(), pid, run_id.clone())
             let cdir = out_dir.clone()
             let _ = fs_mkdir(cdir.clone())
             let msg = if fc == "singular_system" { "singular stiffness matrix; check constraints, materials and mesh" } else { "solver produced non-finite values" }
@@ -622,6 +702,7 @@ fn run_loaded(ps: Parsed, mut ld: Loaded) -> Result<str, CliError> needs { std.s
         let tr = crucible.thermal_solver.solve_thermal(ld.case, ld.mesh)
         let fc = tr.failure_code.clone()
         if fc == "singular_system" || fc == "nonfinite" {
+            let _ = guard.release_lease_file(lease_path.clone(), pid, run_id.clone())
             let cdir = out_dir.clone()
             let _ = fs_mkdir(cdir.clone())
             let msg = "thermal linear solve failed: ${fc}"
@@ -644,7 +725,16 @@ fn run_loaded(ps: Parsed, mut ld: Loaded) -> Result<str, CliError> needs { std.s
         }
         mut_thermal = .Some(tr)
     }
-    let run_id = "${ld.case.name}-${ph[0..12]}"
+    let _ = guard.release_lease_file(lease_path.clone(), pid, run_id.clone())
+    if guard_rss_mb() is .Some(rss) {
+        let (rss_ok, rss_msg) = guard.check_rss_watchdog_msg(budget, rss)
+        if !rss_ok {
+            if !force {
+                return .Err(bad_err("resource_budget_exceeded".clone(), rss_msg, .Some("rss_watchdog".clone()), .Some("reduce problem size or pass --force-budget with approval".clone()), 4))
+            }
+            mut_caveats.push("rss_watchdog: ${rss_msg}".clone())
+        }
+    }
     let evh = crucible.output.evidence_hash(mut_verdict.clone(), analysis_str(ld.case), ph.clone(), mut_fields_hash.clone(), mut_metrics.clone(), mut_checks.clone(), mut_acc.outcome.clone())
     let method_text = if ld.case.kind is .StaticLinear { "displacement finite element static analysis with pure Blood element kernels and solver ${mut_solver.method}" } else { "steady conduction finite element analysis with pure Blood element kernels and solver ${mut_solver.method}" }
     let expl = base_explanation(ld.case, method_text.clone(), mut_verdict.clone(), mut_failed.clone())
@@ -655,7 +745,7 @@ fn run_loaded(ps: Parsed, mut ld: Loaded) -> Result<str, CliError> needs { std.s
     // ensure directory exists for failure records
     if mut_verdict == "failed" {
         fs_mkdir(out_dir.clone())?
-        let plan_obj = build_plan(ld, ps, out_dir.clone(), get_opt(ps, "out") is .Some(_), ph.clone(), cc.clone(), mode.clone(), mut_reasons.clone(), est)
+        let plan_obj = build_plan(ld, ps, out_dir.clone(), get_opt(ps, "out") is .Some(_), ph.clone(), cc.clone(), mode.clone(), mut_reasons.clone(), est, gprof.clone(), gdec)
         let _ = fs_write_text(join_path(out_dir.clone(), "plan.json"), std.json.encode(plan_obj))
         let _ = fs_write_text(join_path(out_dir.clone(), "approval.json"), approval_text(approval_mode.clone(), ph.clone()))
         let rj = crucible.output.ResultJson {
@@ -676,7 +766,7 @@ fn run_loaded(ps: Parsed, mut ld: Loaded) -> Result<str, CliError> needs { std.s
     let logs_dir = join_path(out_dir.clone(), "logs")
     fs_mkdir(plots_dir.clone())?
     fs_mkdir(logs_dir.clone())?
-    let plan_obj = build_plan(ld, ps, out_dir.clone(), get_opt(ps, "out") is .Some(_), ph.clone(), cc.clone(), mode.clone(), mut_reasons.clone(), est)
+    let plan_obj = build_plan(ld, ps, out_dir.clone(), get_opt(ps, "out") is .Some(_), ph.clone(), cc.clone(), mode.clone(), mut_reasons.clone(), est, gprof, gdec)
     fs_write_text(join_path(out_dir.clone(), "plan.json"), std.json.encode(plan_obj))?
     fs_write_text(join_path(out_dir.clone(), "approval.json"), approval_text(approval_mode.clone(), ph.clone()))?
     fs_write_text(join_path(logs_dir.clone(), "solver.log"), "crucible 0.2.0\nanalysis ${analysis_str(ld.case)}\nmethod ${mut_solver.method}\npreconditioner ${mut_solver.preconditioner}\niterations ${mut_solver.iterations}\nrel_residual ${mut_solver.rel_residual}\nfields_hash ${mut_fields_hash}\n")?
@@ -868,7 +958,7 @@ struct BatchJobOut { pub case: str, pub exit_code: u8, pub out: str }
 @derive(std.Json)
 struct BatchOut { pub schema: str, pub jobs: Vec<BatchJobOut>, pub passed: u64, pub failed: u64 }
 
-fn handle_batch(ps: Parsed) -> Result<str, CliError> needs { std.sys.Fs, std.sys.Stdio } {
+fn handle_batch(ps: Parsed) -> Result<str, CliError> needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } {
     if ps.pos.len() < 1 { return .Err(bad_err("usage_error".clone(), "batch requires a manifest path".clone(), .Some("usage".clone()), .Some("crucible batch manifest.json".clone()), 2)) }
     let mpath = ps.pos[0].clone()
     let raw = fs_read_text(mpath.clone())?
@@ -906,7 +996,7 @@ struct SweepRow { pub case: str, pub verdict: str, pub metrics: Map<str, f64> }
 @derive(std.Json)
 struct SweepOut { pub schema: str, pub rows: Vec<SweepRow>, pub passed: u64, pub failed: u64, pub note: str }
 
-fn handle_sweep(ps: Parsed) -> Result<str, CliError> needs { std.sys.Fs, std.sys.Stdio } {
+fn handle_sweep(ps: Parsed) -> Result<str, CliError> needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } {
     if ps.pos.len() < 1 { return .Err(bad_err("usage_error".clone(), "sweep requires a manifest path".clone(), .Some("usage".clone()), .Some("crucible sweep manifest.json [--compare]".clone()), 2)) }
     let mpath = ps.pos[0].clone()
     let raw = fs_read_text(mpath.clone())?
@@ -1086,13 +1176,13 @@ fn handle_case_new(ps: Parsed) -> Result<str, CliError> needs { std.sys.Fs } {
     let form = if solid { "Solid3d".clone() } else { "PlaneStress".clone() }
     let thick = if solid { "0.0_f64".clone() } else { "1.0_f64".clone() }
     let ndim = if solid { "3u64".clone() } else { "2u64".clone() }
-    let src = "namespace case_main\n\npub fn case() -> crucible.case.Case {\n    let c = crucible.case_build.static_case(\"${case_name}\", \"mesh.msh\", .${form}, ${thick}, crucible.case_build.material_static(\"mat\", 1.0_f64, 0.3_f64), \"${domain}\")\n    c.constraints.push(crucible.case_build.constraint_all(crucible.case_build.target_set(\"${fix_set}\"), ${ndim}, 0.0_f64))\n    c.loads.push(crucible.case_build.pressure(\"${load_set}\", 1.0_f64))\n    c.acceptance.push(crucible.case_build.acceptance_le(\"max_von_mises_pa\", 1.0e300_f64, \"scaffold placeholder criterion\"))\n    c\n}\n\npub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {\n    crucible.cli.case_main(case())\n}\n".clone()
+    let src = "namespace case_main\n\npub fn case() -> crucible.case.Case {\n    let c = crucible.case_build.static_case(\"${case_name}\", \"mesh.msh\", .${form}, ${thick}, crucible.case_build.material_static(\"mat\", 1.0_f64, 0.3_f64), \"${domain}\")\n    c.constraints.push(crucible.case_build.constraint_all(crucible.case_build.target_set(\"${fix_set}\"), ${ndim}, 0.0_f64))\n    c.loads.push(crucible.case_build.pressure(\"${load_set}\", 1.0_f64))\n    c.acceptance.push(crucible.case_build.acceptance_le(\"max_von_mises_pa\", 1.0e300_f64, \"scaffold placeholder criterion\"))\n    c\n}\n\npub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process } {\n    crucible.cli.case_main(case())\n}\n".clone()
     fs_write_text(join_path(dir.clone(), "main.blood"), src)?
     .Ok("{\"schema\":\"crucible.case-new.v2\",\"dir\":\"${dir}\",\"mesh\":\"mesh.msh\",\"entry\":\"case_main.main\",\"formulation\":\"${form}\",\"note\":\"run from the case directory: blood run case_main.main with check, plan or run\"}".clone())
 }
 
 
-pub fn case_main(move c: crucible.case.Case) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+pub fn case_main(move c: crucible.case.Case) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process } {
     let args = std.os.args()
     let ps = parse_args(args)
     let res = case_main_inner(ps, c)
@@ -1105,7 +1195,7 @@ pub fn case_main(move c: crucible.case.Case) -> u8 needs { std.sys.Fs, std.sys.S
     code
 }
 
-fn case_main_inner(ps: Parsed, move c: crucible.case.Case) -> Result<str, CliError> needs { std.sys.Fs, std.sys.Stdio } {
+fn case_main_inner(ps: Parsed, move c: crucible.case.Case) -> Result<str, CliError> needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } {
     let mtext = fs_read_text(c.mesh_path.clone())?
     let m = mesh.parse_msh(mtext)
     let msha = contract.sha256_text(mtext)

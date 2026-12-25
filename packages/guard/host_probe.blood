@@ -26,6 +26,57 @@ fn run_sysctl_u64(key: str) -> Option<u64> needs { std.sys.Process } {
     }
 }
 
+pub fn current_pid() -> u64 needs { std.sys.Process } {
+    let cmd = std.sys.command("sh")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "echo $$PPID")
+    std.sys.timeout(mut cmd, 2_000_000_000u64)
+    let out = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        std.sys.IoError { .. } => return 1u64,
+    }
+    if out.timed_out { return 1u64 }
+    match out.status {
+        .Code { code } => if code != 0u8 { return 1u64 }
+        _ => return 1u64,
+    }
+    try {
+        std.num.parse_u64(out.stdout.trim())?
+    } catch {
+        std.Overflow { .. } => 1u64,
+        std.Malformed { .. } => 1u64,
+    }
+}
+
+pub fn probe_current_rss_mb() -> Option<u64> needs { std.sys.Process } {
+    let pid = current_pid()
+    if pid <= 1u64 { return .None }
+    let cmd = std.sys.command("ps")
+    std.sys.arg(mut cmd, "-o")
+    std.sys.arg(mut cmd, "rss=")
+    std.sys.arg(mut cmd, "-p")
+    std.sys.arg(mut cmd, "${pid}")
+    std.sys.timeout(mut cmd, 2_000_000_000u64)
+    let out = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    if out.timed_out { return .None }
+    match out.status {
+        .Code { code } => if code != 0u8 { return .None }
+        _ => return .None,
+    }
+    let kb = try {
+        std.num.parse_u64(out.stdout.trim())?
+    } catch {
+        std.Overflow { .. } => return .None,
+        std.Malformed { .. } => return .None,
+    }
+    .Some(kb / 1024u64)
+}
+
 pub fn probe_host_capabilities() -> HostCapabilities needs { std.sys.Process } {
     let mem_bytes = run_sysctl_u64("hw.memsize") ?? (16384u64 * 1048576u64)
     let ram_mb = mem_bytes / 1048576u64

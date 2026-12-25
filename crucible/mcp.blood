@@ -12,7 +12,7 @@ fn tool_result(out: str, code: u8) -> str {
     std.json.encode(McpToolResult { content: c, isError: code != 0 })
 }
 
-const TOOLS_LIST: str = r#"{"tools":[{"name":"version","description":"Product and contract version","inputSchema":{"type":"object","properties":{}}},{"name":"capabilities","description":"Machine readable capability registry","inputSchema":{"type":"object","properties":{}}},{"name":"inspect","description":"Inspect a Gmsh MSH 4.1 mesh","inputSchema":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}},{"name":"check","description":"Validate a JSON case or evaluate acceptance of a run directory","inputSchema":{"type":"object","properties":{"target":{"type":"string"}},"required":["target"]}},{"name":"plan","description":"Resolve a case, estimate resources and compute the approval decision and plan_hash","inputSchema":{"type":"object","properties":{"case":{"type":"string"},"out":{"type":"string"}},"required":["case"]}},{"name":"run","description":"Validate, approve, solve and verify a case, printing a compact evidence summary","inputSchema":{"type":"object","properties":{"case":{"type":"string"},"out":{"type":"string"},"approve":{"type":"string"}},"required":["case"]}},{"name":"result","description":"Read a run summary or full result","inputSchema":{"type":"object","properties":{"run_dir":{"type":"string"},"full":{"type":"boolean"}},"required":["run_dir"]}},{"name":"report","description":"Regenerate deterministic markdown and HTML reports for a run","inputSchema":{"type":"object","properties":{"run_dir":{"type":"string"}},"required":["run_dir"]}},{"name":"vv","description":"List or run verified benchmark packs","inputSchema":{"type":"object","properties":{"run":{"type":"boolean"}}}},{"name":"batch","description":"Run a batch manifest","inputSchema":{"type":"object","properties":{"manifest":{"type":"string"}},"required":["manifest"]}},{"name":"gci","description":"Run grid convergence index over three mesh levels","inputSchema":{"type":"object","properties":{"manifest":{"type":"string"}},"required":["manifest"]}}]}"#
+
 
 fn arg_str(args_c: Option<std.json.Cursor>, key: str) -> Option<str> {
     match args_c {
@@ -89,7 +89,7 @@ fn call_args(name: str, args_c: Option<std.json.Cursor>) -> Option<Vec<str>> {
     .None
 }
 
-fn handle_line_inner(line: str) -> Option<str> needs { std.sys.Fs, std.sys.Stdio } fails { std.json.Bad } {
+fn handle_line_inner(line: str) -> Option<str> needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { std.json.Bad } {
     let bytes = std.bytes.of_str(line)
     let cur = std.json.Cursor.new(bytes.view_of())
     let method = cur.str_or("method", "")?
@@ -109,7 +109,8 @@ fn handle_line_inner(line: str) -> Option<str> needs { std.sys.Fs, std.sys.Stdio
     if method == "notifications/initialized" { return .None }
     if method == "ping" { return .Some("{\"jsonrpc\":\"2.0\",\"id\":${idraw},\"result\":{}}") }
     if method == "tools/list" {
-        return .Some("{\"jsonrpc\":\"2.0\",\"id\":${idraw},\"result\":${TOOLS_LIST}}")
+        let tlist = crucible.registry.tools_text()
+        return .Some("{\"jsonrpc\":\"2.0\",\"id\":${idraw},\"result\":${tlist}}")
     }
     if method == "tools/call" {
         let pc = cur.opt_field("params")?
@@ -132,12 +133,12 @@ fn handle_line_inner(line: str) -> Option<str> needs { std.sys.Fs, std.sys.Stdio
     .Some("{\"jsonrpc\":\"2.0\",\"id\":${idraw},\"error\":{\"code\":-32601,\"message\":\"method not found\"}}")
 }
 
-fn handle_line(line: str) -> Option<str> needs { std.sys.Fs, std.sys.Stdio } {
+fn handle_line(line: str) -> Option<str> needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } {
     let r = try { handle_line_inner(line)? } catch { std.json.Bad { .. } => .None }
     r
 }
 
-pub fn serve() -> Result<str, crucible.cli.CliError> needs { std.sys.Stdio, std.sys.Fs } {
+pub fn serve() -> Result<str, crucible.cli.CliError> needs { std.sys.Stdio, std.sys.Fs, std.sys.Process } {
     let buf = std.bytes.Bytes.with_capacity(8192)
     let running = true
     while running {

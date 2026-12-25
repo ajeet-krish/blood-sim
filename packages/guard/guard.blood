@@ -219,6 +219,14 @@ pub fn check_rss_watchdog(current_rss_mb: u64, job_limit_mb: u64) -> bool {
     current_rss_mb <= job_limit_mb
 }
 
+pub fn check_rss_watchdog_msg(budget: DeviceBudget, current_rss_mb: u64) -> (bool, str) {
+    if current_rss_mb <= budget.max_single_job_ram_mb {
+        (true, "rss ${current_rss_mb} MB within single-job cap ${budget.max_single_job_ram_mb} MB".clone())
+    } else {
+        (false, "rss ${current_rss_mb} MB exceeds single-job cap ${budget.max_single_job_ram_mb} MB".clone())
+    }
+}
+
 fn pid_is_alive(pid: u64, alive_pids: [u64]) -> bool {
     if alive_pids.len() == 0 { return true }
     for i in 0..alive_pids.len() {

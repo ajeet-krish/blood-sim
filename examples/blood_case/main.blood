@@ -11,6 +11,6 @@ pub fn plate_case() -> crucible.case.Case {
     c
 }
 
-pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process } {
     crucible.cli.case_main(plate_case())
 }
