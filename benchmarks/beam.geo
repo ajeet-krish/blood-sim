@@ -1,0 +1,12 @@
+SetFactory("OpenCASCADE");
+Box(1) = {0, 0, 0, 0.16, 0.04, 0.04};
+lc = 0.003;
+Mesh.CharacteristicLengthMin = lc;
+Mesh.CharacteristicLengthMax = lc;
+Mesh.MshFileVersion = 4.1;
+Mesh.ElementOrder = 2;
+fixed[] = Surface In BoundingBox{-1e-5, -1e-5, -1e-5, 1e-5, 0.05, 0.05};
+tip[] = Surface In BoundingBox{0.15999, -1e-5, -1e-5, 0.16001, 0.05, 0.05};
+Physical Volume("solid") = {1};
+Physical Surface("fixed") = {fixed[]};
+Physical Surface("tip") = {tip[]};

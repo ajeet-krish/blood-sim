@@ -55,7 +55,7 @@ fn fs_exists(path: str) -> bool needs { std.sys.Fs } {
     r
 }
 
-pub fn dispatch(args: Vec<str>) -> (str, u8) needs { std.sys.Fs } {
+pub fn dispatch(args: Vec<str>) -> (str, u8) needs { std.sys.Fs, std.sys.Stdio } {
     let ps = parse_args(args)
     let res = route(ps)
     match res {
@@ -111,7 +111,7 @@ fn get_opt(ps: Parsed, name: str) -> Option<str> {
     ps.opts.lookup(name).clone()
 }
 
-fn route(ps: Parsed) -> Result<str, CliError> needs { std.sys.Fs } {
+fn route(ps: Parsed) -> Result<str, CliError> needs { std.sys.Fs, std.sys.Stdio } {
     let verb = ps.verb
     if verb == "version" { return handle_version() }
     if verb == "capabilities" { return handle_capabilities(ps) }
@@ -128,7 +128,7 @@ fn route(ps: Parsed) -> Result<str, CliError> needs { std.sys.Fs } {
     if verb == "vv" { return crucible.vvbench.handle_vv(ps) }
     if verb == "convert" { return handle_convert(ps) }
     if verb == "case" { return handle_case_new(ps) }
-    if verb == "mcp" { return .Err(bad_err("not_supported".clone(), "mcp server is not available in this build".clone(), .Some("mcp".clone()), .Some("use the CLI verbs directly".clone()), 2)) }
+    if verb == "mcp" { return crucible.mcp.serve() }
     if verb == "help" || verb == "--help" || verb == "-h" || verb.len() == 0 {
         return .Ok(help_text())
     }
@@ -469,6 +469,10 @@ fn build_plan(ld: Loaded, ps: Parsed, out_dir: str, out_explicit: bool, plan_has
 fn handle_plan(ps: Parsed) -> Result<str, CliError> needs { std.sys.Fs } {
     if ps.pos.len() < 1 { return .Err(bad_err("usage_error".clone(), "plan requires a case path".clone(), .Some("usage".clone()), .Some("crucible plan case.json".clone()), 2)) }
     let ld = load_json_case(ps.pos[0].clone())?
+    plan_loaded(ps, mut ld)
+}
+
+fn plan_loaded(ps: Parsed, mut ld: Loaded) -> Result<str, CliError> needs { std.sys.Fs } {
     apply_resource_flags(ps, mut ld.case)?
     if has_flag(ps, "no-vtu") { ld.case.outputs.vtu = false }
     let overwrite = has_flag(ps, "overwrite")
@@ -551,9 +555,13 @@ fn default_out_dir(ld: Loaded, ph: str, out_opt: Option<str>) -> str {
     match out_opt { .Some(o) => o.clone(), .None => join_path(ld.case_dir.clone(), "runs/${ld.case.name}-${ph[0..12]}") }
 }
 
-fn handle_run(ps: Parsed) -> Result<str, CliError> needs { std.sys.Fs } {
+fn handle_run(ps: Parsed) -> Result<str, CliError> needs { std.sys.Fs, std.sys.Stdio } {
     if ps.pos.len() < 1 { return .Err(bad_err("usage_error".clone(), "run requires a case path".clone(), .Some("usage".clone()), .Some("crucible run case.json [--approve hash]".clone()), 2)) }
     let ld = load_json_case(ps.pos[0].clone())?
+    run_loaded(ps, mut ld)
+}
+
+fn run_loaded(ps: Parsed, mut ld: Loaded) -> Result<str, CliError> needs { std.sys.Fs, std.sys.Stdio } {
     apply_resource_flags(ps, mut ld.case)?
     let no_vtu = has_flag(ps, "no-vtu")
     if no_vtu { ld.case.outputs.vtu = false }
@@ -829,7 +837,7 @@ struct BatchJobOut { pub case: str, pub exit_code: u8, pub out: str }
 @derive(std.Json)
 struct BatchOut { pub schema: str, pub jobs: Vec<BatchJobOut>, pub passed: u64, pub failed: u64 }
 
-fn handle_batch(ps: Parsed) -> Result<str, CliError> needs { std.sys.Fs } {
+fn handle_batch(ps: Parsed) -> Result<str, CliError> needs { std.sys.Fs, std.sys.Stdio } {
     if ps.pos.len() < 1 { return .Err(bad_err("usage_error".clone(), "batch requires a manifest path".clone(), .Some("usage".clone()), .Some("crucible batch manifest.json".clone()), 2)) }
     let mpath = ps.pos[0].clone()
     let raw = fs_read_text(mpath.clone())?
@@ -867,7 +875,7 @@ struct SweepRow { pub case: str, pub verdict: str, pub metrics: Map<str, f64> }
 @derive(std.Json)
 struct SweepOut { pub schema: str, pub rows: Vec<SweepRow>, pub passed: u64, pub failed: u64, pub note: str }
 
-fn handle_sweep(ps: Parsed) -> Result<str, CliError> needs { std.sys.Fs } {
+fn handle_sweep(ps: Parsed) -> Result<str, CliError> needs { std.sys.Fs, std.sys.Stdio } {
     if ps.pos.len() < 1 { return .Err(bad_err("usage_error".clone(), "sweep requires a manifest path".clone(), .Some("usage".clone()), .Some("crucible sweep manifest.json [--compare]".clone()), 2)) }
     let mpath = ps.pos[0].clone()
     let raw = fs_read_text(mpath.clone())?
@@ -954,4 +962,41 @@ fn handle_case_new(ps: Parsed) -> Result<str, CliError> needs { std.sys.Fs } {
     let case_src = "// Typed Crucible case. Fill in values from inspect output and docs/contract-v2.md.\nnamespace case_def\n\npub fn case() -> str {\n    \"write a typed case once the Blood case API is linked\"\n}\n"
     fs_write_text(join_path(dir.clone(), "case.blood"), case_src)?
     .Ok("{\"schema\":\"crucible.case-new.v2\",\"dir\":\"${dir}\",\"mesh\":\"${mesh_name}\",\"note\":\"scaffold created; JSON cases are the working machine interface in this build\"}".clone())
+}
+
+
+pub fn case_main(move c: crucible.case.Case) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+    let args = std.os.args()
+    let ps = parse_args(args)
+    let res = case_main_inner(ps, c)
+    let (out, code) = match res {
+        .Ok(s) => (s, 0u8),
+        .Err(e) => { let ec = e.exit_code; (err_envelope(move e), ec) },
+    }
+    let w = try { std.sys.Stdio.write_out("${out}\n")? } catch { _ => return 1u8 }
+    let _ = w
+    code
+}
+
+fn case_main_inner(ps: Parsed, move c: crucible.case.Case) -> Result<str, CliError> needs { std.sys.Fs, std.sys.Stdio } {
+    let mtext = fs_read_text(c.mesh_path.clone())?
+    let m = mesh.parse_msh(mtext)
+    let msha = contract.sha256_text(mtext)
+    let vr = crucible.validate.validate(c, m)
+    let c2 = match vr { .Ok(v) => v, .Err(e) => return .Err(case_to_cli(e)) }
+    let ld = Loaded { case: c2, mesh: m, mesh_sha: msha, case_dir: ".".clone(), case_path: .None }
+    let verb = ps.verb
+    if verb == "check" || verb.len() == 0 {
+        let out = CheckOkOut {
+            schema: "crucible.check.v2".clone(), case_name: ld.case.name.clone(), valid: true,
+            analysis: analysis_str(ld.case), formulation: formulation_str(ld.case),
+            assumptions: ld.case.assumptions.clone(), confirmations_needed: confirmations_out(ld.case),
+            units_basis: units_basis(ld.case), mesh_sha256: ld.mesh_sha.clone(),
+            nodes: ld.mesh.nodes.len(), elements: ld.mesh.elements.len(), domain_elements: domain_count(ld.case, ld.mesh),
+        }
+        return .Ok(std.json.encode(out))
+    }
+    if verb == "plan" { return plan_loaded(ps, mut ld) }
+    if verb == "run" { return run_loaded(ps, mut ld) }
+    .Err(bad_err("usage_error".clone(), "case program supports check, plan and run; got '${verb}'".clone(), .Some("verb".clone()), .Some("blood run <case>.main -- [check|plan|run] [flags]".clone()), 2))
 }

@@ -47,3 +47,14 @@ evidence ship and the contract capability is promoted.
 | L-044 | Optional FFI backends are validated only when their libraries are present | Results can differ in hash between backends | Backend identity recorded in every sign-off pack |
 | L-045 | Blood 0.0.22 is a pre-alpha compiler | Toolchain upgrades can require code changes | Pinned toolchain and deliberate upgrades |
 | L-046 | No experimental validation data exists for the case studies | Results are solution-verified only | Explicit validation round |
+
+## Implementation limitations of the first build
+
+| Id | Limitation | Scope impact | Planned resolution |
+|---|---|---|---|
+| L-047 | Assembly and iterative solve are single-threaded in this build | Thread count does not speed up a run yet | Deterministic parallel assembly and threaded PCG round |
+| L-048 | Built-in V&V has two Q4 benchmarks only | NAFEMS, T10/Q8/H8 and convergence-order evidence are not yet release gates | Benchmark suite expansion round |
+| L-049 | Direct solve is dense Cholesky up to 800 free DOF; no sparse LDLt or AMG | Large cases use PCG IC(0) with Jacobi fallback | Sparse direct and AMG round |
+| L-050 | No optional FFI accelerators are wired | Performance relies on pure Blood only | FFI backend seam round |
+| L-051 | No v1 job converter, parameterized sweep overrides or drift detection in this build | Existing FEA-studies jobs need manual translation | Migration and tooling round |
+| L-052 | JSON unknown keys are not rejected by the decoder | Agent-authored JSON can carry ignored extra fields | Strict JSON validation round |

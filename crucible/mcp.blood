@@ -1,0 +1,172 @@
+namespace crucible.mcp
+
+@derive(std.Json)
+struct McpContent { pub type: str, pub text: str }
+
+@derive(std.Json)
+struct McpToolResult { pub content: Vec<McpContent>, pub isError: bool }
+
+fn tool_result(out: str, code: u8) -> str {
+    let c = Vec.with_capacity<McpContent>(1)
+    c.push(McpContent { type: "text".clone(), text: out.clone() })
+    std.json.encode(McpToolResult { content: c, isError: code != 0 })
+}
+
+const TOOLS_LIST: str = r#"{"tools":[{"name":"version","description":"Product and contract version","inputSchema":{"type":"object","properties":{}}},{"name":"capabilities","description":"Machine readable capability registry","inputSchema":{"type":"object","properties":{}}},{"name":"inspect","description":"Inspect a Gmsh MSH 4.1 mesh","inputSchema":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}},{"name":"check","description":"Validate a JSON case or evaluate acceptance of a run directory","inputSchema":{"type":"object","properties":{"target":{"type":"string"}},"required":["target"]}},{"name":"plan","description":"Resolve a case, estimate resources and compute the approval decision and plan_hash","inputSchema":{"type":"object","properties":{"case":{"type":"string"},"out":{"type":"string"}},"required":["case"]}},{"name":"run","description":"Validate, approve, solve and verify a case, printing a compact evidence summary","inputSchema":{"type":"object","properties":{"case":{"type":"string"},"out":{"type":"string"},"approve":{"type":"string"}},"required":["case"]}},{"name":"result","description":"Read a run summary or full result","inputSchema":{"type":"object","properties":{"run_dir":{"type":"string"},"full":{"type":"boolean"}},"required":["run_dir"]}},{"name":"report","description":"Regenerate deterministic markdown and HTML reports for a run","inputSchema":{"type":"object","properties":{"run_dir":{"type":"string"}},"required":["run_dir"]}},{"name":"vv","description":"List or run verified benchmark packs","inputSchema":{"type":"object","properties":{"run":{"type":"boolean"}}}},{"name":"batch","description":"Run a batch manifest","inputSchema":{"type":"object","properties":{"manifest":{"type":"string"}},"required":["manifest"]}},{"name":"gci","description":"Run grid convergence index over three mesh levels","inputSchema":{"type":"object","properties":{"manifest":{"type":"string"}},"required":["manifest"]}}]}"#
+
+fn arg_str(args_c: Option<std.json.Cursor>, key: str) -> Option<str> {
+    match args_c {
+        .Some(c) => {
+            let r = try { c.opt_str(key)? } catch { std.json.Bad { .. } => .None }
+            return r
+        }
+        .None => return .None
+    }
+}
+
+fn arg_bool(args_c: Option<std.json.Cursor>, key: str) -> Option<bool> {
+    match args_c {
+        .Some(c) => {
+            let r = try { c.opt_bool(key)? } catch { std.json.Bad { .. } => .None }
+            return r
+        }
+        .None => return .None
+    }
+}
+
+fn call_args(name: str, args_c: Option<std.json.Cursor>) -> Option<Vec<str>> {
+    let a = Vec.with_capacity<str>(6)
+    if name == "version" || name == "doctor" { a.push(name.clone()); return .Some(a) }
+    if name == "capabilities" { a.push("capabilities".clone()); return .Some(a) }
+    if name == "inspect" {
+        match arg_str(args_c, "path") { .Some(p) => { a.push("inspect".clone()); a.push(p); return .Some(a) }, .None => return .None }
+    }
+    if name == "check" {
+        match arg_str(args_c, "target") { .Some(p) => { a.push("check".clone()); a.push(p); return .Some(a) }, .None => return .None }
+    }
+    if name == "plan" {
+        match arg_str(args_c, "case") {
+            .Some(p) => {
+                a.push("plan".clone()); a.push(p)
+                if arg_str(args_c, "out") is .Some(o) { a.push("--out".clone()); a.push(o) }
+                return .Some(a)
+            }
+            .None => return .None
+        }
+    }
+    if name == "run" {
+        match arg_str(args_c, "case") {
+            .Some(p) => {
+                a.push("run".clone()); a.push(p)
+                if arg_str(args_c, "out") is .Some(o) { a.push("--out".clone()); a.push(o) }
+                if arg_str(args_c, "approve") is .Some(h) { a.push("--approve".clone()); a.push(h) }
+                return .Some(a)
+            }
+            .None => return .None
+        }
+    }
+    if name == "result" {
+        match arg_str(args_c, "run_dir") {
+            .Some(p) => {
+                a.push("result".clone()); a.push(p)
+                if arg_bool(args_c, "full") is .Some(true) { a.push("--full".clone()) }
+                return .Some(a)
+            }
+            .None => return .None
+        }
+    }
+    if name == "report" {
+        match arg_str(args_c, "run_dir") { .Some(p) => { a.push("report".clone()); a.push(p); return .Some(a) }, .None => return .None }
+    }
+    if name == "vv" {
+        a.push("vv".clone())
+        if arg_bool(args_c, "run") is .Some(true) { a.push("--run".clone()) } else { a.push("--list".clone()) }
+        return .Some(a)
+    }
+    if name == "batch" || name == "gci" {
+        match arg_str(args_c, "manifest") { .Some(p) => { a.push(name.clone()); a.push(p); return .Some(a) }, .None => return .None }
+    }
+    .None
+}
+
+fn handle_line_inner(line: str) -> Option<str> needs { std.sys.Fs, std.sys.Stdio } fails { std.json.Bad } {
+    let bytes = std.bytes.of_str(line)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let method = cur.str_or("method", "")?
+    let idc = cur.opt_field("id")?
+    if idc is .None { return .None }
+    let idraw: str = match idc {
+        .Some(c) => {
+            let raw = c.raw()?
+            std.text.from_utf8_slice(raw) ?? "null"
+        }
+        .None => "null".clone()
+    }
+    if method == "initialize" {
+        let res = "{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"crucible\",\"version\":\"0.2.0\"}}"
+        return .Some("{\"jsonrpc\":\"2.0\",\"id\":${idraw},\"result\":${res}}")
+    }
+    if method == "notifications/initialized" { return .None }
+    if method == "ping" { return .Some("{\"jsonrpc\":\"2.0\",\"id\":${idraw},\"result\":{}}") }
+    if method == "tools/list" {
+        return .Some("{\"jsonrpc\":\"2.0\",\"id\":${idraw},\"result\":${TOOLS_LIST}}")
+    }
+    if method == "tools/call" {
+        let pc = cur.opt_field("params")?
+        match pc {
+            .None => return .Some("{\"jsonrpc\":\"2.0\",\"id\":${idraw},\"error\":{\"code\":-32602,\"message\":\"missing params\"}}"),
+            .Some(params) => {
+                let name = params.str_or("name", "")?
+                let args_c = params.opt_field("arguments")?
+                match call_args(name.clone(), args_c) {
+                    .None => return .Some("{\"jsonrpc\":\"2.0\",\"id\":${idraw},\"error\":{\"code\":-32602,\"message\":\"missing or invalid arguments for tool ${name}\"}}"),
+                    .Some(cargs) => {
+                        let (out, code) = crucible.cli.dispatch(cargs)
+                        let payload = tool_result(out, code)
+                        return .Some("{\"jsonrpc\":\"2.0\",\"id\":${idraw},\"result\":${payload}}")
+                    }
+                }
+            }
+        }
+    }
+    .Some("{\"jsonrpc\":\"2.0\",\"id\":${idraw},\"error\":{\"code\":-32601,\"message\":\"method not found\"}}")
+}
+
+fn handle_line(line: str) -> Option<str> needs { std.sys.Fs, std.sys.Stdio } {
+    let r = try { handle_line_inner(line)? } catch { std.json.Bad { .. } => .None }
+    r
+}
+
+pub fn serve() -> Result<str, crucible.cli.CliError> needs { std.sys.Stdio, std.sys.Fs } {
+    let buf = std.bytes.Bytes.with_capacity(8192)
+    let running = true
+    while running {
+        let n = try { std.sys.Stdio.read_in(mut buf)? } catch { _ => return .Err(crucible.cli.CliError { code: "io_error".clone(), message: "stdin read failed".clone(), field: .None, hint: .None, exit_code: 2 }) }
+        if n == 0 { break }
+        // process all complete lines in buf
+        let all = buf.view_of()
+        let start: u64 = 0
+        let i: u64 = 0
+        let rest = std.bytes.Bytes.with_capacity(256)
+        while i < all.len() {
+            if all[i] == 10u8 {
+                let line = std.text.from_utf8_slice(all[start..i]) ?? ""
+                if line.trim().len() > 0 {
+                    if handle_line(line) is .Some(resp) {
+                        let w = try { std.sys.Stdio.write_out("${resp}\n")? } catch { _ => return .Ok("".clone()) }
+                        let _ = w
+                    }
+                }
+                i += 1
+                start = i
+            } else {
+                i += 1
+            }
+        }
+        rest.push_bytes(all[start..])
+        buf.clear()
+        buf.push_bytes(rest.view_of())
+        if buf.len() > 8u64 * 1024u64 * 1024u64 { break }
+    }
+    .Ok("".clone())
+}

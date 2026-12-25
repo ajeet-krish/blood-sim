@@ -1,0 +1,16 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://blood-sim.local/schema/plan-v2.schema.json",
+  "title": "Crucible plan v2",
+  "type": "object",
+  "required": ["schema", "case_name", "analysis", "formulation", "mesh_sha256", "case_sha256", "plan_hash", "approval", "approval_reasons", "confirmations_needed", "assumptions", "units_basis", "n_nodes", "n_elements", "domain_elements", "n_dof", "resources", "outputs", "solver_policy", "target_out", "out_explicit"],
+  "properties": {
+    "schema": { "const": "crucible.plan.v2" },
+    "approval": { "enum": ["auto", "confirm", "blocked"] },
+    "approval_reasons": { "type": "array", "items": { "type": "string" } },
+    "confirmations_needed": { "type": "array" },
+    "plan_hash": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+    "mesh_sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+    "case_sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" }
+  }
+}

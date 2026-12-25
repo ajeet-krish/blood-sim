@@ -906,3 +906,92 @@ test "test_t10_diag_positive" {
     dbg(mn)
     assert mn > 0.0
 }
+
+test "test_t10_constant_strain" {
+    let c: [f64; 30] = [
+        0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0,
+        0.5, 0.0, 0.0, 0.5, 0.5, 0.0, 0.0, 0.5, 0.0,
+        0.0, 0.0, 0.5, 0.5, 0.0, 0.5, 0.0, 0.5, 0.5,
+    ]
+    let u: [f64; 30] = [0.0_f64; 30]
+    for i in 0..10u64 {
+        u[i * 3] = 0.001_f64 * c[i * 3]
+    }
+    let s = solid_stress(10, 10, c, 210.0e9_f64, 0.3_f64, u)
+    let nu = 0.3_f64
+    let E = 210.0e9_f64
+    let expected = E * (1.0_f64 - nu) / ((1.0_f64 + nu) * (1.0_f64 - 2.0_f64 * nu)) * 0.001_f64
+    let expected_yy = E * nu / ((1.0_f64 + nu) * (1.0_f64 - 2.0_f64 * nu)) * 0.001_f64
+    assert s.ok
+    assert (s.sxx - expected).abs() / expected < 1.0e-9_f64
+    assert (s.syy - expected_yy).abs() / expected_yy < 1.0e-9_f64
+}
+
+test "test_t10_strain_energy_uniform" {
+    let c: [f64; 30] = [
+        0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0,
+        0.5, 0.0, 0.0, 0.5, 0.5, 0.0, 0.0, 0.5, 0.0,
+        0.0, 0.0, 0.5, 0.5, 0.0, 0.5, 0.0, 0.5, 0.5,
+    ]
+    let u: [f64; 30] = [0.0_f64; 30]
+    for i in 0..10u64 { u[i * 3] = 0.001_f64 * c[i * 3] }
+    let ke: [f64; 900] = [0.0_f64; 900]
+    let (ok, det) = solid_stiffness(10, 10, c, 210.0e9_f64, 0.3_f64, mut ke)
+    assert ok
+    let e: f64 = 0.5_f64
+    for a in 0..30u64 {
+        let fa = 0.0_f64
+        for b in 0..30u64 { fa += ke[a * 30 + b] * u[b] }
+        e += 0.0_f64
+        let _ = fa
+    }
+    // U = 0.5 u^T K u
+    let en = 0.0_f64
+    for a in 0..30u64 {
+        for b in 0..30u64 {
+            en += 0.5_f64 * u[a] * ke[a * 30 + b] * u[b]
+        }
+    }
+    let expected = 23557.69230769231_f64
+    assert (en - expected).abs() / expected < 1.0e-9_f64
+}
+
+test "test_t10_distorted_constant_strain" {
+    let base: [f64; 30] = [
+        0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0,
+        0.5, 0.0, 0.0, 0.5, 0.5, 0.0, 0.0, 0.5, 0.0,
+        0.0, 0.0, 0.5, 0.5, 0.0, 0.5, 0.0, 0.5, 0.5,
+    ]
+    let c: [f64; 30] = [0.0_f64; 30]
+    for i in 0..10u64 {
+        let x = base[i * 3]; let y = base[i * 3 + 1]; let z = base[i * 3 + 2]
+        c[i * 3] = 1.0_f64 * x + 0.2_f64 * y + 0.1_f64 * z
+        c[i * 3 + 1] = 0.1_f64 * x + 1.1_f64 * y + 0.05_f64 * z
+        c[i * 3 + 2] = 0.05_f64 * x + 0.1_f64 * y + 0.9_f64 * z
+    }
+    // displacement u = G x with G = [[0.001, 0.0004, 0], [0, 0.0002, 0.0001], [0, 0, 0.0001]]
+    let u: [f64; 30] = [0.0_f64; 30]
+    for i in 0..10u64 {
+        let x = c[i * 3]; let y = c[i * 3 + 1]; let z = c[i * 3 + 2]
+        u[i * 3] = 0.001_f64 * x + 0.0004_f64 * y
+        u[i * 3 + 1] = 0.0002_f64 * y + 0.0001_f64 * z
+        u[i * 3 + 2] = 0.0001_f64 * z
+    }
+    let E = 210.0e9_f64; let nu = 0.3_f64
+    let s = solid_stress(10, 10, c, E, nu, u)
+    // strain: exx=0.001, eyy=0.0002, ezz=0.0001, gyz=0.0001, gxz=0, gxy=0.0004
+    // compute expected via D
+    let f = E / ((1.0_f64 + nu) * (1.0_f64 - 2.0_f64 * nu))
+    let lam = f * nu; let mu = E / (2.0_f64 * (1.0_f64 + nu))
+    let exx = 0.001_f64; let eyy = 0.0002_f64; let ezz = 0.0001_f64
+    let gxy = 0.0004_f64; let gyz = 0.0001_f64
+    let exp_xx = lam * (exx + eyy + ezz) + 2.0_f64 * mu * exx
+    let exp_yy = lam * (exx + eyy + ezz) + 2.0_f64 * mu * eyy
+    let exp_zz = lam * (exx + eyy + ezz) + 2.0_f64 * mu * ezz
+    let exp_xy = mu * gxy
+    let exp_yz = mu * gyz
+    assert s.ok
+    assert (s.sxx - exp_xx).abs() / exp_xx < 1.0e-9_f64
+    assert (s.syy - exp_yy).abs() / exp_yy < 1.0e-9_f64
+    assert (s.szz - exp_zz).abs() / exp_zz < 1.0e-9_f64
+}

@@ -1,0 +1,15 @@
+{
+  "schema": "crucible.case.v2",
+  "name": "plate_patch",
+  "mesh": { "path": "../meshes/plate.msh", "format": "msh41" },
+  "units": { "system": "si" },
+  "analysis": { "type": "static_linear", "formulation": "plane_stress", "thickness": 1.0 },
+  "materials": [ { "id": "mat", "E": 1000.0, "nu": 0.25 } ],
+  "assignments": [ { "set": "plate", "material": "mat" } ],
+  "constraints": [
+    { "type": "constraint", "set": "left", "dofs": ["ux"], "value": 0.0 },
+    { "type": "constraint", "nodes": [1], "dofs": ["uy"], "value": 0.0 }
+  ],
+  "loads": [ { "type": "traction", "set": "right", "vector": [100.0, 0.0] } ],
+  "acceptance": [ { "metric": "max_von_mises_pa", "op": "le", "limit": 120.0, "source": "patch allowance" } ]
+}

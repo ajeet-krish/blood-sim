@@ -1,0 +1,17 @@
+{
+  "schema": "crucible.case.v2",
+  "name": "plate_thermal",
+  "mesh": { "path": "../meshes/plate.msh", "format": "msh41" },
+  "units": { "system": "si" },
+  "analysis": { "type": "steady_thermal", "formulation": "plane", "thickness": 1.0 },
+  "materials": [ { "id": "mat", "k": 10.0 } ],
+  "assignments": [ { "set": "plate", "material": "mat" } ],
+  "thermal": [
+    { "type": "temperature", "set": "left", "value": 300.0 },
+    { "type": "temperature", "set": "right", "value": 400.0 }
+  ],
+  "acceptance": [
+    { "metric": "max_temperature_k", "op": "le", "limit": 410.0, "source": "test limit" },
+    { "metric": "max_heat_flux_w_m2", "op": "between", "low": 990.0, "high": 1010.0, "source": "Fourier check" }
+  ]
+}

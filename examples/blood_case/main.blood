@@ -1,0 +1,16 @@
+namespace blood_case
+
+pub fn plate_case() -> crucible.case.Case {
+    let c = crucible.case_build.static_case("blood_plate_patch", "examples/blood_case/plate.msh", .PlaneStress, 1.0_f64, crucible.case_build.material_static("mat", 1000.0_f64, 0.25_f64), "plate")
+    c.constraints.push(crucible.case_build.constraint_ux(crucible.case_build.target_set("left"), 0.0_f64))
+    let fid = Vec.with_capacity<u64>(1)
+    fid.push(1u64)
+    c.constraints.push(crucible.case_build.constraint_uy(crucible.case_build.target_nodes(fid), 0.0_f64))
+    c.loads.push(crucible.case_build.traction("right", [100.0_f64, 0.0_f64, 0.0_f64]))
+    c.acceptance.push(crucible.case_build.acceptance_le("max_von_mises_pa", 120.0_f64, "patch allowance"))
+    c
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+    crucible.cli.case_main(plate_case())
+}

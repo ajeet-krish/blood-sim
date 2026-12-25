@@ -8,3 +8,5 @@ build/
 *.o
 *.obj
 .DS_Store
+runs/
+*.out

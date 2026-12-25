@@ -1,0 +1,21 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://blood-sim.local/schema/error-v2.schema.json",
+  "title": "Crucible structured error v2",
+  "type": "object",
+  "required": ["error"],
+  "properties": {
+    "error": {
+      "type": "object",
+      "required": ["code", "message", "exit_code", "next"],
+      "properties": {
+        "code": { "type": "string" },
+        "message": { "type": "string" },
+        "field": { "type": ["string", "null"] },
+        "hint": { "type": ["string", "null"] },
+        "exit_code": { "enum": [0, 1, 2, 3, 4, 5, 8] },
+        "next": { "type": "array", "items": { "type": "object", "required": ["cmd", "why"] } }
+      }
+    }
+  }
+}

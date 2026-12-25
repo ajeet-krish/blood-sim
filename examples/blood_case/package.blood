@@ -1,0 +1,6 @@
+Package {
+    name: "blood_case"
+    version: "0.1.0"
+    entry: "blood_case.main"
+    deps: [Dep { name: "crucible" }]
+}

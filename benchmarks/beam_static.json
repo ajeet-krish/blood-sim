@@ -1,0 +1,57 @@
+{
+  "schema": "crucible.case.v2",
+  "name": "beam_200k",
+  "mesh": {
+    "path": "beam.msh",
+    "format": "msh41"
+  },
+  "units": {
+    "system": "si"
+  },
+  "analysis": {
+    "type": "static_linear",
+    "formulation": "solid_3d"
+  },
+  "materials": [
+    {
+      "id": "steel",
+      "E": 200000000000.0,
+      "nu": 0.3
+    }
+  ],
+  "assignments": [
+    {
+      "set": "solid",
+      "material": "steel"
+    }
+  ],
+  "constraints": [
+    {
+      "type": "constraint",
+      "set": "fixed",
+      "dofs": [
+        "all"
+      ],
+      "value": 0.0
+    }
+  ],
+  "loads": [
+    {
+      "type": "traction",
+      "set": "tip",
+      "vector": [
+        0.0,
+        -1000000.0,
+        0.0
+      ]
+    }
+  ],
+  "acceptance": [
+    {
+      "metric": "max_von_mises_pa",
+      "op": "le",
+      "limit": 100000000.0,
+      "source": "benchmark limit"
+    }
+  ]
+}

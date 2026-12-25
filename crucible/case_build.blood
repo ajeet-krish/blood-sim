@@ -1,0 +1,100 @@
+namespace crucible.case_build
+
+pub fn target_set(name: str) -> crucible.case.Target {
+    crucible.case.Target { kind: .Set, set: name.clone(), ids: Vec.new<u64>() }
+}
+
+pub fn target_nodes(move ids: Vec<u64>) -> crucible.case.Target {
+    crucible.case.Target { kind: .Nodes, set: "".clone(), ids }
+}
+
+pub fn constraint_dofs(move target: crucible.case.Target, dofs: [bool; 3], value: f64) -> crucible.case.Constraint {
+    crucible.case.Constraint { target, nodes: Vec.new<u64>(), dofs, value }
+}
+
+pub fn constraint_all(move target: crucible.case.Target, ndim: u64, value: f64) -> crucible.case.Constraint {
+    let d: [bool; 3] = [true, true, ndim == 3]
+    constraint_dofs(target, d, value)
+}
+
+pub fn constraint_ux(move target: crucible.case.Target, value: f64) -> crucible.case.Constraint {
+    constraint_dofs(target, [true, false, false], value)
+}
+
+pub fn constraint_uy(move target: crucible.case.Target, value: f64) -> crucible.case.Constraint {
+    constraint_dofs(target, [false, true, false], value)
+}
+
+pub fn constraint_uz(move target: crucible.case.Target, value: f64) -> crucible.case.Constraint {
+    constraint_dofs(target, [false, false, true], value)
+}
+
+pub fn nodal_force(move target: crucible.case.Target, components: [f64; 3]) -> crucible.case.Load {
+    crucible.case.Load { kind: .NodalForce, target, nodes: Vec.new<u64>(), elems: Vec.new<u64>(), value: 0.0_f64, components }
+}
+
+pub fn pressure(set_name: str, value: f64) -> crucible.case.Load {
+    crucible.case.Load { kind: .Pressure, target: target_set(set_name), nodes: Vec.new<u64>(), elems: Vec.new<u64>(), value, components: [0.0_f64; 3] }
+}
+
+pub fn traction(set_name: str, components: [f64; 3]) -> crucible.case.Load {
+    crucible.case.Load { kind: .Traction, target: target_set(set_name), nodes: Vec.new<u64>(), elems: Vec.new<u64>(), value: 0.0_f64, components }
+}
+
+pub fn temperature(move target: crucible.case.Target, value: f64) -> crucible.case.ThermalBc {
+    crucible.case.ThermalBc { kind: .Temperature, target, nodes: Vec.new<u64>(), elems: Vec.new<u64>(), value, h: 0.0_f64, t_inf: 0.0_f64, emissivity: 0.0_f64, t_surround: 0.0_f64 }
+}
+
+pub fn heat_flux(set_name: str, value: f64) -> crucible.case.ThermalBc {
+    crucible.case.ThermalBc { kind: .HeatFlux, target: target_set(set_name), nodes: Vec.new<u64>(), elems: Vec.new<u64>(), value, h: 0.0_f64, t_inf: 0.0_f64, emissivity: 0.0_f64, t_surround: 0.0_f64 }
+}
+
+pub fn convection(set_name: str, h: f64, t_inf: f64) -> crucible.case.ThermalBc {
+    crucible.case.ThermalBc { kind: .Convection, target: target_set(set_name), nodes: Vec.new<u64>(), elems: Vec.new<u64>(), value: 0.0_f64, h, t_inf, emissivity: 0.0_f64, t_surround: 0.0_f64 }
+}
+
+pub fn radiation(set_name: str, emissivity: f64, t_surround: f64) -> crucible.case.ThermalBc {
+    crucible.case.ThermalBc { kind: .Radiation, target: target_set(set_name), nodes: Vec.new<u64>(), elems: Vec.new<u64>(), value: 0.0_f64, h: 0.0_f64, t_inf: 0.0_f64, emissivity, t_surround }
+}
+
+pub fn material_static(id: str, E: f64, nu: f64) -> crucible.case.Material {
+    crucible.case.Material { id: id.clone(), E, nu, k: 0.0_f64, has_static_props: true, has_thermal_props: false }
+}
+
+pub fn material_thermal(id: str, k: f64) -> crucible.case.Material {
+    crucible.case.Material { id: id.clone(), E: 0.0_f64, nu: 0.0_f64, k, has_static_props: false, has_thermal_props: true }
+}
+
+pub fn acceptance_le(metric: str, limit: f64, source: str) -> crucible.case.Criterion {
+    crucible.case.Criterion { metric: metric.clone(), op: .Le, limit, low: 0.0_f64, high: 0.0_f64, source: source.clone() }
+}
+
+fn base_case(name: str, mesh_path: str, kind: crucible.case.AnalysisKind, formulation: crucible.case.Formulation, thickness: f64, move mat: crucible.case.Material, domain_set: str) -> crucible.case.Case {
+    let ndim: u64 = if formulation is .Solid3d { 3 } else { 2 }
+    let mats = Vec.with_capacity<crucible.case.Material>(1)
+    mats.push(mat)
+    let asg = Vec.with_capacity<crucible.case.Assignment>(1)
+    asg.push(crucible.case.Assignment { set: domain_set.clone(), material: mats[0].id.clone() })
+    let assumptions = Vec.with_capacity<str>(1)
+    assumptions.push("units declared explicitly as si".clone())
+    crucible.case.Case {
+        name: name.clone(), mesh_path: mesh_path.clone(), mesh_format: "msh41".clone(), mesh_ack: .None,
+        units: .Si, units_declared: true, display_units: .Si, kind, formulation, thickness, ndim,
+        allow_zero_load: false, materials: mats, assignments: asg,
+        constraints: Vec.new<crucible.case.Constraint>(), loads: Vec.new<crucible.case.Load>(),
+        thermal: Vec.new<crucible.case.ThermalBc>(), heat_generation: Vec.new<crucible.case.HeatGen>(),
+        acceptance: Vec.new<crucible.case.Criterion>(), tolerances: Vec.new<crucible.case.Tolerance>(),
+        outputs: crucible.case.Outputs { vtu: true, report: true, plots: true, display_si: true },
+        resources: crucible.case.Resources { profile: "balanced".clone(), threads: 4, memory_mb: 4096, timeout_s: 600, threads_declared: false },
+        audit: Vec.new<crucible.case.AuditEntry>(), assumptions, confirmations: Vec.new<crucible.case.Confirmation>(),
+        base_caveats: Vec.new<str>(),
+    }
+}
+
+pub fn static_case(name: str, mesh_path: str, formulation: crucible.case.Formulation, thickness: f64, move mat: crucible.case.Material, domain_set: str) -> crucible.case.Case {
+    base_case(name.clone(), mesh_path, .StaticLinear, formulation, thickness, mat, domain_set)
+}
+
+pub fn thermal_case(name: str, mesh_path: str, formulation: crucible.case.Formulation, thickness: f64, move mat: crucible.case.Material, domain_set: str) -> crucible.case.Case {
+    base_case(name.clone(), mesh_path, .SteadyThermal, formulation, thickness, mat, domain_set)
+}

@@ -88,3 +88,31 @@ test "test_plate_thermal_linear" {
     assert res.rad_converged
 }
 
+
+const CONV_JSON: str = r#"{"schema":"crucible.case.v2","name":"plate_conv","mesh":{"path":"plate.msh","format":"msh41"},"units":{"system":"si"},"analysis":{"type":"steady_thermal","formulation":"plane","thickness":1.0},"materials":[{"id":"mat","k":10.0}],"assignments":[{"set":"plate","material":"mat"}],"thermal":[{"type":"convection","set":"left","h":10.0,"t_inf":300.0},{"type":"temperature","set":"right","value":400.0}]}"#
+
+const RAD_JSON: str = r#"{"schema":"crucible.case.v2","name":"plate_rad","mesh":{"path":"plate.msh","format":"msh41"},"units":{"system":"si"},"analysis":{"type":"steady_thermal","formulation":"plane","thickness":1.0},"materials":[{"id":"mat","k":10.0}],"assignments":[{"set":"plate","material":"mat"}],"thermal":[{"type":"radiation","set":"left","emissivity":1.0,"t_surround":300.0},{"type":"temperature","set":"right","value":400.0}]}"#
+
+test "test_thermal_convection_robin" {
+    let msh = mesh.parse_msh(PLATE_MSH)
+    let c0 = match crucible.case.parse_case_json(CONV_JSON) { .Ok(v) => v, .Err(e) => { dbg(e.message.clone()); assert false; return } }
+    let c = match crucible.validate.validate(c0, msh) { .Ok(v) => v, .Err(e) => { dbg(e.message.clone()); assert false; return } }
+    let res = crucible.thermal_solver.solve_thermal(c, msh)
+    assert res.failure_code.len() == 0
+    assert res.min_temperature_k > 349.0 && res.min_temperature_k < 351.0
+    assert res.max_temperature_k > 399.0 && res.max_temperature_k < 401.0
+    assert res.max_heat_flux_w_m2 > 490.0 && res.max_heat_flux_w_m2 < 510.0
+    assert res.energy_balance_rel < 1.0e-8
+}
+
+test "test_thermal_radiation" {
+    let msh = mesh.parse_msh(PLATE_MSH)
+    let c0 = match crucible.case.parse_case_json(RAD_JSON) { .Ok(v) => v, .Err(e) => { dbg(e.message.clone()); assert false; return } }
+    let c = match crucible.validate.validate(c0, msh) { .Ok(v) => v, .Err(e) => { dbg(e.message.clone()); assert false; return } }
+    let res = crucible.thermal_solver.solve_thermal(c, msh)
+    assert res.failure_code.len() == 0
+    assert res.rad_converged
+    assert res.rad_iterations >= 2
+    assert res.min_temperature_k > 300.0 && res.min_temperature_k < 400.0
+    assert res.energy_balance_rel < 1.0e-8
+}

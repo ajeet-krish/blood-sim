@@ -1,0 +1,31 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://blood-sim.local/schema/result-v2.schema.json",
+  "title": "Crucible result v2",
+  "type": "object",
+  "required": ["schema", "run_id", "case_name", "analysis", "verdict", "approval", "metrics", "checks", "acceptance", "solver", "fields_hash", "evidence_hash", "explanation", "limitations", "caveats", "failed_checks", "artifacts", "units_basis"],
+  "properties": {
+    "schema": { "const": "crucible.result.v2" },
+    "run_id": { "type": "string" },
+    "case_name": { "type": "string" },
+    "analysis": { "enum": ["static_linear", "steady_thermal"] },
+    "maturity": { "type": "string" },
+    "vv_pack": { "type": "string" },
+    "verdict": { "enum": ["verified", "usable_with_caveats", "failed"] },
+    "approval": { "type": "object", "required": ["mode", "plan_hash"], "properties": { "mode": { "type": "string" }, "plan_hash": { "type": "string" } } },
+    "metrics": { "type": "object", "additionalProperties": { "type": "number" } },
+    "checks": { "type": "array", "items": { "type": "object", "required": ["id", "mandatory", "status", "value", "limit", "comparison"], "properties": { "id": { "type": "string" }, "mandatory": { "const": true }, "status": { "enum": ["pass", "fail"] }, "value": { "type": "number" }, "limit": { "type": "number" }, "comparison": { "type": "string" }, "override": { "type": "boolean" } } } },
+    "acceptance": { "type": "object", "required": ["outcome", "criteria"], "properties": { "outcome": { "enum": ["pass", "fail", "unknown"] }, "criteria": { "type": "array" } } },
+    "solver": { "type": "object", "required": ["method", "converged"] },
+    "fields_hash": { "type": "string" },
+    "evidence_hash": { "type": "string" },
+    "explanation": { "type": "object" },
+    "limitations": { "type": "array", "items": { "type": "string" } },
+    "caveats": { "type": "array", "items": { "type": "string" } },
+    "failed_checks": { "type": "array", "items": { "type": "string" } },
+    "artifacts": { "type": "array", "items": { "type": "object", "required": ["path", "sha256", "size"] } },
+    "units_basis": { "type": "string" },
+    "case_path": { "type": ["string", "null"] },
+    "mesh_path": { "type": "string" }
+  }
+}
