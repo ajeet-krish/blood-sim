@@ -1,9 +1,9 @@
 namespace vv
 
 pub fn hello() -> str {
-    "vv:${linalg.hello()}"
+    "vv"
 }
 
 test "test_hello" {
-    assert hello() == "vv:linalg:contract"
+    assert hello() == "vv"
 }

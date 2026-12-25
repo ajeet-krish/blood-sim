@@ -1,0 +1,216 @@
+namespace contract
+
+// Canonical exit codes for the blood-sim contract family.
+pub const EXIT_OK: u8 = 0
+pub const EXIT_ERROR: u8 = 1
+pub const EXIT_INVALID_INPUT: u8 = 2
+pub const EXIT_DIVERGED: u8 = 3
+pub const EXIT_REFUSED: u8 = 4
+pub const EXIT_CANCELLED: u8 = 5
+pub const EXIT_VERIFICATION_FAILED: u8 = 8
+
+// ---- units ----------------------------------------------------------------
+
+@derive(std.Json, Show, Eq, Copy)
+pub enum Units { Si, MmTs }
+
+@derive(std.Json, Show, Eq, Copy)
+pub enum DisplayUnits { Si, MmTs }
+
+pub fn Units.length_factor(u: Units) -> f64 {
+    match u { .Si => 1.0_f64, .MmTs => 1.0e-3_f64 }
+}
+
+pub fn Units.stress_factor(u: Units) -> f64 {
+    match u { .Si => 1.0_f64, .MmTs => 1.0e6_f64 }
+}
+
+pub fn Units.density_factor(u: Units) -> f64 {
+    match u { .Si => 1.0_f64, .MmTs => 1.0e12_f64 }
+}
+
+pub fn Units.text(u: Units) -> str {
+    match u { .Si => "si", .MmTs => "mm_t_s" }
+}
+
+pub fn Units.length_unit(u: Units) -> str {
+    match u { .Si => "m", .MmTs => "mm" }
+}
+
+pub fn Units.stress_unit(u: Units) -> str {
+    match u { .Si => "Pa", .MmTs => "MPa" }
+}
+
+pub fn Units.density_unit(u: Units) -> str {
+    match u { .Si => "kg/m3", .MmTs => "t/mm3" }
+}
+
+// ---- error envelopes --------------------------------------------------------
+
+@derive(std.Json, Show)
+pub struct NextStep { pub cmd: str, pub why: str }
+
+@derive(std.Json, Show)
+pub struct ErrorDetail {
+    pub code: str
+    pub message: str
+    pub field: Option<str>
+    pub hint: Option<str>
+    pub exit_code: u8
+    pub next: Vec<NextStep>
+}
+
+@derive(std.Json, Show)
+pub struct ErrorEnvelope { pub error: ErrorDetail }
+
+pub fn error_envelope(move code: str, move message: str, move field: Option<str>, move hint: Option<str>, exit_code: u8, move next: Vec<NextStep>) -> str {
+    let env = ErrorEnvelope {
+        error: ErrorDetail { code, message, field, hint, exit_code, next },
+    }
+    std.json.encode(env)
+}
+
+// ---- SHA-256 ----------------------------------------------------------------
+
+@overflow(wrap)
+fn rotr32(x: u32, n: u32) -> u32 {
+    (x >> n) | (x << (32u32 - n))
+}
+
+@overflow(wrap)
+fn sha_compress(state: [u32; 8], block: [u8; 64]) -> [u32; 8] {
+    let w: [u32; 64] = [0u32; 64]
+    for i in 0..16u64 {
+        let j = i * 4
+        w[i] = (block[j].to_u32() << 24) | (block[j + 1].to_u32() << 16) | (block[j + 2].to_u32() << 8) | block[j + 3].to_u32()
+    }
+    for i in 16..64u64 {
+        let s0 = rotr32(w[i - 15], 7u32) ^ rotr32(w[i - 15], 18u32) ^ (w[i - 15] >> 3u32)
+        let s1 = rotr32(w[i - 2], 17u32) ^ rotr32(w[i - 2], 19u32) ^ (w[i - 2] >> 10u32)
+        w[i] = w[i - 16] + s0 + w[i - 7] + s1
+    }
+    tidy_compress(state, block, w)
+}
+
+@overflow(wrap)
+fn tidy_compress(state: [u32; 8], block: [u8; 64], w: [u32; 64]) -> [u32; 8] {
+    let _b = block[0]
+    let a = state[0]
+    let b = state[1]
+    let c = state[2]
+    let d = state[3]
+    let e = state[4]
+    let f = state[5]
+    let g = state[6]
+    let h = state[7]
+    let k: [u32; 64] = [
+        0x428a2f98u32, 0x71374491u32, 0xb5c0fbcfu32, 0xe9b5dba5u32,
+        0x3956c25bu32, 0x59f111f1u32, 0x923f82a4u32, 0xab1c5ed5u32,
+        0xd807aa98u32, 0x12835b01u32, 0x243185beu32, 0x550c7dc3u32,
+        0x72be5d74u32, 0x80deb1feu32, 0x9bdc06a7u32, 0xc19bf174u32,
+        0xe49b69c1u32, 0xefbe4786u32, 0x0fc19dc6u32, 0x240ca1ccu32,
+        0x2de92c6fu32, 0x4a7484aau32, 0x5cb0a9dcu32, 0x76f988dau32,
+        0x983e5152u32, 0xa831c66du32, 0xb00327c8u32, 0xbf597fc7u32,
+        0xc6e00bf3u32, 0xd5a79147u32, 0x06ca6351u32, 0x14292967u32,
+        0x27b70a85u32, 0x2e1b2138u32, 0x4d2c6dfcu32, 0x53380d13u32,
+        0x650a7354u32, 0x766a0abbu32, 0x81c2c92eu32, 0x92722c85u32,
+        0xa2bfe8a1u32, 0xa81a664bu32, 0xc24b8b70u32, 0xc76c51a3u32,
+        0xd192e819u32, 0xd6990624u32, 0xf40e3585u32, 0x106aa070u32,
+        0x19a4c116u32, 0x1e376c08u32, 0x2748774cu32, 0x34b0bcb5u32,
+        0x391c0cb3u32, 0x4ed8aa4au32, 0x5b9cca4fu32, 0x682e6ff3u32,
+        0x748f82eeu32, 0x78a5636fu32, 0x84c87814u32, 0x8cc70208u32,
+        0x90befffau32, 0xa4506cebu32, 0xbef9a3f7u32, 0xc67178f2u32,
+    ]
+    let aa = a
+    let bb = b
+    let cc = c
+    let dd = d
+    let ee = e
+    let ff = f
+    let gg = g
+    let hh = h
+    for i in 0..64u64 {
+        let s1 = rotr32(ee, 6u32) ^ rotr32(ee, 11u32) ^ rotr32(ee, 25u32)
+        let ch = (ee & ff) ^ ((ee ^ 0xffffffffu32) & gg)
+        let temp1 = hh + s1 + ch + k[i] + w[i]
+        let s0 = rotr32(aa, 2u32) ^ rotr32(aa, 13u32) ^ rotr32(aa, 22u32)
+        let maj = (aa & bb) ^ (aa & cc) ^ (bb & cc)
+        let temp2 = s0 + maj
+        hh = gg
+        gg = ff
+        ff = ee
+        ee = dd + temp1
+        dd = cc
+        cc = bb
+        bb = aa
+        aa = temp1 + temp2
+    }
+    let out: [u32; 8] = [
+        state[0] + aa, state[1] + bb, state[2] + cc, state[3] + dd,
+        state[4] + ee, state[5] + ff, state[6] + gg, state[7] + hh,
+    ]
+    out
+}
+
+pub fn sha256_hex(data: [u8]) -> str {
+    let state: [u32; 8] = [
+        0x6a09e667u32, 0xbb67ae85u32, 0x3c6ef372u32, 0xa54ff53au32,
+        0x510e527fu32, 0x9b05688cu32, 0x1f83d9abu32, 0x5be0cd19u32,
+    ]
+    let msg = std.bytes.Bytes.with_capacity(data.len() + 72)
+    msg.push_bytes(data)
+    msg.push_byte(0x80u8)
+    let rem = (data.len() + 1) % 64
+    let pad = if rem <= 56 { 56 - rem } else { 120 - rem }
+    for _ in 0..pad { msg.push_byte(0u8) }
+    let bits = data.len() * 8
+    for i in 0..8u64 {
+        let shift = 56 - i * 8
+        msg.push_byte(((bits >> shift) & 255).to_u8())
+    }
+    let bytes = msg.view_of()
+    let blocks = bytes.len() / 64
+    for blk in 0..blocks {
+        let block: [u8; 64] = [0u8; 64]
+        let base = blk * 64
+        for j in 0..64u64 { block[j] = bytes[base + j] }
+        let next = sha_compress(state, block)
+        for j in 0..8u64 { state[j] = next[j] }
+    }
+    let hexdigits = "0123456789abcdef"
+    let out = std.bytes.Bytes.with_capacity(64)
+    for i in 0..8u64 {
+        let v = state[i]
+        for j in 0..8u64 {
+            let shift = 28u32 - j.to_u32() * 4u32
+            let nib = ((v >> shift) & 15u32).to_u8()
+            let pos = nib.to_u64()
+            out.push_bytes(hexdigits[pos..pos + 1])
+        }
+    }
+    out.to_str() ?? ""
+}
+
+pub fn sha256_text(s: str) -> str {
+    let b = std.bytes.of_str(s)
+    sha256_hex(b)
+}
+
+test "sha256_vectors" {
+    assert sha256_text("") == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    assert sha256_text("abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    assert sha256_text("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq") == "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+}
+
+test "units_tables" {
+    assert Units.Si.length_factor() == 1.0
+    assert Units.MmTs.length_factor() == 1.0e-3
+    assert Units.MmTs.stress_factor() == 1.0e6
+    assert Units.MmTs.text() == "mm_t_s"
+}
+
+test "error_envelope_shape" {
+    let s = error_envelope("validation_error", "bad input", .Some("loads[0].set"), .None, 2, [NextStep { cmd: "crucible inspect mesh.msh", why: "list sets" }])
+    assert s.contains("\"exit_code\":2")
+    assert s.contains("\"code\":\"validation_error\"")
+}

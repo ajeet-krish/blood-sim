@@ -1,9 +1,388 @@
 namespace linalg
 
-pub fn hello() -> str {
-    "linalg:${contract.hello()}"
+@derive(Copy, Show)
+pub struct Triplet { pub row: u64, pub col: u64, pub val: f64 }
+
+pub struct Csr {
+    pub nrows: u64
+    pub ncols: u64
+    pub row_ptr: Vec<u64>
+    pub col_idx: Vec<u64>
+    pub vals: Vec<f64>
 }
 
-test "test_hello" {
-    assert hello() == "linalg:contract"
+@derive(std.Json, Show, Eq, Copy)
+pub enum PrecondKind { Jacobi, Ic0 }
+
+@derive(Show, Copy)
+pub struct SolveOptions {
+    pub max_iter: u64
+    pub tol: f64
+    pub precond: PrecondKind
+}
+
+pub struct SolveOutcome {
+    pub x: Vec<f64>
+    pub iterations: u64
+    pub rel_residual: f64
+    pub converged: bool
+    pub singular: bool
+    pub nonfinite: bool
+    pub method: str
+}
+
+pub fn default_options(precond: PrecondKind) -> SolveOptions {
+    SolveOptions { max_iter: 2000, tol: 1.0e-10, precond }
+}
+
+fn to_vec(x: [f64]) -> Vec<f64> {
+    let v = Vec.with_capacity<f64>(x.len())
+    for i in 0..x.len() { v.push(x[i]) }
+    v
+}
+
+pub fn build_csr(n: u64, mut triplets: Vec<Triplet>) -> Csr {
+    triplets.sort_by { (a: Triplet, b: Triplet) -> std.Ordering =>
+        if a.row < b.row { .Less } else if a.row > b.row { .Greater } else if a.col < b.col { .Less } else if a.col > b.col { .Greater } else { .Equal }
+    }
+    let merged_rows = Vec.with_capacity<u64>(triplets.len())
+    let merged_cols = Vec.with_capacity<u64>(triplets.len())
+    let merged_vals = Vec.with_capacity<f64>(triplets.len())
+    let idx: u64 = 0
+    let nt = triplets.len()
+    while idx < nt {
+        let r = triplets[idx].row
+        let c = triplets[idx].col
+        let s = triplets[idx].val
+        idx += 1
+        while idx < nt && triplets[idx].row == r && triplets[idx].col == c {
+            s += triplets[idx].val
+            idx += 1
+        }
+        merged_rows.push(r)
+        merged_cols.push(c)
+        merged_vals.push(s)
+    }
+    let row_ptr = Vec.filled(n + 1, 0u64)
+    for k in 0..merged_rows.len() {
+        let r = merged_rows[k]
+        row_ptr[r + 1] += 1
+    }
+    for i in 0..n { row_ptr[i + 1] += row_ptr[i] }
+    Csr { nrows: n, ncols: n, row_ptr, col_idx: merged_cols, vals: merged_vals }
+}
+
+pub fn Csr.diag(a: Csr) -> Vec<f64> {
+    let d = Vec.filled(a.nrows, 0.0_f64)
+    for i in 0..a.nrows {
+        for k in a.row_ptr[i]..a.row_ptr[i + 1] {
+            if a.col_idx[k] == i { d[i] = a.vals[k] }
+        }
+    }
+    d
+}
+
+pub fn matvec(a: Csr, x: [f64]) -> Vec<f64> {
+    let y = Vec.filled(a.nrows, 0.0_f64)
+    for i in 0..a.nrows {
+        let s = 0.0_f64
+        for k in a.row_ptr[i]..a.row_ptr[i + 1] {
+            s += a.vals[k] * x[a.col_idx[k]]
+        }
+        y[i] = s
+    }
+    y
+}
+
+fn dot(x: [f64], y: [f64]) -> f64 {
+    let s = 0.0_f64
+    for i in 0..x.len() { s += x[i] * y[i] }
+    s
+}
+
+pub fn norm2(x: [f64]) -> f64 {
+    dot(x, x).sqrt()
+}
+
+fn all_finite(x: [f64]) -> bool {
+    for i in 0..x.len() {
+        if !x[i].is_finite() { return false }
+    }
+    true
+}
+
+pub fn dense_cholesky(a: Csr, b: [f64]) -> Option<Vec<f64>> {
+    let n = a.nrows
+    if n == 0 || b.len() != n { return .None }
+    if n > 6000 { return .None }
+    let l = Vec.filled(n * n, 0.0_f64)
+    for i in 0..n {
+        for k in a.row_ptr[i]..a.row_ptr[i + 1] {
+            let j = a.col_idx[k]
+            if j <= i { l[i * n + j] = a.vals[k] }
+        }
+    }
+    for i in 0..n {
+        for j in 0..=i {
+            let s = l[i * n + j]
+            for k in 0..j { s -= l[i * n + k] * l[j * n + k] }
+            if i == j {
+                if s <= 0.0 || !s.is_finite() { return .None }
+                l[i * n + i] = s.sqrt()
+            } else {
+                l[i * n + j] = s / l[j * n + j]
+            }
+        }
+    }
+    let y = Vec.filled(n, 0.0_f64)
+    for i in 0..n {
+        let s = b[i]
+        for k in 0..i { s -= l[i * n + k] * y[k] }
+        y[i] = s / l[i * n + i]
+    }
+    let x = Vec.filled(n, 0.0_f64)
+    for ii in 0..n {
+        let i = n - 1 - ii
+        let s = y[i]
+        for k in i + 1..n { s -= l[k * n + i] * x[k] }
+        x[i] = s / l[i * n + i]
+    }
+    .Some(x)
+}
+
+pub struct Ic0 {
+    pub n: u64
+    pub row_ptr: Vec<u64>
+    pub col_idx: Vec<u64>
+    pub vals: Vec<f64>
+    pub diag: Vec<f64>
+    pub ok: bool
+}
+
+fn empty_ic0() -> Ic0 {
+    Ic0 { n: 0, row_ptr: Vec.new<u64>(), col_idx: Vec.new<u64>(), vals: Vec.new<f64>(), diag: Vec.new<f64>(), ok: true }
+}
+
+pub fn build_ic0(a: Csr) -> Ic0 {
+    let n = a.nrows
+    let row_ptr = Vec.filled(n + 1, 0u64)
+    let count: u64 = 0
+    for i in 0..n {
+        for k in a.row_ptr[i]..a.row_ptr[i + 1] {
+            if a.col_idx[k] < i { count += 1 }
+        }
+        row_ptr[i + 1] = count
+    }
+    let col_idx = Vec.with_capacity<u64>(count)
+    let vals = Vec.with_capacity<f64>(count)
+    let diag = Vec.filled(n, 0.0_f64)
+    for i in 0..n {
+        for k in a.row_ptr[i]..a.row_ptr[i + 1] {
+            if a.col_idx[k] < i {
+                col_idx.push(a.col_idx[k])
+                vals.push(a.vals[k])
+            } else if a.col_idx[k] == i {
+                diag[i] = a.vals[k]
+            }
+        }
+    }
+    let scratch = Vec.filled(n, 0.0_f64)
+    let touched = Vec.with_capacity<u64>(64)
+    let ok = true
+    for i in 0..n {
+        touched.clear()
+        let d = diag[i]
+        for e in row_ptr[i]..row_ptr[i + 1] {
+            let j = col_idx[e]
+            let s0 = vals[e]
+            let s = s0
+            for e2 in row_ptr[j]..row_ptr[j + 1] {
+                let k = col_idx[e2]
+                if scratch[k] != 0.0 {
+                    s -= scratch[k] * vals[e2]
+                }
+            }
+            let djj = diag[j]
+            if djj == 0.0 || !djj.is_finite() { ok = false; break }
+            let lij = s / djj
+            vals[e] = lij
+            scratch[j] = lij
+            touched.push(j)
+            d -= lij * lij
+        }
+        for t in 0..touched.len() { scratch[touched[t]] = 0.0 }
+        if d <= 0.0 || !d.is_finite() {
+            diag[i] = 1.0
+            ok = false
+        } else {
+            diag[i] = d.sqrt()
+        }
+    }
+    Ic0 { n, row_ptr, col_idx, vals, diag, ok }
+}
+
+fn apply_ic0(f: Ic0, r: [f64]) -> Vec<f64> {
+    let n = f.n
+    let y = Vec.filled(n, 0.0_f64)
+    for i in 0..n {
+        let s0 = r[i]
+        let s = s0
+        for e in f.row_ptr[i]..f.row_ptr[i + 1] {
+            s -= f.vals[e] * y[f.col_idx[e]]
+        }
+        y[i] = s / f.diag[i]
+    }
+    let t = y.clone()
+    let z = Vec.filled(n, 0.0_f64)
+    for ii in 0..n {
+        let i = n - 1 - ii
+        let zi = t[i] / f.diag[i]
+        z[i] = zi
+        for e in f.row_ptr[i]..f.row_ptr[i + 1] {
+            let j = f.col_idx[e]
+            t[j] -= f.vals[e] * zi
+        }
+    }
+    z
+}
+
+fn precond_name(k: PrecondKind) -> str {
+    match k { .Jacobi => "pcg_jacobi", .Ic0 => "pcg_ic0" }
+}
+
+fn apply_precond(kind: PrecondKind, a: Csr, diag: Vec<f64>, f: Ic0, r: Vec<f64>) -> Vec<f64> {
+    match kind {
+        .Jacobi => {
+            let z = Vec.filled(a.nrows, 0.0_f64)
+            for i in 0..a.nrows { z[i] = r[i] / diag[i] }
+            z
+        }
+        .Ic0 => apply_ic0(f, r.view_of()),
+    }
+}
+
+pub fn solve_pcg(a: Csr, b: [f64], opts: SolveOptions) -> SolveOutcome {
+    let n = a.nrows
+    let method = precond_name(opts.precond)
+    if n == 0 || b.len() != n {
+        return SolveOutcome { x: Vec.new<f64>(), iterations: 0, rel_residual: 1.0, converged: false, singular: true, nonfinite: false, method }
+    }
+    let diag = a.diag()
+    for i in 0..n {
+        if !(diag[i] > 0.0) || !diag[i].is_finite() {
+            return SolveOutcome { x: Vec.filled(n, 0.0_f64), iterations: 0, rel_residual: 1.0, converged: false, singular: true, nonfinite: false, method }
+        }
+    }
+    let factor = match opts.precond {
+        .Ic0 => build_ic0(a),
+        .Jacobi => empty_ic0(),
+    }
+    if opts.precond is .Ic0 && !factor.ok {
+        return SolveOutcome { x: Vec.filled(n, 0.0_f64), iterations: 0, rel_residual: 1.0, converged: false, singular: true, nonfinite: false, method }
+    }
+    let bnorm = norm2(b)
+    if bnorm == 0.0 {
+        return SolveOutcome { x: Vec.filled(n, 0.0_f64), iterations: 0, rel_residual: 0.0, converged: true, singular: false, nonfinite: false, method }
+    }
+    let rs = to_vec(b)
+    let zs = apply_precond(opts.precond, a, diag, factor, rs)
+    let ps = zs.clone()
+    let xs = Vec.filled(n, 0.0_f64)
+    let rz = dot(rs.view_of(), zs.view_of())
+    let rel = 1.0_f64
+    let it: u64 = 0
+    let done = false
+    let sing = false
+    let nonfin = false
+    while it < opts.max_iter && !done {
+        let ap = matvec(a, ps.view_of())
+        let pap = dot(ps.view_of(), ap.view_of())
+        if !(pap > 0.0) || !pap.is_finite() {
+            if !pap.is_finite() { nonfin = true } else { sing = true }
+            break
+        }
+        let alpha = rz / pap
+        for i in 0..n {
+            xs[i] += alpha * ps[i]
+            rs[i] -= alpha * ap[i]
+        }
+        it += 1
+        if !all_finite(xs.view_of()) || !all_finite(rs.view_of()) {
+            nonfin = true
+            break
+        }
+        rel = norm2(rs.view_of()) / bnorm
+        if rel <= opts.tol {
+            done = true
+            break
+        }
+        let z2 = apply_precond(opts.precond, a, diag, factor, rs)
+        let rz2 = dot(rs.view_of(), z2.view_of())
+        if rz == 0.0 || !rz2.is_finite() { sing = true; break }
+        let beta = rz2 / rz
+        for i in 0..n { ps[i] = z2[i] + beta * ps[i] }
+        rz = rz2
+    }
+    let converged = done || rel <= opts.tol
+    SolveOutcome { x: xs, iterations: it, rel_residual: rel, converged, singular: sing, nonfinite: nonfin, method }
+}
+
+fn laplacian_1d(n: u64) -> Csr {
+    let ts = Vec.with_capacity<Triplet>(3 * n)
+    for i in 0..n {
+        ts.push(Triplet { row: i, col: i, val: 2.0 })
+        if i > 0 { ts.push(Triplet { row: i, col: i - 1, val: -1.0 }) }
+        if i + 1 < n { ts.push(Triplet { row: i, col: i + 1, val: -1.0 }) }
+    }
+    build_csr(n, mut ts)
+}
+
+test "test_csr_build_and_matvec" {
+    let a = laplacian_1d(4)
+    assert a.nrows == 4
+    assert a.vals.len() == 10
+    let x = [1.0_f64, 2.0, 3.0, 4.0]
+    let y = matvec(a, x)
+    assert (y[0] - 0.0).abs() < 1.0e-14
+    assert (y[1] - 0.0).abs() < 1.0e-14
+    assert (y[2] - 0.0).abs() < 1.0e-14
+    assert (y[3] - 5.0).abs() < 1.0e-14
+}
+
+test "test_dense_direct_solves_laplacian" {
+    let a = laplacian_1d(8)
+    let n = 8
+    let xt = Vec.with_capacity<f64>(n)
+    for i in 0..n { xt.push(1.0 + 0.1 * i.to_f64()) }
+    let b = matvec(a, xt.view_of())
+    let sol = dense_cholesky(a, b.view_of()) ?? Vec.new<f64>()
+    assert sol.len() == n
+    for i in 0..n { assert (sol[i] - xt[i]).abs() < 1.0e-10 }
+}
+
+test "test_pcg_jacobi_and_ic0_converge" {
+    let a = laplacian_1d(80)
+    let n = 80
+    let xt = Vec.with_capacity<f64>(n)
+    for i in 0..n { xt.push(1.0 + 0.01 * i.to_f64()) }
+    let b = matvec(a, xt.view_of())
+    let r1 = solve_pcg(a, b.view_of(), default_options(.Jacobi))
+    assert r1.converged
+    assert r1.rel_residual <= 1.0e-10
+    for i in 0..n { assert (r1.x[i] - xt[i]).abs() < 1.0e-8 }
+    let r2 = solve_pcg(a, b.view_of(), default_options(.Ic0))
+    assert r2.converged
+    for i in 0..n { assert (r2.x[i] - xt[i]).abs() < 1.0e-8 }
+    assert r2.iterations <= r1.iterations
+}
+
+test "test_singular_matrix_detected" {
+    let ts = Vec.with_capacity<Triplet>(2)
+    ts.push(Triplet { row: 0, col: 0, val: 1.0 })
+    ts.push(Triplet { row: 1, col: 1, val: 0.0 })
+    let a = build_csr(2, mut ts)
+    let b = [1.0_f64, 1.0]
+    let r = solve_pcg(a, b, default_options(.Jacobi))
+    assert r.singular
+    assert !r.converged
 }

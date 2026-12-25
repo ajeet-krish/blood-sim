@@ -1,9 +1,9 @@
-namespace crucible.main
+namespace crucible
 
 pub fn hello() -> str {
-    "crucible:${vv.hello()}"
+    "crucible"
 }
 
 test "test_hello" {
-    assert hello() == "crucible:vv:linalg:contract"
+    assert hello() == "crucible"
 }

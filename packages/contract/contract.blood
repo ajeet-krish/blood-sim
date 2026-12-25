@@ -1,9 +1,0 @@
-namespace contract
-
-pub fn hello() -> str {
-    "contract"
-}
-
-test "test_hello" {
-    assert hello() == "contract"
-}
