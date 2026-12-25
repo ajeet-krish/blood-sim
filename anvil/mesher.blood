@@ -1,0 +1,525 @@
+namespace anvil.mesher
+
+// Stage 1 pure-Blood 3D mesh generators (Hex8, Tet4, Tet10, y+ graded BL),
+// ASCII MSH 4.1 / MSH 2.2 / SU2 writers, and fail-closed quality gates.
+
+pub struct MeshGateReport {
+    pub passed: bool
+    pub summary: mesh.MeshQualitySummary
+    pub uncovered_domain: u64
+    pub overlapping_domain: u64
+    pub empty_groups: Vec<str>
+    pub reason: str
+}
+
+fn add_box_nodes_with_y(mut m: mesh.Mesh, nx: u64, ny: u64, nz: u64, lx: f64, y_coords: [f64], lz: f64) {
+    for k in 0..(nz + 1u64) {
+        let z = lz * k.to_f64() / nz.to_f64()
+        for j in 0..(ny + 1u64) {
+            let y = y_coords[j]
+            for i in 0..(nx + 1u64) {
+                let x = lx * i.to_f64() / nx.to_f64()
+                let tag = m.nodes.len() + 1u64
+                m.node_tags.push(tag)
+                m.node_map.insert(tag, tag - 1u64)
+                m.nodes.push([x, y, z])
+            }
+        }
+    }
+}
+
+fn uniform_coords(n: u64, length: f64) -> Vec<f64> {
+    let v = Vec.with_capacity<f64>(n + 1u64)
+    for j in 0..(n + 1u64) {
+        v.push(length * j.to_f64() / n.to_f64())
+    }
+    v
+}
+
+// Symmetric wall-normal boundary-layer grading targeting first_wall_dy at y=0 and y=ly.
+fn graded_channel_y(ny: u64, ly: f64, first_wall_dy: f64) -> Vec<f64> {
+    if ny <= 2u64 || first_wall_dy <= 0.0_f64 || first_wall_dy * ny.to_f64() >= ly {
+        return uniform_coords(ny, ly)
+    }
+    let half_n = ny / 2u64
+    let half_l = 0.5_f64 * ly
+    // Solve geometric ratio r >= 1 such that first_wall_dy * (r^half_n - 1)/(r - 1) ~ half_l.
+    let lo = 1.0_f64
+    let hi = 2.0_f64
+    for _ in 0..40u64 {
+        let mid = 0.5_f64 * (lo + hi)
+        let sum = 0.0_f64
+        let step = first_wall_dy
+        for _ in 0..half_n {
+            sum += step
+            step *= mid
+        }
+        if sum < half_l { lo = mid } else { hi = mid }
+    }
+    let r = 0.5_f64 * (lo + hi)
+    let raw = Vec.with_capacity<f64>(half_n + 1u64)
+    raw.push(0.0_f64)
+    let acc = 0.0_f64
+    let step = first_wall_dy
+    for _ in 0..half_n {
+        acc += step
+        raw.push(acc)
+        step *= r
+    }
+    let scale = half_l / acc
+    let ys = Vec.with_capacity<f64>(ny + 1u64)
+    for j in 0..half_n {
+        ys.push(raw[j] * scale)
+    }
+    if (ny % 2u64) == 0u64 {
+        ys.push(half_l)
+        for jj in 1..(half_n + 1u64) {
+            ys.push(ly - raw[half_n - jj] * scale)
+        }
+    } else {
+        let rem = ly - 2.0_f64 * raw[half_n - 1u64] * scale
+        ys.push(raw[half_n - 1u64] * scale + 0.5_f64 * rem)
+        for jj in 1..(half_n + 1u64) {
+            ys.push(ly - raw[half_n - jj] * scale)
+        }
+    }
+    ys[ny] = ly
+    ys
+}
+
+fn finalize_set_nodes(mut m: mesh.Mesh) {
+    for si in 0..m.sets.len() {
+        let ns = Vec.new<u64>()
+        for e in 0..m.sets[si].elems.len() {
+            let el = m.elements[m.sets[si].elems[e]]
+            for k in 0..el.nn.to_u64() { ns.push(el.nodes[k]) }
+        }
+        ns.sort()
+        let uniq = Vec.with_capacity<u64>(ns.len())
+        for k in 0..ns.len() {
+            if k == 0u64 || ns[k] != ns[k - 1u64] { uniq.push(ns[k]) }
+        }
+        m.sets[si].nodes = uniq
+    }
+}
+
+fn build_hex_with_y(nx: u64, ny: u64, nz: u64, lx: f64, y_coords: [f64], lz: f64, domain_name: str) -> mesh.Mesh {
+    let m = mesh.empty()
+    add_box_nodes_with_y(mut m, nx, ny, nz, lx, y_coords, lz)
+    let sx = nx + 1u64
+    let sxy = sx * (ny + 1u64)
+
+    m.sets.push(mesh.SetInfo { name: domain_name.clone(), dim: 3u8, elems: Vec.new<u64>(), nodes: Vec.new<u64>() })
+    m.sets.push(mesh.SetInfo { name: "xmin".clone(), dim: 2u8, elems: Vec.new<u64>(), nodes: Vec.new<u64>() })
+    m.sets.push(mesh.SetInfo { name: "xmax".clone(), dim: 2u8, elems: Vec.new<u64>(), nodes: Vec.new<u64>() })
+    m.sets.push(mesh.SetInfo { name: "ymin".clone(), dim: 2u8, elems: Vec.new<u64>(), nodes: Vec.new<u64>() })
+    m.sets.push(mesh.SetInfo { name: "ymax".clone(), dim: 2u8, elems: Vec.new<u64>(), nodes: Vec.new<u64>() })
+    m.sets.push(mesh.SetInfo { name: "zmin".clone(), dim: 2u8, elems: Vec.new<u64>(), nodes: Vec.new<u64>() })
+    m.sets.push(mesh.SetInfo { name: "zmax".clone(), dim: 2u8, elems: Vec.new<u64>(), nodes: Vec.new<u64>() })
+
+    for k in 0..nz {
+        for j in 0..ny {
+            for i in 0..nx {
+                let n0 = i + sx * j + sxy * k
+                let n1 = n0 + 1u64
+                let n2 = n1 + sx
+                let n3 = n0 + sx
+                let n4 = n0 + sxy
+                let n5 = n1 + sxy
+                let n6 = n2 + sxy
+                let n7 = n3 + sxy
+                let ei = m.elements.len()
+                m.elements.push(mesh.Element { kind: .Hex8, nodes: [n0, n1, n2, n3, n4, n5, n6, n7, 0, 0], nn: 8u8, dim: 3u8 })
+                m.sets[0].elems.push(ei)
+
+                if i == 0u64 {
+                    let fi = m.elements.len()
+                    m.elements.push(mesh.Element { kind: .Quad4, nodes: [n0, n3, n7, n4, 0, 0, 0, 0, 0, 0], nn: 4u8, dim: 2u8 })
+                    m.sets[1].elems.push(fi)
+                }
+                if i + 1u64 == nx {
+                    let fi = m.elements.len()
+                    m.elements.push(mesh.Element { kind: .Quad4, nodes: [n1, n2, n6, n5, 0, 0, 0, 0, 0, 0], nn: 4u8, dim: 2u8 })
+                    m.sets[2].elems.push(fi)
+                }
+                if j == 0u64 {
+                    let fi = m.elements.len()
+                    m.elements.push(mesh.Element { kind: .Quad4, nodes: [n0, n1, n5, n4, 0, 0, 0, 0, 0, 0], nn: 4u8, dim: 2u8 })
+                    m.sets[3].elems.push(fi)
+                }
+                if j + 1u64 == ny {
+                    let fi = m.elements.len()
+                    m.elements.push(mesh.Element { kind: .Quad4, nodes: [n3, n2, n6, n7, 0, 0, 0, 0, 0, 0], nn: 4u8, dim: 2u8 })
+                    m.sets[4].elems.push(fi)
+                }
+                if k == 0u64 {
+                    let fi = m.elements.len()
+                    m.elements.push(mesh.Element { kind: .Quad4, nodes: [n0, n1, n2, n3, 0, 0, 0, 0, 0, 0], nn: 4u8, dim: 2u8 })
+                    m.sets[5].elems.push(fi)
+                }
+                if k + 1u64 == nz {
+                    let fi = m.elements.len()
+                    m.elements.push(mesh.Element { kind: .Quad4, nodes: [n4, n5, n6, n7, 0, 0, 0, 0, 0, 0], nn: 4u8, dim: 2u8 })
+                    m.sets[6].elems.push(fi)
+                }
+            }
+        }
+    }
+    finalize_set_nodes(mut m)
+    m
+}
+
+pub fn generate_box_hex8(nx: u64, ny: u64, nz: u64, lx: f64, ly: f64, lz: f64, domain_name: str) -> mesh.Mesh {
+    let ys = uniform_coords(ny, ly)
+    build_hex_with_y(nx, ny, nz, lx, ys.view_of(), lz, domain_name)
+}
+
+pub fn generate_channel_graded_hex8(nx: u64, ny: u64, nz: u64, lx: f64, ly: f64, lz: f64, first_wall_dy: f64, domain_name: str) -> mesh.Mesh {
+    let ys = graded_channel_y(ny, ly, first_wall_dy)
+    build_hex_with_y(nx, ny, nz, lx, ys.view_of(), lz, domain_name)
+}
+
+// Conforming 6-tet Kuhn decomposition with positive Jacobians across all 6 tets.
+pub fn generate_box_tet4(nx: u64, ny: u64, nz: u64, lx: f64, ly: f64, lz: f64, domain_name: str) -> mesh.Mesh {
+    let m = mesh.empty()
+    let ys = uniform_coords(ny, ly)
+    add_box_nodes_with_y(mut m, nx, ny, nz, lx, ys.view_of(), lz)
+    let sx = nx + 1u64
+    let sxy = sx * (ny + 1u64)
+
+    m.sets.push(mesh.SetInfo { name: domain_name.clone(), dim: 3u8, elems: Vec.new<u64>(), nodes: Vec.new<u64>() })
+    m.sets.push(mesh.SetInfo { name: "xmin".clone(), dim: 2u8, elems: Vec.new<u64>(), nodes: Vec.new<u64>() })
+    m.sets.push(mesh.SetInfo { name: "xmax".clone(), dim: 2u8, elems: Vec.new<u64>(), nodes: Vec.new<u64>() })
+    m.sets.push(mesh.SetInfo { name: "ymin".clone(), dim: 2u8, elems: Vec.new<u64>(), nodes: Vec.new<u64>() })
+    m.sets.push(mesh.SetInfo { name: "ymax".clone(), dim: 2u8, elems: Vec.new<u64>(), nodes: Vec.new<u64>() })
+    m.sets.push(mesh.SetInfo { name: "zmin".clone(), dim: 2u8, elems: Vec.new<u64>(), nodes: Vec.new<u64>() })
+    m.sets.push(mesh.SetInfo { name: "zmax".clone(), dim: 2u8, elems: Vec.new<u64>(), nodes: Vec.new<u64>() })
+
+    for k in 0..nz {
+        for j in 0..ny {
+            for i in 0..nx {
+                let n0 = i + sx * j + sxy * k
+                let n1 = n0 + 1u64
+                let n2 = n1 + sx
+                let n3 = n0 + sx
+                let n4 = n0 + sxy
+                let n5 = n1 + sxy
+                let n6 = n2 + sxy
+                let n7 = n3 + sxy
+                let tets: [[u64; 4]; 6] = [
+                    [n0, n1, n2, n6],
+                    [n0, n2, n3, n6],
+                    [n0, n5, n1, n6],
+                    [n0, n4, n5, n6],
+                    [n0, n3, n7, n6],
+                    [n0, n7, n4, n6],
+                ]
+                for t in 0..6u64 {
+                    let ei = m.elements.len()
+                    m.elements.push(mesh.Element { kind: .Tet4, nodes: [tets[t][0], tets[t][1], tets[t][2], tets[t][3], 0, 0, 0, 0, 0, 0], nn: 4u8, dim: 3u8 })
+                    m.sets[0].elems.push(ei)
+                }
+                if i == 0u64 {
+                    let f1 = m.elements.len(); m.elements.push(mesh.Element { kind: .Tri3, nodes: [n0, n3, n7, 0, 0, 0, 0, 0, 0, 0], nn: 3u8, dim: 2u8 }); m.sets[1].elems.push(f1)
+                    let f2 = m.elements.len(); m.elements.push(mesh.Element { kind: .Tri3, nodes: [n0, n7, n4, 0, 0, 0, 0, 0, 0, 0], nn: 3u8, dim: 2u8 }); m.sets[1].elems.push(f2)
+                }
+                if i + 1u64 == nx {
+                    let f1 = m.elements.len(); m.elements.push(mesh.Element { kind: .Tri3, nodes: [n1, n2, n6, 0, 0, 0, 0, 0, 0, 0], nn: 3u8, dim: 2u8 }); m.sets[2].elems.push(f1)
+                    let f2 = m.elements.len(); m.elements.push(mesh.Element { kind: .Tri3, nodes: [n1, n6, n5, 0, 0, 0, 0, 0, 0, 0], nn: 3u8, dim: 2u8 }); m.sets[2].elems.push(f2)
+                }
+                if j == 0u64 {
+                    let f1 = m.elements.len(); m.elements.push(mesh.Element { kind: .Tri3, nodes: [n0, n1, n5, 0, 0, 0, 0, 0, 0, 0], nn: 3u8, dim: 2u8 }); m.sets[3].elems.push(f1)
+                    let f2 = m.elements.len(); m.elements.push(mesh.Element { kind: .Tri3, nodes: [n0, n5, n4, 0, 0, 0, 0, 0, 0, 0], nn: 3u8, dim: 2u8 }); m.sets[3].elems.push(f2)
+                }
+                if j + 1u64 == ny {
+                    let f1 = m.elements.len(); m.elements.push(mesh.Element { kind: .Tri3, nodes: [n3, n2, n6, 0, 0, 0, 0, 0, 0, 0], nn: 3u8, dim: 2u8 }); m.sets[4].elems.push(f1)
+                    let f2 = m.elements.len(); m.elements.push(mesh.Element { kind: .Tri3, nodes: [n3, n6, n7, 0, 0, 0, 0, 0, 0, 0], nn: 3u8, dim: 2u8 }); m.sets[4].elems.push(f2)
+                }
+                if k == 0u64 {
+                    let f1 = m.elements.len(); m.elements.push(mesh.Element { kind: .Tri3, nodes: [n0, n1, n2, 0, 0, 0, 0, 0, 0, 0], nn: 3u8, dim: 2u8 }); m.sets[5].elems.push(f1)
+                    let f2 = m.elements.len(); m.elements.push(mesh.Element { kind: .Tri3, nodes: [n0, n2, n3, 0, 0, 0, 0, 0, 0, 0], nn: 3u8, dim: 2u8 }); m.sets[5].elems.push(f2)
+                }
+                if k + 1u64 == nz {
+                    let f1 = m.elements.len(); m.elements.push(mesh.Element { kind: .Tri3, nodes: [n4, n5, n6, 0, 0, 0, 0, 0, 0, 0], nn: 3u8, dim: 2u8 }); m.sets[6].elems.push(f1)
+                    let f2 = m.elements.len(); m.elements.push(mesh.Element { kind: .Tri3, nodes: [n4, n6, n7, 0, 0, 0, 0, 0, 0, 0], nn: 3u8, dim: 2u8 }); m.sets[6].elems.push(f2)
+                }
+            }
+        }
+    }
+    finalize_set_nodes(mut m)
+    m
+}
+
+fn midpoint_node(mut m: mesh.Mesh, mut edge_map: Map<u64, u64>, a: u64, b: u64) -> u64 {
+    let lo = if a < b { a } else { b }
+    let hi = if a < b { b } else { a }
+    let ekey = (lo << 32) | (hi & 0xffffffffu64)
+    match edge_map.lookup(ekey) {
+        .Some(idx) => idx,
+        .None => {
+            let pa = m.nodes[lo]
+            let pb = m.nodes[hi]
+            let idx = m.nodes.len()
+            let tag = idx + 1u64
+            m.node_tags.push(tag)
+            m.node_map.insert(tag, idx)
+            m.nodes.push([0.5_f64 * (pa[0] + pb[0]), 0.5_f64 * (pa[1] + pb[1]), 0.5_f64 * (pa[2] + pb[2])])
+            edge_map.insert(ekey, idx)
+            idx
+        }
+    }
+}
+
+// Quadratic Tet10 + Tri6 box mesh in VTK node order.
+pub fn generate_box_tet10(nx: u64, ny: u64, nz: u64, lx: f64, ly: f64, lz: f64, domain_name: str) -> mesh.Mesh {
+    let base = generate_box_tet4(nx, ny, nz, lx, ly, lz, domain_name)
+    let m = mesh.empty()
+    for i in 0..base.nodes.len() {
+        m.nodes.push(base.nodes[i])
+        m.node_tags.push(base.node_tags[i])
+        m.node_map.insert(base.node_tags[i], i)
+    }
+    for si in 0..base.sets.len() {
+        m.sets.push(mesh.SetInfo { name: base.sets[si].name.clone(), dim: base.sets[si].dim, elems: Vec.new<u64>(), nodes: Vec.new<u64>() })
+    }
+    let edge_map = Map.new<u64, u64>()
+    let elem_remap = Vec.filled(base.elements.len(), 0u64)
+    for ei in 0..base.elements.len() {
+        let el = base.elements[ei]
+        if el.kind is .Tet4 {
+            let n0 = el.nodes[0]; let n1 = el.nodes[1]; let n2 = el.nodes[2]; let n3 = el.nodes[3]
+            let n4 = midpoint_node(mut m, mut edge_map, n0, n1)
+            let n5 = midpoint_node(mut m, mut edge_map, n1, n2)
+            let n6 = midpoint_node(mut m, mut edge_map, n2, n0)
+            let n7 = midpoint_node(mut m, mut edge_map, n0, n3)
+            let n8 = midpoint_node(mut m, mut edge_map, n1, n3)
+            let n9 = midpoint_node(mut m, mut edge_map, n2, n3)
+            let new_i = m.elements.len()
+            m.elements.push(mesh.Element { kind: .Tet10, nodes: [n0, n1, n2, n3, n4, n5, n6, n7, n8, n9], nn: 10u8, dim: 3u8 })
+            elem_remap[ei] = new_i
+        } else if el.kind is .Tri3 {
+            let n0 = el.nodes[0]; let n1 = el.nodes[1]; let n2 = el.nodes[2]
+            let n3 = midpoint_node(mut m, mut edge_map, n0, n1)
+            let n4 = midpoint_node(mut m, mut edge_map, n1, n2)
+            let n5 = midpoint_node(mut m, mut edge_map, n2, n0)
+            let new_i = m.elements.len()
+            m.elements.push(mesh.Element { kind: .Tri6, nodes: [n0, n1, n2, n3, n4, n5, 0, 0, 0, 0], nn: 6u8, dim: 2u8 })
+            elem_remap[ei] = new_i
+        }
+    }
+    for si in 0..base.sets.len() {
+        for k in 0..base.sets[si].elems.len() {
+            m.sets[si].elems.push(elem_remap[base.sets[si].elems[k]])
+        }
+    }
+    finalize_set_nodes(mut m)
+    m
+}
+
+fn gmsh_type_of(kind: mesh.ElemKind) -> u64 {
+    match kind {
+        .Line2 => 1u64, .Tri3 => 2u64, .Quad4 => 3u64, .Tet4 => 4u64,
+        .Hex8 => 5u64, .Prism6 => 6u64, .Pyramid5 => 7u64, .Line3 => 8u64,
+        .Tri6 => 9u64, .Tet10 => 11u64, .Quad8 => 16u64,
+    }
+}
+
+fn su2_type_of(kind: mesh.ElemKind) -> u64 {
+    match kind {
+        .Line2 => 3u64, .Tri3 => 5u64, .Quad4 => 9u64, .Tet4 => 10u64,
+        .Hex8 => 12u64, .Prism6 => 13u64, .Pyramid5 => 14u64,
+        _ => 0u64,
+    }
+}
+
+pub fn write_msh41(m: mesh.Mesh) -> str {
+    let s = "$$MeshFormat\n4.1 0 8\n$$EndMeshFormat\n".clone()
+    s.push("$$PhysicalNames\n${m.sets.len()}\n")
+    for si in 0..m.sets.len() {
+        let ptag = si + 1u64
+        s.push("${m.sets[si].dim} ${ptag} \"${m.sets[si].name}\"\n")
+    }
+    s.push("$$EndPhysicalNames\n")
+
+    // One entity per physical set (sufficient for clean MSH 4.1 round-trip).
+    let n_ent_2: u64 = 0
+    let n_ent_3: u64 = 0
+    for si in 0..m.sets.len() {
+        if m.sets[si].dim == 2u8 { n_ent_2 += 1u64 }
+        if m.sets[si].dim == 3u8 { n_ent_3 += 1u64 }
+    }
+    s.push("$$Entities\n0 0 ${n_ent_2} ${n_ent_3}\n")
+    for si in 0..m.sets.len() {
+        if m.sets[si].dim == 2u8 {
+            let ptag = si + 1u64
+            s.push("${ptag} 0 0 0 1 1 1 1 ${ptag} 0\n")
+        }
+    }
+    for si in 0..m.sets.len() {
+        if m.sets[si].dim == 3u8 {
+            let ptag = si + 1u64
+            s.push("${ptag} 0 0 0 1 1 1 1 ${ptag} 0\n")
+        }
+    }
+    s.push("$$EndEntities\n")
+
+    let nn = m.nodes.len()
+    s.push("$$Nodes\n1 ${nn} 1 ${nn}\n3 1 0 ${nn}\n")
+    for i in 0..nn { s.push("${i + 1u64}\n") }
+    for i in 0..nn {
+        let p = m.nodes[i]
+        s.push("${p[0]} ${p[1]} ${p[2]}\n")
+    }
+    s.push("$$EndNodes\n")
+
+    let total_e: u64 = 0
+    for si in 0..m.sets.len() { total_e += m.sets[si].elems.len() }
+    s.push("$$Elements\n${m.sets.len()} ${total_e} 1 ${total_e}\n")
+    let eid: u64 = 1
+    for si in 0..m.sets.len() {
+        let st = m.sets[si]
+        if st.elems.len() == 0u64 { continue }
+        let ptag = si + 1u64
+        let btype = gmsh_type_of(m.elements[st.elems[0]].kind)
+        s.push("${st.dim} ${ptag} ${btype} ${st.elems.len()}\n")
+        for k in 0..st.elems.len() {
+            let el = m.elements[st.elems[k]]
+            s.push("${eid}")
+            eid += 1u64
+            for a in 0..el.nn.to_u64() {
+                let idx = if el.kind is .Tet10 && a == 8u64 {
+                    9u64
+                } else if el.kind is .Tet10 && a == 9u64 {
+                    8u64
+                } else {
+                    a
+                }
+                s.push(" ${el.nodes[idx] + 1u64}")
+            }
+            s.push("\n")
+        }
+    }
+    s.push("$$EndElements\n")
+    s
+}
+
+pub fn write_msh22(m: mesh.Mesh) -> str {
+    let s = "$$MeshFormat\n2.2 0 8\n$$EndMeshFormat\n".clone()
+    s.push("$$PhysicalNames\n${m.sets.len()}\n")
+    for si in 0..m.sets.len() {
+        s.push("${m.sets[si].dim} ${si + 1u64} \"${m.sets[si].name}\"\n")
+    }
+    s.push("$$EndPhysicalNames\n")
+    s.push("$$Nodes\n${m.nodes.len()}\n")
+    for i in 0..m.nodes.len() {
+        let p = m.nodes[i]
+        s.push("${i + 1u64} ${p[0]} ${p[1]} ${p[2]}\n")
+    }
+    s.push("$$EndNodes\n")
+    let total_e: u64 = 0
+    for si in 0..m.sets.len() { total_e += m.sets[si].elems.len() }
+    s.push("$$Elements\n${total_e}\n")
+    let eid: u64 = 1
+    for si in 0..m.sets.len() {
+        let ptag = si + 1u64
+        for k in 0..m.sets[si].elems.len() {
+            let el = m.elements[m.sets[si].elems[k]]
+            let btype = gmsh_type_of(el.kind)
+            s.push("${eid} ${btype} 2 ${ptag} ${ptag}")
+            eid += 1u64
+            for a in 0..el.nn.to_u64() {
+                let idx = if el.kind is .Tet10 && a == 8u64 {
+                    9u64
+                } else if el.kind is .Tet10 && a == 9u64 {
+                    8u64
+                } else {
+                    a
+                }
+                s.push(" ${el.nodes[idx] + 1u64}")
+            }
+            s.push("\n")
+        }
+    }
+    s.push("$$EndElements\n")
+    s
+}
+
+pub fn write_su2(m: mesh.Mesh, domain_dim: u8) -> str {
+    let s = "NDIME= ${domain_dim}\n".clone()
+    let dom_elems = Vec.new<u64>()
+    let bnd_sets = Vec.new<u64>()
+    for ei in 0..m.elements.len() {
+        if m.elements[ei].dim == domain_dim { dom_elems.push(ei) }
+    }
+    for si in 0..m.sets.len() {
+        if m.sets[si].dim == domain_dim - 1u8 { bnd_sets.push(si) }
+    }
+    s.push("NPOIN= ${m.nodes.len()}\n")
+    for i in 0..m.nodes.len() {
+        let p = m.nodes[i]
+        if domain_dim >= 3u8 {
+            s.push("${p[0]} ${p[1]} ${p[2]} ${i}\n")
+        } else {
+            s.push("${p[0]} ${p[1]} ${i}\n")
+        }
+    }
+    s.push("NELEM= ${dom_elems.len()}\n")
+    for k in 0..dom_elems.len() {
+        let el = m.elements[dom_elems[k]]
+        s.push("${su2_type_of(el.kind)}")
+        for a in 0..el.nn.to_u64() { s.push(" ${el.nodes[a]}") }
+        s.push("\n")
+    }
+    s.push("NMARK= ${bnd_sets.len()}\n")
+    for bi in 0..bnd_sets.len() {
+        let st = m.sets[bnd_sets[bi]]
+        s.push("MARKER_TAG= ${st.name}\nMARKER_ELEMS= ${st.elems.len()}\n")
+        for k in 0..st.elems.len() {
+            let el = m.elements[st.elems[k]]
+            s.push("${su2_type_of(el.kind)}")
+            for a in 0..el.nn.to_u64() { s.push(" ${el.nodes[a]}") }
+            s.push("\n")
+        }
+    }
+    s
+}
+
+pub fn verify_generated_mesh(
+    m: mesh.Mesh,
+    domain_dim: u8,
+    domain_groups: [str],
+    required_groups: [str],
+    min_scaled_jac: f64,
+    max_aspect_ratio: f64,
+) -> MeshGateReport {
+    let summary = mesh.mesh_quality_summary(m, domain_dim)
+    let (uncovered, overlapping) = mesh.check_domain_group_coverage(m, domain_dim, domain_groups)
+    let empty_groups = Vec.new<str>()
+    for gi in 0..required_groups.len() {
+        let gname = required_groups[gi]
+        match m.set_index(gname) {
+            .None => empty_groups.push(gname.clone()),
+            .Some(si) => {
+                if m.sets[si].elems.len() == 0u64 { empty_groups.push(gname.clone()) }
+            }
+        }
+    }
+    let passed = summary.valid
+        && uncovered == 0u64
+        && overlapping == 0u64
+        && empty_groups.len() == 0u64
+        && summary.min_scaled_jacobian >= min_scaled_jac
+        && summary.max_aspect_ratio <= max_aspect_ratio
+    let reason = if passed {
+        "ok".clone()
+    } else if empty_groups.len() > 0u64 {
+        "empty_physical_group:${empty_groups[0]}".clone()
+    } else if uncovered > 0u64 || overlapping > 0u64 {
+        "domain_group_coverage_failed".clone()
+    } else if !summary.valid {
+        "inverted_or_degenerate_elements".clone()
+    } else {
+        "quality_gate_failed".clone()
+    }
+    MeshGateReport { passed, summary, uncovered_domain: uncovered, overlapping_domain: overlapping, empty_groups, reason }
+}

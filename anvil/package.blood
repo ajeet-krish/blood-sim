@@ -1,4 +1,10 @@
 Package {
     name: "anvil"
-    version: "0.1.0"
+    version: "0.2.0"
+    entry: "anvil.main"
+    deps: [
+        Dep { name: "contract" },
+        Dep { name: "mesh" },
+        Dep { name: "guard" },
+    ]
 }

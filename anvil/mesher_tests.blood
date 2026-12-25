@@ -1,0 +1,49 @@
+namespace anvil.mesher_tests
+
+test "test_box_tet10_msh41_roundtrip_and_quality_gate" {
+    let m = anvil.mesher.generate_box_tet10(4u64, 2u64, 2u64, 0.2_f64, 0.1_f64, 0.05_f64, "solid")
+    let text = anvil.mesher.write_msh41(m)
+    let parsed = mesh.parse_auto(text)
+    assert parsed.error is .None
+    assert parsed.kind_count(.Tet10) == 96u64
+    assert parsed.kind_count(.Tri6) == 80u64
+
+    let dom: [str; 1] = ["solid".clone()]
+    let req: [str; 7] = ["solid".clone(), "xmin".clone(), "xmax".clone(), "ymin".clone(), "ymax".clone(), "zmin".clone(), "zmax".clone()]
+    let rep = anvil.mesher.verify_generated_mesh(parsed, 3u8, dom, req, 0.15_f64, 10.0_f64)
+    assert rep.passed
+    assert rep.uncovered_domain == 0u64
+    assert rep.overlapping_domain == 0u64
+    assert (rep.summary.total_measure - 0.001_f64).abs() < 1.0e-10_f64
+}
+
+test "test_channel_graded_hex8_msh22_and_su2_roundtrip" {
+    let first_dy = 0.0005_f64
+    let m = anvil.mesher.generate_channel_graded_hex8(4u64, 8u64, 2u64, 0.1_f64, 0.02_f64, 0.01_f64, first_dy, "fluid")
+    let m22 = mesh.parse_auto(anvil.mesher.write_msh22(m))
+    assert m22.error is .None
+    assert m22.kind_count(.Hex8) == 64u64
+
+    let su2 = mesh.parse_auto(anvil.mesher.write_su2(m, 3u8))
+    assert su2.error is .None
+    assert su2.kind_count(.Hex8) == 64u64
+
+    let dom: [str; 1] = ["fluid".clone()]
+    let req: [str; 3] = ["fluid".clone(), "ymin".clone(), "ymax".clone()]
+    let rep = anvil.mesher.verify_generated_mesh(m22, 3u8, dom, req, 0.5_f64, 100.0_f64)
+    assert rep.passed
+    assert (rep.summary.total_measure - (0.1_f64 * 0.02_f64 * 0.01_f64)).abs() < 1.0e-12_f64
+    // Verify wall-adjacent grading is significantly finer than uniform dy = 0.0025.
+    let y0 = m.nodes[0][1]
+    let y1 = m.nodes[5][1]
+    assert (y1 - y0) < 0.0015_f64
+}
+
+test "test_fail_closed_on_missing_required_group" {
+    let m = anvil.mesher.generate_box_hex8(1u64, 1u64, 1u64, 1.0_f64, 1.0_f64, 1.0_f64, "solid")
+    let dom: [str; 1] = ["solid".clone()]
+    let req: [str; 2] = ["solid".clone(), "missing_face".clone()]
+    let rep = anvil.mesher.verify_generated_mesh(m, 3u8, dom, req, 0.5_f64, 5.0_f64)
+    assert !rep.passed
+    assert rep.reason == "empty_physical_group:missing_face"
+}
