@@ -1,0 +1,249 @@
+namespace crucible.shell
+
+// 4-node Mindlin-Reissner plate/shell element (3 DOFs/node: w, theta_x, theta_y)
+// with 2x2 bending Gauss quadrature and 1-point selective reduced shear
+// integration to prevent shear locking, plus 2-way Aitken FSI coupling.
+
+pub struct PlateOutcome {
+    pub disp: Vec<f64>
+    pub max_w_m: f64
+    pub rel_residual: f64
+    pub failure_code: str
+}
+
+pub struct FsiCoupledOutcome {
+    pub max_w_m: f64
+    pub iterations: u64
+    pub final_res: f64
+    pub converged: bool
+}
+
+fn q4_shape(xi: f64, eta: f64, mut n: [f64; 4], mut dn: [f64; 8]) {
+    let xs: [f64; 4] = [-1.0, 1.0, 1.0, -1.0]
+    let es: [f64; 4] = [-1.0, -1.0, 1.0, 1.0]
+    for i in 0..4u64 {
+        n[i] = 0.25_f64 * (1.0_f64 + xs[i] * xi) * (1.0_f64 + es[i] * eta)
+        dn[i * 2u64] = 0.25_f64 * xs[i] * (1.0_f64 + es[i] * eta)
+        dn[i * 2u64 + 1u64] = 0.25_f64 * (1.0_f64 + xs[i] * xi) * es[i]
+    }
+}
+
+pub fn solve_mindlin_plate_q4(
+    m: mesh.Mesh,
+    E: f64,
+    nu: f64,
+    thickness: f64,
+    fixed_dofs: [bool],
+    pressure_pa: f64,
+) -> PlateOutcome {
+    let nnodes = m.nodes.len()
+    let ndof_total = nnodes * 3u64
+    let dof_map = Vec.filled(ndof_total, -1i64)
+    let n_free: u64 = 0
+    for i in 0..ndof_total {
+        if i >= fixed_dofs.len() || !fixed_dofs[i] {
+            dof_map[i] = n_free.to_i64()
+            n_free += 1u64
+        }
+    }
+
+    let d_bend = (E * thickness * thickness * thickness) / (12.0_f64 * (1.0_f64 - nu * nu))
+    let db: [f64; 9] = [
+        d_bend, d_bend * nu, 0.0_f64,
+        d_bend * nu, d_bend, 0.0_f64,
+        0.0_f64, 0.0_f64, d_bend * 0.5_f64 * (1.0_f64 - nu),
+    ]
+    let g_shear = E / (2.0_f64 * (1.0_f64 + nu))
+    let ds = (5.0_f64 / 6.0_f64) * g_shear * thickness
+
+    let g = 0.5773502691896257_f64
+    let gx: [f64; 4] = [-g, g, g, -g]
+    let ge: [f64; 4] = [-g, -g, g, g]
+    let kt = Vec.new<linalg.Triplet>()
+    let rhs = Vec.filled(n_free, 0.0_f64)
+
+    for ei in 0..m.elements.len() {
+        let el = m.elements[ei]
+        if !(el.kind is .Quad4) { continue }
+        let coords: [f64; 8] = [0.0_f64; 8]
+        for a in 0..4u64 {
+            let p = m.nodes[el.nodes[a]]
+            coords[a * 2u64] = p[0]
+            coords[a * 2u64 + 1u64] = p[1]
+        }
+        let ke: [f64; 144] = [0.0_f64; 144]
+        let fe: [f64; 12] = [0.0_f64; 12]
+        let n: [f64; 4] = [0.0_f64; 4]
+        let dn: [f64; 8] = [0.0_f64; 8]
+        let bb: [f64; 36] = [0.0_f64; 36]
+        let dbb: [f64; 36] = [0.0_f64; 36]
+
+        // 2x2 Gauss quadrature for bending stiffness and transverse pressure load.
+        for gp in 0..4u64 {
+            q4_shape(gx[gp], ge[gp], mut n, mut dn)
+            let j00 = 0.0_f64; let j01 = 0.0_f64; let j10 = 0.0_f64; let j11 = 0.0_f64
+            for a in 0..4u64 {
+                let gi = a * 2u64
+                j00 += dn[gi] * coords[gi]; j01 += dn[gi] * coords[gi + 1u64]
+                j10 += dn[gi + 1u64] * coords[gi]; j11 += dn[gi + 1u64] * coords[gi + 1u64]
+            }
+            let det = (j00 * j11 - j01 * j10).abs()
+            let inv_det = 1.0_f64 / (j00 * j11 - j01 * j10)
+            let i00 = j11 * inv_det; let i01 = -j01 * inv_det
+            let i10 = -j10 * inv_det; let i11 = j00 * inv_det
+
+            for k in 0..36u64 { bb[k] = 0.0_f64; dbb[k] = 0.0_f64 }
+            for a in 0..4u64 {
+                let gi = a * 2u64
+                let dndx = i00 * dn[gi] + i01 * dn[gi + 1u64]
+                let dndy = i10 * dn[gi] + i11 * dn[gi + 1u64]
+                let b_tx = (a * 3u64 + 1u64) * 3u64
+                let b_ty = (a * 3u64 + 2u64) * 3u64
+                bb[b_tx] = dndx
+                bb[b_tx + 2u64] = dndy
+                bb[b_ty + 1u64] = dndy
+                bb[b_ty + 2u64] = dndx
+                fe[a * 3u64] += det * n[a] * pressure_pa
+            }
+            for a in 0..12u64 {
+                for r in 0..3u64 {
+                    dbb[a * 3u64 + r] = db[r * 3u64] * bb[a * 3u64]
+                        + db[r * 3u64 + 1u64] * bb[a * 3u64 + 1u64]
+                        + db[r * 3u64 + 2u64] * bb[a * 3u64 + 2u64]
+                }
+            }
+            for a in 0..12u64 {
+                for b in 0..12u64 {
+                    let s = bb[a * 3u64] * dbb[b * 3u64]
+                        + bb[a * 3u64 + 1u64] * dbb[b * 3u64 + 1u64]
+                        + bb[a * 3u64 + 2u64] * dbb[b * 3u64 + 2u64]
+                    ke[a * 12u64 + b] += det * s
+                }
+            }
+        }
+
+        // 1-point selective reduced integration at (0, 0) for transverse shear.
+        q4_shape(0.0_f64, 0.0_f64, mut n, mut dn)
+        let j00 = 0.0_f64; let j01 = 0.0_f64; let j10 = 0.0_f64; let j11 = 0.0_f64
+        for a in 0..4u64 {
+            let gi = a * 2u64
+            j00 += dn[gi] * coords[gi]; j01 += dn[gi] * coords[gi + 1u64]
+            j10 += dn[gi + 1u64] * coords[gi]; j11 += dn[gi + 1u64] * coords[gi + 1u64]
+        }
+        let det0 = (j00 * j11 - j01 * j10).abs()
+        let inv_det0 = 1.0_f64 / (j00 * j11 - j01 * j10)
+        let i00 = j11 * inv_det0; let i01 = -j01 * inv_det0
+        let i10 = -j10 * inv_det0; let i11 = j00 * inv_det0
+        let bs: [f64; 24] = [0.0_f64; 24]
+        for a in 0..4u64 {
+            let gi = a * 2u64
+            let dndx = i00 * dn[gi] + i01 * dn[gi + 1u64]
+            let dndy = i10 * dn[gi] + i11 * dn[gi + 1u64]
+            let b_w = (a * 3u64) * 2u64
+            let b_tx = (a * 3u64 + 1u64) * 2u64
+            let b_ty = (a * 3u64 + 2u64) * 2u64
+            bs[b_w] = dndx; bs[b_w + 1u64] = dndy
+            bs[b_tx] = n[a]
+            bs[b_ty + 1u64] = n[a]
+        }
+        let ws = 4.0_f64 * det0 * ds
+        for a in 0..12u64 {
+            for b in 0..12u64 {
+                let s = bs[a * 2u64] * bs[b * 2u64] + bs[a * 2u64 + 1u64] * bs[b * 2u64 + 1u64]
+                ke[a * 12u64 + b] += ws * s
+            }
+        }
+
+        for a in 0..12u64 {
+            let ga = el.nodes[a / 3u64] * 3u64 + (a % 3u64)
+            let fa = dof_map[ga]
+            if fa < 0 { continue }
+            rhs[fa.to_u64()] += fe[a]
+            for b in 0..12u64 {
+                let gb = el.nodes[b / 3u64] * 3u64 + (b % 3u64)
+                let fb = dof_map[gb]
+                if fb >= 0 {
+                    kt.push(linalg.Triplet { row: fa.to_u64(), col: fb.to_u64(), val: ke[a * 12u64 + b] })
+                }
+            }
+        }
+    }
+
+    let u_full = Vec.filled(ndof_total, 0.0_f64)
+    let rel_res = 0.0_f64
+    let fail_code = "".clone()
+    if n_free > 0 {
+        let amat = linalg.build_csr(n_free, mut kt)
+        let out = if n_free <= 4000u64 {
+            linalg.solve_sparse_ldlt(amat, rhs.view_of())
+        } else {
+            linalg.solve_pcg(amat, rhs.view_of(), linalg.SolveOptions { max_iter: 4000u64, tol: 1.0e-10_f64, precond: .Amg })
+        }
+        rel_res = out.rel_residual
+        if !out.converged || out.singular || out.nonfinite {
+            fail_code = "plate_solve_failed".clone()
+        } else {
+            for i in 0..ndof_total {
+                if dof_map[i] >= 0 { u_full[i] = out.x[dof_map[i].to_u64()] }
+            }
+        }
+    }
+    let max_w = 0.0_f64
+    for i in 0..nnodes {
+        let wa = u_full[i * 3u64].abs()
+        if wa > max_w { max_w = wa }
+    }
+    PlateOutcome { disp: u_full, max_w_m: max_w, rel_residual: rel_res, failure_code: fail_code }
+}
+
+// Partitioned 2-way aero-elastic FSI panel solver using exchange.aitken_relax.
+pub fn solve_2way_fsi_panel(
+    m: mesh.Mesh,
+    E: f64,
+    nu: f64,
+    thickness: f64,
+    fixed_dofs: [bool],
+    base_pressure_pa: f64,
+    aero_feedback_pa_per_m: f64,
+    max_iter: u64,
+    tol: f64,
+) -> FsiCoupledOutcome {
+    let w_cur = 0.0_f64
+    let prev_res = 0.0_f64
+    let omega = 0.5_f64
+    let it: u64 = 0
+    let final_res = 1.0_f64
+    let converged = false
+
+    while it < max_iter {
+        let p_eff = base_pressure_pa + aero_feedback_pa_per_m * w_cur
+        let pl = solve_mindlin_plate_q4(m, E, nu, thickness, fixed_dofs, p_eff)
+        if !pl.failure_code.is_empty() {
+            return FsiCoupledOutcome { max_w_m: w_cur, iterations: it, final_res: 1.0_f64, converged: false }
+        }
+        let w_struct = pl.max_w_m
+        let res = w_struct - w_cur
+        let denom = if w_struct.abs() > 1.0e-12_f64 { w_struct.abs() } else { 1.0_f64 }
+        final_res = res.abs() / denom
+        it += 1u64
+        if final_res <= tol {
+            w_cur = w_struct
+            converged = true
+            break
+        }
+        if it == 1u64 {
+            w_cur = w_struct
+            prev_res = res
+        } else {
+            let pd: [f64; 1] = [w_cur]
+            let cd: [f64; 1] = [w_struct]
+            let pr: [f64; 1] = [prev_res]
+            let cr: [f64; 1] = [res]
+            let (relaxed, next_om) = exchange.aitken_relax(pd, cd, pr, cr, omega)
+            w_cur = relaxed[0]
+            omega = next_om
+            prev_res = res
+        }
+    }
+    FsiCoupledOutcome { max_w_m: w_cur, iterations: it, final_res, converged }
+}

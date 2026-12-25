@@ -6,6 +6,8 @@ Package {
         Dep { name: "contract" },
         Dep { name: "linalg" },
         Dep { name: "mesh" },
+        Dep { name: "exchange" },
+        Dep { name: "guard" },
         Dep { name: "vv" },
     ]
 }
