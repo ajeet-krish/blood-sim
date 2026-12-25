@@ -1,0 +1,467 @@
+namespace mesh
+
+// Unified element quality metrics and physical group coverage verification.
+
+@derive(Show, Copy)
+pub struct ElemQuality {
+    pub measure: f64
+    pub min_jacobian: f64
+    pub scaled_jacobian: f64
+    pub aspect_ratio: f64
+    pub valid: bool
+}
+
+@derive(Show, Copy)
+pub struct MeshQualitySummary {
+    pub domain_count: u64
+    pub degenerate_count: u64
+    pub inverted_count: u64
+    pub min_measure: f64
+    pub min_scaled_jacobian: f64
+    pub max_aspect_ratio: f64
+    pub total_measure: f64
+    pub valid: bool
+}
+
+fn vec_sub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+fn vec_dot(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn vec_cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+fn vec_norm(a: [f64; 3]) -> f64 {
+    vec_dot(a, a).sqrt()
+}
+
+fn det3(c0: [f64; 3], c1: [f64; 3], c2: [f64; 3]) -> f64 {
+    vec_dot(c0, vec_cross(c1, c2))
+}
+
+fn scaled_jac3(c0: [f64; 3], c1: [f64; 3], c2: [f64; 3]) -> (f64, f64) {
+    let d = det3(c0, c1, c2)
+    let denom = vec_norm(c0) * vec_norm(c1) * vec_norm(c2)
+    if denom <= 0.0_f64 { (d, 0.0_f64) } else { (d, d / denom) }
+}
+
+fn scaled_jac2(e0: [f64; 3], e1: [f64; 3]) -> (f64, f64) {
+    let area2 = vec_norm(vec_cross(e0, e1))
+    let denom = vec_norm(e0) * vec_norm(e1)
+    if denom <= 0.0_f64 { (area2, 0.0_f64) } else { (area2, area2 / denom) }
+}
+
+fn edge_ratio(m: Mesh, el: Element, pairs: [u64], npairs: u64) -> f64 {
+    let lmin = 0.0_f64
+    let lmax = 0.0_f64
+    for p in 0..npairs {
+        let a = m.nodes[el.nodes[pairs[2u64 * p]]]
+        let b = m.nodes[el.nodes[pairs[2u64 * p + 1u64]]]
+        let len = vec_norm(vec_sub(b, a))
+        if p == 0 {
+            lmin = len
+            lmax = len
+        } else {
+            if len < lmin { lmin = len }
+            if len > lmax { lmax = len }
+        }
+    }
+    if lmin <= 0.0_f64 { 1.0e30_f64 } else { lmax / lmin }
+}
+
+fn tet_vol_signed(p0: [f64; 3], p1: [f64; 3], p2: [f64; 3], p3: [f64; 3]) -> f64 {
+    det3(vec_sub(p1, p0), vec_sub(p2, p0), vec_sub(p3, p0)) / 6.0_f64
+}
+
+fn tet10_jacobian(m: Mesh, el: Element, xi: f64, eta: f64, zeta: f64) -> (f64, f64) {
+    // VTK Tet10 order: corners 0..3, edges 4(0,1), 5(1,2), 6(2,0), 7(0,3), 8(1,3), 9(2,3).
+    let l0 = 1.0_f64 - xi - eta - zeta
+    let l1 = xi
+    let l2 = eta
+    let l3 = zeta
+    let dxi: [f64; 10] = [
+        -(4.0_f64 * l0 - 1.0_f64),
+        4.0_f64 * l1 - 1.0_f64,
+        0.0_f64,
+        0.0_f64,
+        4.0_f64 * (l0 - l1),
+        4.0_f64 * l2,
+        -4.0_f64 * l2,
+        -4.0_f64 * l3,
+        4.0_f64 * l3,
+        0.0_f64,
+    ]
+    let deta: [f64; 10] = [
+        -(4.0_f64 * l0 - 1.0_f64),
+        0.0_f64,
+        4.0_f64 * l2 - 1.0_f64,
+        0.0_f64,
+        -4.0_f64 * l1,
+        4.0_f64 * l1,
+        4.0_f64 * (l0 - l2),
+        -4.0_f64 * l3,
+        0.0_f64,
+        4.0_f64 * l3,
+    ]
+    let dzeta: [f64; 10] = [
+        -(4.0_f64 * l0 - 1.0_f64),
+        0.0_f64,
+        0.0_f64,
+        4.0_f64 * l3 - 1.0_f64,
+        -4.0_f64 * l1,
+        0.0_f64,
+        -4.0_f64 * l2,
+        4.0_f64 * (l0 - l3),
+        4.0_f64 * l1,
+        4.0_f64 * l2,
+    ]
+    let c0: [f64; 3] = [0.0_f64; 3]
+    let c1: [f64; 3] = [0.0_f64; 3]
+    let c2: [f64; 3] = [0.0_f64; 3]
+    for k in 0..10u64 {
+        let p = m.nodes[el.nodes[k]]
+        for d in 0..3u64 {
+            c0[d] += dxi[k] * p[d]
+            c1[d] += deta[k] * p[d]
+            c2[d] += dzeta[k] * p[d]
+        }
+    }
+    scaled_jac3(c0, c1, c2)
+}
+
+fn hex8_jacobian(m: Mesh, el: Element, xi: f64, eta: f64, zeta: f64) -> (f64, f64) {
+    let sx: [f64; 8] = [-1.0, 1.0, 1.0, -1.0, -1.0, 1.0, 1.0, -1.0]
+    let sy: [f64; 8] = [-1.0, -1.0, 1.0, 1.0, -1.0, -1.0, 1.0, 1.0]
+    let sz: [f64; 8] = [-1.0, -1.0, -1.0, -1.0, 1.0, 1.0, 1.0, 1.0]
+    let c0: [f64; 3] = [0.0_f64; 3]
+    let c1: [f64; 3] = [0.0_f64; 3]
+    let c2: [f64; 3] = [0.0_f64; 3]
+    for k in 0..8u64 {
+        let px = 1.0_f64 + sx[k] * xi
+        let py = 1.0_f64 + sy[k] * eta
+        let pz = 1.0_f64 + sz[k] * zeta
+        let dxi = 0.125_f64 * sx[k] * py * pz
+        let deta = 0.125_f64 * sy[k] * px * pz
+        let dzeta = 0.125_f64 * sz[k] * px * py
+        let p = m.nodes[el.nodes[k]]
+        for d in 0..3u64 {
+            c0[d] += dxi * p[d]
+            c1[d] += deta * p[d]
+            c2[d] += dzeta * p[d]
+        }
+    }
+    scaled_jac3(c0, c1, c2)
+}
+
+fn tri6_jacobian(m: Mesh, el: Element, xi: f64, eta: f64) -> (f64, f64) {
+    let l0 = 1.0_f64 - xi - eta
+    let l1 = xi
+    let l2 = eta
+    let dxi: [f64; 6] = [
+        -(4.0_f64 * l0 - 1.0_f64),
+        4.0_f64 * l1 - 1.0_f64,
+        0.0_f64,
+        4.0_f64 * (l0 - l1),
+        4.0_f64 * l2,
+        -4.0_f64 * l2,
+    ]
+    let deta: [f64; 6] = [
+        -(4.0_f64 * l0 - 1.0_f64),
+        0.0_f64,
+        4.0_f64 * l2 - 1.0_f64,
+        -4.0_f64 * l1,
+        4.0_f64 * l1,
+        4.0_f64 * (l0 - l2),
+    ]
+    let c0: [f64; 3] = [0.0_f64; 3]
+    let c1: [f64; 3] = [0.0_f64; 3]
+    for k in 0..6u64 {
+        let p = m.nodes[el.nodes[k]]
+        for d in 0..3u64 {
+            c0[d] += dxi[k] * p[d]
+            c1[d] += deta[k] * p[d]
+        }
+    }
+    scaled_jac2(c0, c1)
+}
+
+pub fn eval_element_quality(m: Mesh, el: Element) -> ElemQuality {
+    match el.kind {
+        .Line2 => {
+            let len = vec_norm(vec_sub(m.nodes[el.nodes[1]], m.nodes[el.nodes[0]]))
+            ElemQuality { measure: len, min_jacobian: len, scaled_jacobian: if len > 0.0 { 1.0 } else { 0.0 }, aspect_ratio: 1.0, valid: len > 1.0e-18_f64 }
+        }
+        .Line3 => {
+            let l1 = vec_norm(vec_sub(m.nodes[el.nodes[2]], m.nodes[el.nodes[0]]))
+            let l2 = vec_norm(vec_sub(m.nodes[el.nodes[1]], m.nodes[el.nodes[2]]))
+            let len = l1 + l2
+            ElemQuality { measure: len, min_jacobian: len, scaled_jacobian: if len > 0.0 { 1.0 } else { 0.0 }, aspect_ratio: 1.0, valid: len > 1.0e-18_f64 }
+        }
+        .Tri3 => {
+            let p0 = m.nodes[el.nodes[0]]
+            let p1 = m.nodes[el.nodes[1]]
+            let p2 = m.nodes[el.nodes[2]]
+            let (j, sj) = scaled_jac2(vec_sub(p1, p0), vec_sub(p2, p0))
+            let area = 0.5_f64 * j
+            let pairs: [u64; 6] = [0, 1, 1, 2, 2, 0]
+            let ar = edge_ratio(m, el, pairs, 3)
+            let ok = area > 1.0e-18_f64 && sj > 0.0_f64
+            ElemQuality { measure: area, min_jacobian: j, scaled_jacobian: sj, aspect_ratio: ar, valid: ok }
+        }
+        .Tri6 => {
+            let pxi: [f64; 4] = [0.0, 1.0, 0.0, 1.0 / 3.0]
+            let peta: [f64; 4] = [0.0, 0.0, 1.0, 1.0 / 3.0]
+            let min_j = 0.0_f64
+            let min_sj = 0.0_f64
+            for s in 0..4u64 {
+                let (j, sj) = tri6_jacobian(m, el, pxi[s], peta[s])
+                if s == 0 || j < min_j { min_j = j }
+                if s == 0 || sj < min_sj { min_sj = sj }
+            }
+            let (jc, _) = tri6_jacobian(m, el, 1.0 / 3.0, 1.0 / 3.0)
+            let area = 0.5_f64 * jc
+            let pairs: [u64; 6] = [0, 1, 1, 2, 2, 0]
+            let ar = edge_ratio(m, el, pairs, 3)
+            let ok = area > 1.0e-18_f64 && min_j > 0.0_f64
+            ElemQuality { measure: area, min_jacobian: min_j, scaled_jacobian: min_sj, aspect_ratio: ar, valid: ok }
+        }
+        .Quad4 => {
+            let p0 = m.nodes[el.nodes[0]]
+            let p1 = m.nodes[el.nodes[1]]
+            let p2 = m.nodes[el.nodes[2]]
+            let p3 = m.nodes[el.nodes[3]]
+            let a1 = 0.5_f64 * vec_norm(vec_cross(vec_sub(p1, p0), vec_sub(p2, p0)))
+            let a2 = 0.5_f64 * vec_norm(vec_cross(vec_sub(p2, p0), vec_sub(p3, p0)))
+            let area = a1 + a2
+            let (j0, s0) = scaled_jac2(vec_sub(p1, p0), vec_sub(p3, p0))
+            let (j1, s1) = scaled_jac2(vec_sub(p2, p1), vec_sub(p0, p1))
+            let (j2, s2) = scaled_jac2(vec_sub(p3, p2), vec_sub(p1, p2))
+            let (j3, s3) = scaled_jac2(vec_sub(p0, p3), vec_sub(p2, p3))
+            let min_j = j0
+            if j1 < min_j { min_j = j1 }
+            if j2 < min_j { min_j = j2 }
+            if j3 < min_j { min_j = j3 }
+            let min_sj = s0
+            if s1 < min_sj { min_sj = s1 }
+            if s2 < min_sj { min_sj = s2 }
+            if s3 < min_sj { min_sj = s3 }
+            let pairs: [u64; 8] = [0, 1, 1, 2, 2, 3, 3, 0]
+            let ar = edge_ratio(m, el, pairs, 4)
+            let ok = area > 1.0e-18_f64 && min_j > 0.0_f64
+            ElemQuality { measure: area, min_jacobian: min_j, scaled_jacobian: min_sj, aspect_ratio: ar, valid: ok }
+        }
+        .Quad8 => {
+            let p0 = m.nodes[el.nodes[0]]
+            let p1 = m.nodes[el.nodes[1]]
+            let p2 = m.nodes[el.nodes[2]]
+            let p3 = m.nodes[el.nodes[3]]
+            let a1 = 0.5_f64 * vec_norm(vec_cross(vec_sub(p1, p0), vec_sub(p2, p0)))
+            let a2 = 0.5_f64 * vec_norm(vec_cross(vec_sub(p2, p0), vec_sub(p3, p0)))
+            let area = a1 + a2
+            let (j0, s0) = scaled_jac2(vec_sub(p1, p0), vec_sub(p3, p0))
+            let (j1, s1) = scaled_jac2(vec_sub(p2, p1), vec_sub(p0, p1))
+            let (j2, s2) = scaled_jac2(vec_sub(p3, p2), vec_sub(p1, p2))
+            let (j3, s3) = scaled_jac2(vec_sub(p0, p3), vec_sub(p2, p3))
+            let min_j = j0
+            if j1 < min_j { min_j = j1 }
+            if j2 < min_j { min_j = j2 }
+            if j3 < min_j { min_j = j3 }
+            let min_sj = s0
+            if s1 < min_sj { min_sj = s1 }
+            if s2 < min_sj { min_sj = s2 }
+            if s3 < min_sj { min_sj = s3 }
+            let pairs: [u64; 8] = [0, 1, 1, 2, 2, 3, 3, 0]
+            let ar = edge_ratio(m, el, pairs, 4)
+            let ok = area > 1.0e-18_f64 && min_j > 0.0_f64
+            ElemQuality { measure: area, min_jacobian: min_j, scaled_jacobian: min_sj, aspect_ratio: ar, valid: ok }
+        }
+        .Tet4 => {
+            let p0 = m.nodes[el.nodes[0]]
+            let p1 = m.nodes[el.nodes[1]]
+            let p2 = m.nodes[el.nodes[2]]
+            let p3 = m.nodes[el.nodes[3]]
+            let (d, sj) = scaled_jac3(vec_sub(p1, p0), vec_sub(p2, p0), vec_sub(p3, p0))
+            let vol = d / 6.0_f64
+            let pairs: [u64; 12] = [0, 1, 1, 2, 2, 0, 0, 3, 1, 3, 2, 3]
+            let ar = edge_ratio(m, el, pairs, 6)
+            let ok = vol > 1.0e-22_f64 && d > 0.0_f64
+            ElemQuality { measure: vol, min_jacobian: d, scaled_jacobian: sj, aspect_ratio: ar, valid: ok }
+        }
+        .Tet10 => {
+            let sxi: [f64; 5] = [0.25, 0.0, 1.0, 0.0, 0.0]
+            let seta: [f64; 5] = [0.25, 0.0, 0.0, 1.0, 0.0]
+            let szeta: [f64; 5] = [0.25, 0.0, 0.0, 0.0, 1.0]
+            let min_j = 0.0_f64
+            let min_sj = 0.0_f64
+            for s in 0..5u64 {
+                let (j, sj) = tet10_jacobian(m, el, sxi[s], seta[s], szeta[s])
+                if s == 0 || j < min_j { min_j = j }
+                if s == 0 || sj < min_sj { min_sj = sj }
+            }
+            // 4-point Gauss quadrature on unit tetrahedron (weight 1/24 each).
+            let a = (5.0_f64 - 5.0_f64.sqrt()) / 20.0_f64
+            let b = (5.0_f64 + 3.0_f64 * 5.0_f64.sqrt()) / 20.0_f64
+            let gxi: [f64; 4] = [a, b, a, a]
+            let geta: [f64; 4] = [a, a, b, a]
+            let gzeta: [f64; 4] = [a, a, a, b]
+            let vol = 0.0_f64
+            for g in 0..4u64 {
+                let (jg, _) = tet10_jacobian(m, el, gxi[g], geta[g], gzeta[g])
+                vol += jg / 24.0_f64
+            }
+            let pairs: [u64; 12] = [0, 1, 1, 2, 2, 0, 0, 3, 1, 3, 2, 3]
+            let ar = edge_ratio(m, el, pairs, 6)
+            let ok = vol > 1.0e-22_f64 && min_j > 0.0_f64
+            ElemQuality { measure: vol, min_jacobian: min_j, scaled_jacobian: min_sj, aspect_ratio: ar, valid: ok }
+        }
+        .Hex8 => {
+            let sx: [f64; 8] = [-1.0, 1.0, 1.0, -1.0, -1.0, 1.0, 1.0, -1.0]
+            let sy: [f64; 8] = [-1.0, -1.0, 1.0, 1.0, -1.0, -1.0, 1.0, 1.0]
+            let sz: [f64; 8] = [-1.0, -1.0, -1.0, -1.0, 1.0, 1.0, 1.0, 1.0]
+            let min_j = 0.0_f64
+            let min_sj = 0.0_f64
+            for c in 0..8u64 {
+                let (j, sj) = hex8_jacobian(m, el, sx[c], sy[c], sz[c])
+                if c == 0 || j < min_j { min_j = j }
+                if c == 0 || sj < min_sj { min_sj = sj }
+            }
+            let g = 1.0_f64 / 3.0_f64.sqrt()
+            let vol = 0.0_f64
+            for c in 0..8u64 {
+                let (jg, _) = hex8_jacobian(m, el, sx[c] * g, sy[c] * g, sz[c] * g)
+                vol += jg
+            }
+            let pairs: [u64; 24] = [0, 1, 1, 2, 2, 3, 3, 0, 4, 5, 5, 6, 6, 7, 7, 4, 0, 4, 1, 5, 2, 6, 3, 7]
+            let ar = edge_ratio(m, el, pairs, 12)
+            let ok = vol > 1.0e-22_f64 && min_j > 0.0_f64
+            ElemQuality { measure: vol, min_jacobian: min_j, scaled_jacobian: min_sj, aspect_ratio: ar, valid: ok }
+        }
+        .Prism6 => {
+            let p0 = m.nodes[el.nodes[0]]
+            let p1 = m.nodes[el.nodes[1]]
+            let p2 = m.nodes[el.nodes[2]]
+            let p3 = m.nodes[el.nodes[3]]
+            let p4 = m.nodes[el.nodes[4]]
+            let p5 = m.nodes[el.nodes[5]]
+            let vol = tet_vol_signed(p0, p1, p2, p3) + tet_vol_signed(p1, p2, p3, p4) + tet_vol_signed(p2, p3, p4, p5)
+            let (j0, s0) = scaled_jac3(vec_sub(p1, p0), vec_sub(p2, p0), vec_sub(p3, p0))
+            let (j1, s1) = scaled_jac3(vec_sub(p2, p1), vec_sub(p0, p1), vec_sub(p4, p1))
+            let (j2, s2) = scaled_jac3(vec_sub(p0, p2), vec_sub(p1, p2), vec_sub(p5, p2))
+            let (j3, s3) = scaled_jac3(vec_sub(p5, p3), vec_sub(p4, p3), vec_sub(p0, p3))
+            let (j4, s4) = scaled_jac3(vec_sub(p3, p4), vec_sub(p5, p4), vec_sub(p1, p4))
+            let (j5, s5) = scaled_jac3(vec_sub(p4, p5), vec_sub(p3, p5), vec_sub(p2, p5))
+            let min_j = j0
+            let js: [f64; 5] = [j1, j2, j3, j4, j5]
+            for k in 0..5u64 { if js[k] < min_j { min_j = js[k] } }
+            let min_sj = s0
+            let sjs: [f64; 5] = [s1, s2, s3, s4, s5]
+            for k in 0..5u64 { if sjs[k] < min_sj { min_sj = sjs[k] } }
+            let pairs: [u64; 18] = [0, 1, 1, 2, 2, 0, 3, 4, 4, 5, 5, 3, 0, 3, 1, 4, 2, 5]
+            let ar = edge_ratio(m, el, pairs, 9)
+            let ok = vol > 1.0e-22_f64 && min_j > 0.0_f64
+            ElemQuality { measure: vol, min_jacobian: min_j, scaled_jacobian: min_sj, aspect_ratio: ar, valid: ok }
+        }
+        .Pyramid5 => {
+            let p0 = m.nodes[el.nodes[0]]
+            let p1 = m.nodes[el.nodes[1]]
+            let p2 = m.nodes[el.nodes[2]]
+            let p3 = m.nodes[el.nodes[3]]
+            let p4 = m.nodes[el.nodes[4]]
+            let vol = tet_vol_signed(p0, p1, p2, p4) + tet_vol_signed(p0, p2, p3, p4)
+            let (j0, s0) = scaled_jac3(vec_sub(p1, p0), vec_sub(p3, p0), vec_sub(p4, p0))
+            let (j1, s1) = scaled_jac3(vec_sub(p2, p1), vec_sub(p0, p1), vec_sub(p4, p1))
+            let (j2, s2) = scaled_jac3(vec_sub(p3, p2), vec_sub(p1, p2), vec_sub(p4, p2))
+            let (j3, s3) = scaled_jac3(vec_sub(p0, p3), vec_sub(p2, p3), vec_sub(p4, p3))
+            let min_j = j0
+            if j1 < min_j { min_j = j1 }
+            if j2 < min_j { min_j = j2 }
+            if j3 < min_j { min_j = j3 }
+            let min_sj = s0
+            if s1 < min_sj { min_sj = s1 }
+            if s2 < min_sj { min_sj = s2 }
+            if s3 < min_sj { min_sj = s3 }
+            let pairs: [u64; 16] = [0, 1, 1, 2, 2, 3, 3, 0, 0, 4, 1, 4, 2, 4, 3, 4]
+            let ar = edge_ratio(m, el, pairs, 8)
+            let ok = vol > 1.0e-22_f64 && min_j > 0.0_f64
+            ElemQuality { measure: vol, min_jacobian: min_j, scaled_jacobian: min_sj, aspect_ratio: ar, valid: ok }
+        }
+    }
+}
+
+pub fn mesh_quality_summary(m: Mesh, domain_dim: u8) -> MeshQualitySummary {
+    let domain_count: u64 = 0
+    let degenerate_count: u64 = 0
+    let inverted_count: u64 = 0
+    let min_measure = 0.0_f64
+    let min_sj = 0.0_f64
+    let max_ar = 0.0_f64
+    let total_measure = 0.0_f64
+    let floor = if domain_dim >= 3 { 1.0e-22_f64 } else { 1.0e-18_f64 }
+    for i in 0..m.elements.len() {
+        let el = m.elements[i]
+        if el.dim != domain_dim { continue }
+        let q = eval_element_quality(m, el)
+        if domain_count == 0 {
+            min_measure = q.measure
+            min_sj = q.scaled_jacobian
+            max_ar = q.aspect_ratio
+        } else {
+            if q.measure < min_measure { min_measure = q.measure }
+            if q.scaled_jacobian < min_sj { min_sj = q.scaled_jacobian }
+            if q.aspect_ratio > max_ar { max_ar = q.aspect_ratio }
+        }
+        if q.min_jacobian <= 0.0_f64 || q.measure < 0.0_f64 {
+            inverted_count += 1
+        } else if q.measure <= floor {
+            degenerate_count += 1
+        }
+        total_measure += q.measure
+        domain_count += 1
+    }
+    let valid = domain_count > 0 && degenerate_count == 0 && inverted_count == 0
+    MeshQualitySummary {
+        domain_count,
+        degenerate_count,
+        inverted_count,
+        min_measure,
+        min_scaled_jacobian: min_sj,
+        max_aspect_ratio: max_ar,
+        total_measure,
+        valid,
+    }
+}
+
+// Returns (uncovered_domain_elems, overlapping_domain_elems).
+pub fn check_domain_group_coverage(m: Mesh, domain_dim: u8, group_names: [str]) -> (u64, u64) {
+    let ne = m.elements.len()
+    let hits = Vec.filled(ne, 0u64)
+    for gi in 0..group_names.len() {
+        if m.set_index(group_names[gi]) is .Some(si) {
+            for k in 0..m.sets[si].elems.len() {
+                let ei = m.sets[si].elems[k]
+                if ei < ne && m.elements[ei].dim == domain_dim {
+                    hits[ei] += 1
+                }
+            }
+        }
+    }
+    let uncovered: u64 = 0
+    let overlap: u64 = 0
+    for ei in 0..ne {
+        if m.elements[ei].dim != domain_dim { continue }
+        if hits[ei] == 0 {
+            uncovered += 1
+        } else if hits[ei] > 1 {
+            overlap += 1
+        }
+    }
+    (uncovered, overlap)
+}

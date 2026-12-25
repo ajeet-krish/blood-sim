@@ -1,0 +1,276 @@
+namespace mesh
+
+// Pure Blood 3D AABB Bounding Volume Hierarchy (BVH) for spatial queries,
+// proximity sizing, contact candidate lookup, and FSI/CHT k-NN interpolation.
+
+@derive(Show, Copy)
+pub struct BvhNode {
+    pub lo: [f64; 3]
+    pub hi: [f64; 3]
+    pub left: u64
+    pub right: u64
+    pub start: u64
+    pub count: u64
+}
+
+pub struct Bvh {
+    pub nodes: Vec<BvhNode>
+    pub prim_ids: Vec<u64>
+    pub prim_lo: Vec<[f64; 3]>
+    pub prim_hi: Vec<[f64; 3]>
+}
+
+fn aabb_overlap(alo: [f64; 3], ahi: [f64; 3], blo: [f64; 3], bhi: [f64; 3]) -> bool {
+    alo[0] <= bhi[0] && ahi[0] >= blo[0] &&
+    alo[1] <= bhi[1] && ahi[1] >= blo[1] &&
+    alo[2] <= bhi[2] && ahi[2] >= blo[2]
+}
+
+fn point_aabb_dist_sq(p: [f64; 3], lo: [f64; 3], hi: [f64; 3]) -> f64 {
+    let d2 = 0.0_f64
+    for d in 0..3u64 {
+        let v = p[d]
+        if v < lo[d] {
+            let t = lo[d] - v
+            d2 += t * t
+        } else if v > hi[d] {
+            let t = v - hi[d]
+            d2 += t * t
+        }
+    }
+    d2
+}
+
+fn point_dist_sq(a: [f64; 3], b: [f64; 3]) -> f64 {
+    let dx = a[0] - b[0]
+    let dy = a[1] - b[1]
+    let dz = a[2] - b[2]
+    dx * dx + dy * dy + dz * dz
+}
+
+fn box_centroid_axis(lo: [f64; 3], hi: [f64; 3], axis: u64) -> f64 {
+    0.5_f64 * (lo[axis] + hi[axis])
+}
+
+fn sort_range_by_axis(mut prim_ids: [u64], prim_lo: [[f64; 3]], prim_hi: [[f64; 3]], start: u64, end: u64, axis: u64) {
+    // Deterministic insertion sort for small ranges, Shell sort for larger ranges.
+    let len = end - start
+    if len <= 1 { return }
+    let gap = len / 2
+    while gap > 0 {
+        for i in gap..len {
+            let tmp_id = prim_ids[start + i]
+            let tmp_c = box_centroid_axis(prim_lo[tmp_id], prim_hi[tmp_id], axis)
+            let j = i
+            while j >= gap {
+                let prev_id = prim_ids[start + j - gap]
+                let prev_c = box_centroid_axis(prim_lo[prev_id], prim_hi[prev_id], axis)
+                if prev_c > tmp_c || (prev_c == tmp_c && prev_id > tmp_id) {
+                    prim_ids[start + j] = prev_id
+                    j -= gap
+                } else {
+                    break
+                }
+            }
+            prim_ids[start + j] = tmp_id
+        }
+        gap = gap / 2
+    }
+}
+
+fn compute_bounds(prim_ids: [u64], prim_lo: [[f64; 3]], prim_hi: [[f64; 3]], start: u64, end: u64) -> ([f64; 3], [f64; 3], [f64; 3], [f64; 3]) {
+    let id0 = prim_ids[start]
+    let lo: [f64; 3] = [prim_lo[id0][0], prim_lo[id0][1], prim_lo[id0][2]]
+    let hi: [f64; 3] = [prim_hi[id0][0], prim_hi[id0][1], prim_hi[id0][2]]
+    let c0 = 0.5_f64 * (prim_lo[id0][0] + prim_hi[id0][0])
+    let c1 = 0.5_f64 * (prim_lo[id0][1] + prim_hi[id0][1])
+    let c2 = 0.5_f64 * (prim_lo[id0][2] + prim_hi[id0][2])
+    let clo: [f64; 3] = [c0, c1, c2]
+    let chi: [f64; 3] = [c0, c1, c2]
+    for i in (start + 1u64)..end {
+        let id = prim_ids[i]
+        for d in 0..3u64 {
+            if prim_lo[id][d] < lo[d] { lo[d] = prim_lo[id][d] }
+            if prim_hi[id][d] > hi[d] { hi[d] = prim_hi[id][d] }
+            let cd = 0.5_f64 * (prim_lo[id][d] + prim_hi[id][d])
+            if cd < clo[d] { clo[d] = cd }
+            if cd > chi[d] { chi[d] = cd }
+        }
+    }
+    (lo, hi, clo, chi)
+}
+
+fn build_recursive(mut nodes: Vec<BvhNode>, mut prim_ids: Vec<u64>, prim_lo: [[f64; 3]], prim_hi: [[f64; 3]], start: u64, end: u64) -> u64 {
+    let (lo, hi, clo, chi) = compute_bounds(prim_ids.view_of(), prim_lo, prim_hi, start, end)
+    let count = end - start
+    let my_idx = nodes.len()
+    nodes.push(BvhNode { lo, hi, left: 0, right: 0, start, count })
+    if count <= 4u64 {
+        return my_idx
+    }
+    let ex = chi[0] - clo[0]
+    let ey = chi[1] - clo[1]
+    let ez = chi[2] - clo[2]
+    let axis: u64 = if ex >= ey && ex >= ez { 0 } else if ey >= ez { 1 } else { 2 }
+    sort_range_by_axis(mut prim_ids, prim_lo, prim_hi, start, end, axis)
+    let mid = start + count / 2u64
+    let lidx = build_recursive(mut nodes, mut prim_ids, prim_lo, prim_hi, start, mid)
+    let ridx = build_recursive(mut nodes, mut prim_ids, prim_lo, prim_hi, mid, end)
+    nodes[my_idx] = BvhNode { lo, hi, left: lidx, right: ridx, start, count: 0 }
+    my_idx
+}
+
+pub fn build_bvh(prim_lo: [[f64; 3]], prim_hi: [[f64; 3]]) -> Bvh {
+    let n = if prim_lo.len() < prim_hi.len() { prim_lo.len() } else { prim_hi.len() }
+    let plo = Vec.with_capacity<[f64; 3]>(n)
+    let phi = Vec.with_capacity<[f64; 3]>(n)
+    let pids = Vec.with_capacity<u64>(n)
+    for i in 0..n {
+        plo.push(prim_lo[i])
+        phi.push(prim_hi[i])
+        pids.push(i)
+    }
+    if n == 0 {
+        return Bvh { nodes: Vec.new<BvhNode>(), prim_ids: pids, prim_lo: plo, prim_hi: phi }
+    }
+    let nodes = Vec.with_capacity<BvhNode>(2u64 * n)
+    let _ = build_recursive(mut nodes, mut pids, plo.view_of(), phi.view_of(), 0, n)
+    Bvh { nodes, prim_ids: pids, prim_lo: plo, prim_hi: phi }
+}
+
+pub fn build_point_bvh(pts: [[f64; 3]]) -> Bvh {
+    build_bvh(pts, pts)
+}
+
+// Iterative AABB overlap query returning sorted primitive IDs.
+pub fn Bvh.query_aabb(bvh: Bvh, qlo: [f64; 3], qhi: [f64; 3]) -> Vec<u64> {
+    let out = Vec.new<u64>()
+    if bvh.nodes.len() == 0 { return out }
+    let stack = Vec.with_capacity<u64>(64)
+    stack.push(0)
+    while stack.len() > 0 {
+        let ni = stack.pop() ?? 0
+        let nd = bvh.nodes[ni]
+        if !aabb_overlap(nd.lo, nd.hi, qlo, qhi) { continue }
+        if nd.count > 0 {
+            for i in nd.start..(nd.start + nd.count) {
+                let id = bvh.prim_ids[i]
+                if aabb_overlap(bvh.prim_lo[id], bvh.prim_hi[id], qlo, qhi) {
+                    out.push(id)
+                }
+            }
+        } else {
+            stack.push(nd.left)
+            stack.push(nd.right)
+        }
+    }
+    out.sort()
+    out
+}
+
+// Iterative branch-and-bound closest AABB query returning (prim_id, dist_sq).
+pub fn Bvh.closest_point_box(bvh: Bvh, p: [f64; 3]) -> Option<(u64, f64)> {
+    if bvh.nodes.len() == 0 { return .None }
+    let stack = Vec.with_capacity<u64>(64)
+    stack.push(0)
+    let has_best = false
+    let best_id: u64 = 0
+    let best_d2 = 0.0_f64
+    while stack.len() > 0 {
+        let ni = stack.pop() ?? 0
+        let nd = bvh.nodes[ni]
+        let nd2 = point_aabb_dist_sq(p, nd.lo, nd.hi)
+        if has_best && nd2 > best_d2 { continue }
+        if nd.count > 0 {
+            for i in nd.start..(nd.start + nd.count) {
+                let id = bvh.prim_ids[i]
+                let d2 = point_aabb_dist_sq(p, bvh.prim_lo[id], bvh.prim_hi[id])
+                if !has_best || d2 < best_d2 || (d2 == best_d2 && id < best_id) {
+                    has_best = true
+                    best_id = id
+                    best_d2 = d2
+                }
+            }
+        } else {
+            let dl = point_aabb_dist_sq(p, bvh.nodes[nd.left].lo, bvh.nodes[nd.left].hi)
+            let dr = point_aabb_dist_sq(p, bvh.nodes[nd.right].lo, bvh.nodes[nd.right].hi)
+            // Push farther child first so nearer child is popped first.
+            if dl < dr {
+                if !has_best || dr <= best_d2 { stack.push(nd.right) }
+                if !has_best || dl <= best_d2 { stack.push(nd.left) }
+            } else {
+                if !has_best || dl <= best_d2 { stack.push(nd.left) }
+                if !has_best || dr <= best_d2 { stack.push(nd.right) }
+            }
+        }
+    }
+    if has_best { .Some((best_id, best_d2)) } else { .None }
+}
+
+fn knn_insert(mut ids: Vec<u64>, mut d2s: Vec<f64>, id: u64, d2: f64, k: u64) {
+    if ids.len() >= k {
+        let last = ids.len() - 1u64
+        if d2 > d2s[last] || (d2 == d2s[last] && id >= ids[last]) {
+            return
+        }
+    }
+    ids.push(id)
+    d2s.push(d2)
+    let j = ids.len() - 1u64
+    while j > 0 {
+        let pd = d2s[j - 1u64]
+        let pi = ids[j - 1u64]
+        if pd > d2 || (pd == d2 && pi > id) {
+            d2s[j] = pd
+            ids[j] = pi
+            j -= 1u64
+        } else {
+            break
+        }
+    }
+    d2s[j] = d2
+    ids[j] = id
+    if ids.len() > k {
+        let _ = ids.pop() ?? 0u64
+        let _ = d2s.pop() ?? 0.0_f64
+    }
+}
+
+// Branch-and-bound k-nearest point query sorted by (dist_sq, prim_id).
+pub fn Bvh.query_knn_points(bvh: Bvh, pts: [[f64; 3]], p: [f64; 3], k: u64) -> Vec<(u64, f64)> {
+    let out = Vec.new<(u64, f64)>()
+    if bvh.nodes.len() == 0 || k == 0 || pts.len() == 0 { return out }
+    let kk = if k < pts.len() { k } else { pts.len() }
+    let ids = Vec.with_capacity<u64>(kk + 1u64)
+    let d2s = Vec.with_capacity<f64>(kk + 1u64)
+    let stack = Vec.with_capacity<u64>(64)
+    stack.push(0)
+    while stack.len() > 0 {
+        let ni = stack.pop() ?? 0
+        let nd = bvh.nodes[ni]
+        let nd2 = point_aabb_dist_sq(p, nd.lo, nd.hi)
+        if ids.len() == kk && nd2 > d2s[kk - 1u64] { continue }
+        if nd.count > 0 {
+            for i in nd.start..(nd.start + nd.count) {
+                let id = bvh.prim_ids[i]
+                if id < pts.len() {
+                    let d2 = point_dist_sq(p, pts[id])
+                    knn_insert(mut ids, mut d2s, id, d2, kk)
+                }
+            }
+        } else {
+            let dl = point_aabb_dist_sq(p, bvh.nodes[nd.left].lo, bvh.nodes[nd.left].hi)
+            let dr = point_aabb_dist_sq(p, bvh.nodes[nd.right].lo, bvh.nodes[nd.right].hi)
+            let worst = if ids.len() == kk { d2s[kk - 1u64] } else { 1.0e300_f64 }
+            if dl < dr {
+                if dr <= worst { stack.push(nd.right) }
+                if dl <= worst { stack.push(nd.left) }
+            } else {
+                if dl <= worst { stack.push(nd.left) }
+                if dr <= worst { stack.push(nd.right) }
+            }
+        }
+    }
+    for i in 0..ids.len() { out.push((ids[i], d2s[i])) }
+    out
+}

@@ -1,7 +1,7 @@
 namespace mesh
 
 @derive(Show, Eq, Copy)
-pub enum ElemKind { Line2, Line3, Tri3, Tri6, Quad4, Quad8, Tet4, Tet10, Hex8 }
+pub enum ElemKind { Line2, Line3, Tri3, Tri6, Quad4, Quad8, Tet4, Tet10, Hex8, Prism6, Pyramid5 }
 
 @derive(Show, Copy)
 pub struct Element {
@@ -50,7 +50,10 @@ fn elem_type_info(btype: u64) -> (u8, u8) {
         1 => (1, 2),
         2 => (3, 3),
         3 => (4, 4),
+        4 => (7, 4),
         5 => (8, 8),
+        6 => (9, 6),
+        7 => (11, 5),
         8 => (2, 3),
         9 => (6, 6),
         11 => (10, 10),
@@ -67,8 +70,11 @@ fn kind_from_code(code: u8) -> ElemKind {
         4 => .Quad4,
         5 => .Quad8,
         6 => .Tri6,
+        7 => .Tet4,
         8 => .Hex8,
+        9 => .Prism6,
         10 => .Tet10,
+        11 => .Pyramid5,
         _ => .Line2,
     }
 }
@@ -312,6 +318,8 @@ pub fn Mesh.kind_count(m: Mesh, kind: ElemKind) -> u64 {
             (.Tet4, .Tet4) => { c += 1 }
             (.Tet10, .Tet10) => { c += 1 }
             (.Hex8, .Hex8) => { c += 1 }
+            (.Prism6, .Prism6) => { c += 1 }
+            (.Pyramid5, .Pyramid5) => { c += 1 }
             _ => {}
         }
     }

@@ -1,0 +1,396 @@
+namespace mesh
+
+// Unified readers for Gmsh MSH 2.2 ASCII, SU2 native format, and auto-detect.
+
+fn elem_dim_of_code(code: u8) -> u8 {
+    match code {
+        1 => 1u8,
+        2 => 1u8,
+        3 => 2u8,
+        4 => 2u8,
+        5 => 2u8,
+        6 => 2u8,
+        7 => 3u8,
+        8 => 3u8,
+        9 => 3u8,
+        10 => 3u8,
+        11 => 3u8,
+        _ => 0u8,
+    }
+}
+
+fn su2_type_info(vtype: u64) -> (u8, u8) {
+    // VTK element type mapping used by SU2 mesh files.
+    match vtype {
+        3 => (1, 2),
+        5 => (3, 3),
+        9 => (4, 4),
+        10 => (7, 4),
+        12 => (8, 8),
+        13 => (9, 6),
+        14 => (11, 5),
+        _ => (0, 0),
+    }
+}
+
+fn derive_set_nodes(mut m: Mesh) {
+    for si in 0..m.sets.len() {
+        let ns = Vec.new<u64>()
+        for e in 0..m.sets[si].elems.len() {
+            let ei = m.sets[si].elems[e]
+            let el = m.elements[ei]
+            for k in 0..el.nn.to_u64() { ns.push(el.nodes[k]) }
+        }
+        ns.sort()
+        let uniq = Vec.with_capacity<u64>(ns.len())
+        for k in 0..ns.len() {
+            if k == 0 || ns[k] != ns[k - 1] { uniq.push(ns[k]) }
+        }
+        m.sets[si].nodes = uniq
+    }
+}
+
+// Parse Gmsh MSH 2.2 ASCII text into the unified Mesh model.
+pub fn parse_msh22(text: str) -> Mesh {
+    let m = empty()
+    let lines = text.lines()
+    let nl = lines.len()
+    let idx: u64 = 0
+    let fmt_ok = false
+    let phys_tag_map = Map.new<u64, u64>()
+    let ptag_only_map = Map.new<u64, u64>()
+    while idx < nl {
+        let ln = lines[idx].trim()
+        if ln == "$$MeshFormat" {
+            if idx + 1 < nl {
+                let f = toks(lines[idx + 1])
+                if f.len() >= 2 {
+                    let version = f[0].clone()
+                    let binary = parse_u64(f[1])
+                    if !version.starts_with("2.2") {
+                        return fail_mesh(m, "unsupported MSH 2.2 format version: ${version}")
+                    }
+                    if binary != 0 {
+                        return fail_mesh(m, "binary MSH 2.2 is not supported; export ASCII MSH 2.2")
+                    }
+                    fmt_ok = true
+                }
+            }
+            idx += 2
+            while idx < nl && lines[idx].trim() != "$$EndMeshFormat" { idx += 1 }
+        } else if ln == "$$PhysicalNames" {
+            if idx + 1 < nl {
+                let count = parse_u64(toks(lines[idx + 1])[0])
+                for k in 0..count {
+                    let li = idx + 2 + k
+                    if li >= nl { break }
+                    let raw = lines[li]
+                    let q = raw.split("\"")
+                    let head = toks(q[0])
+                    if head.len() >= 2 && q.len() >= 2 {
+                        let dim = parse_u64(head[0])
+                        let ptag = parse_u64(head[1])
+                        let name = q[1].clone()
+                        let si = m.sets.len()
+                        m.sets.push(SetInfo { name, dim: dim.to_u8(), elems: Vec.new<u64>(), nodes: Vec.new<u64>() })
+                        phys_tag_map.insert(key(dim, ptag), si)
+                        ptag_only_map.insert(ptag, si)
+                    }
+                }
+            }
+            idx += 2
+            while idx < nl && lines[idx].trim() != "$$EndPhysicalNames" { idx += 1 }
+        } else if ln == "$$Nodes" {
+            if idx + 1 < nl {
+                let cnt = parse_u64(toks(lines[idx + 1])[0])
+                let li = idx + 2
+                for _ in 0..cnt {
+                    if li >= nl { break }
+                    let p = toks(lines[li])
+                    if p.len() >= 4 {
+                        let tag = parse_u64(p[0])
+                        let x = parse_f64(p[1])
+                        let y = parse_f64(p[2])
+                        let z = parse_f64(p[3])
+                        let ni = m.nodes.len()
+                        m.node_tags.push(tag)
+                        m.node_map.insert(tag, ni)
+                        m.nodes.push([x, y, z])
+                    }
+                    li += 1
+                }
+                idx = li - 1
+            }
+            while idx < nl && lines[idx].trim() != "$$EndNodes" { idx += 1 }
+        } else if ln == "$$Elements" {
+            if idx + 1 < nl {
+                let cnt = parse_u64(toks(lines[idx + 1])[0])
+                let li = idx + 2
+                for _ in 0..cnt {
+                    if li >= nl { break }
+                    let parts = toks(lines[li])
+                    if parts.len() < 3 { li += 1; continue }
+                    let btype = parse_u64(parts[1])
+                    let ntags = parse_u64(parts[2])
+                    if btype == 15 { li += 1; continue }
+                    let (code, nn) = elem_type_info(btype)
+                    if code == 0 {
+                        let ukey = btype.to_u32()
+                        let found = false
+                        for ui in 0..m.unsupported.len() {
+                            if m.unsupported[ui].0 == ukey {
+                                m.unsupported[ui].1 += 1
+                                found = true
+                            }
+                        }
+                        if !found { m.unsupported.push((ukey, 1)) }
+                        li += 1
+                        continue
+                    }
+                    let node_start = 3u64 + ntags
+                    let enodes: [u64; 10] = [0u64; 10]
+                    let ok = true
+                    for k in 0..nn.to_u64() {
+                        let pi = node_start + k
+                        if pi >= parts.len() {
+                            ok = false
+                        } else {
+                            let ntag = parse_u64(parts[pi])
+                            if m.node_map.lookup(ntag) is .Some(ni) {
+                                enodes[k] = ni
+                            } else {
+                                ok = false
+                            }
+                        }
+                    }
+                    if !ok {
+                        return fail_mesh(m, "MSH 2.2 element references a missing node or has too few nodes")
+                    }
+                    if btype == 11 {
+                        let tswap = enodes[8]
+                        enodes[8] = enodes[9]
+                        enodes[9] = tswap
+                    }
+                    let edim = elem_dim_of_code(code)
+                    let eidx = m.elements.len()
+                    m.elements.push(Element { kind: kind_from_code(code), nodes: enodes, nn, dim: edim })
+                    if ntags >= 1 && 3u64 < parts.len() {
+                        let ptag = parse_u64(parts[3])
+                        if phys_tag_map.lookup(key(edim.to_u64(), ptag)) is .Some(si) {
+                            m.sets[si].elems.push(eidx)
+                        } else if ptag_only_map.lookup(ptag) is .Some(si2) {
+                            m.sets[si2].elems.push(eidx)
+                        }
+                    }
+                    li += 1
+                }
+                idx = li - 1
+            }
+            while idx < nl && lines[idx].trim() != "$$EndElements" { idx += 1 }
+        }
+        idx += 1
+    }
+    if !fmt_ok { return fail_mesh(m, "missing MeshFormat section") }
+    derive_set_nodes(mut m)
+    m
+}
+
+fn su2_value_after_eq(line: str) -> str {
+    let parts = line.split("=")
+    if parts.len() >= 2 { parts[1].trim() } else { "".clone() }
+}
+
+// Parse SU2 ASCII mesh format into the unified Mesh model (two-pass so NELEM
+// may appear before or after NPOIN).
+pub fn parse_su2(text: str) -> Mesh {
+    let m = empty()
+    let lines = text.lines()
+    let nl = lines.len()
+    let ndime: u64 = 0
+    let has_ndime = false
+    // Pass 1: NDIME and NPOIN.
+    let idx: u64 = 0
+    while idx < nl {
+        let ln = lines[idx].trim()
+        if ln.is_empty() || ln.starts_with("%") {
+            idx += 1
+            continue
+        }
+        if ln.starts_with("NDIME=") {
+            ndime = parse_u64(su2_value_after_eq(ln))
+            if ndime != 2 && ndime != 3 {
+                return fail_mesh(m, "SU2 NDIME must be 2 or 3")
+            }
+            has_ndime = true
+            idx += 1
+        } else if ln.starts_with("NPOIN=") {
+            let cnt = parse_u64(su2_value_after_eq(ln))
+            let li = idx + 1
+            for k in 0..cnt {
+                if li >= nl { return fail_mesh(m, "SU2 NPOIN section truncated") }
+                let p = toks(lines[li])
+                let x = if p.len() > 0 { parse_f64(p[0]) } else { 0.0_f64 }
+                let y = if p.len() > 1 { parse_f64(p[1]) } else { 0.0_f64 }
+                let z = if ndime == 3 && p.len() > 2 { parse_f64(p[2]) } else { 0.0_f64 }
+                let id_pos = if ndime == 3 { 3u64 } else { 2u64 }
+                let tag = if id_pos < p.len() { parse_u64(p[id_pos]) } else { k }
+                let ni = m.nodes.len()
+                m.node_tags.push(tag)
+                m.node_map.insert(tag, ni)
+                m.nodes.push([x, y, z])
+                li += 1
+            }
+            idx = li
+        } else {
+            idx += 1
+        }
+    }
+    if !has_ndime { return fail_mesh(m, "missing NDIME= in SU2 mesh") }
+    // Pass 2: NELEM and MARKER sections.
+    let domain_elems = Vec.new<u64>()
+    idx = 0
+    while idx < nl {
+        let ln = lines[idx].trim()
+        if ln.is_empty() || ln.starts_with("%") {
+            idx += 1
+            continue
+        }
+        if ln.starts_with("NELEM=") {
+            let cnt = parse_u64(su2_value_after_eq(ln))
+            let li = idx + 1
+            for _ in 0..cnt {
+                if li >= nl { return fail_mesh(m, "SU2 NELEM section truncated") }
+                let p = toks(lines[li])
+                if p.len() < 2 { li += 1; continue }
+                let vtype = parse_u64(p[0])
+                let (code, nn) = su2_type_info(vtype)
+                if code == 0 {
+                    let ukey = vtype.to_u32()
+                    let found = false
+                    for ui in 0..m.unsupported.len() {
+                        if m.unsupported[ui].0 == ukey {
+                            m.unsupported[ui].1 += 1
+                            found = true
+                        }
+                    }
+                    if !found { m.unsupported.push((ukey, 1)) }
+                    li += 1
+                    continue
+                }
+                let enodes: [u64; 10] = [0u64; 10]
+                let ok = true
+                for k in 0..nn.to_u64() {
+                    let pi = 1u64 + k
+                    if pi >= p.len() {
+                        ok = false
+                    } else {
+                        let nid = parse_u64(p[pi])
+                        if m.node_map.lookup(nid) is .Some(ni) {
+                            enodes[k] = ni
+                        } else if nid < m.nodes.len() {
+                            enodes[k] = nid
+                        } else {
+                            ok = false
+                        }
+                    }
+                }
+                if !ok {
+                    return fail_mesh(m, "SU2 element references missing node or has too few nodes")
+                }
+                let eidx = m.elements.len()
+                m.elements.push(Element { kind: kind_from_code(code), nodes: enodes, nn, dim: elem_dim_of_code(code) })
+                domain_elems.push(eidx)
+                li += 1
+            }
+            idx = li
+        } else if ln.starts_with("MARKER_TAG=") {
+            let tag_name = su2_value_after_eq(ln)
+            let bdim: u8 = if ndime > 0 { (ndime - 1).to_u8() } else { 2u8 }
+            let si = m.sets.len()
+            m.sets.push(SetInfo { name: tag_name, dim: bdim, elems: Vec.new<u64>(), nodes: Vec.new<u64>() })
+            let li = idx + 1
+            if li < nl && lines[li].trim().starts_with("MARKER_ELEMS=") {
+                let mcnt = parse_u64(su2_value_after_eq(lines[li].trim()))
+                li += 1
+                for _ in 0..mcnt {
+                    if li >= nl { return fail_mesh(m, "SU2 MARKER_ELEMS section truncated") }
+                    let p = toks(lines[li])
+                    if p.len() >= 2 {
+                        let vtype = parse_u64(p[0])
+                        let (code, nn) = su2_type_info(vtype)
+                        if code != 0 {
+                            let enodes: [u64; 10] = [0u64; 10]
+                            let ok = true
+                            for k in 0..nn.to_u64() {
+                                let pi = 1u64 + k
+                                if pi >= p.len() {
+                                    ok = false
+                                } else {
+                                    let nid = parse_u64(p[pi])
+                                    if m.node_map.lookup(nid) is .Some(ni) {
+                                        enodes[k] = ni
+                                    } else if nid < m.nodes.len() {
+                                        enodes[k] = nid
+                                    } else {
+                                        ok = false
+                                    }
+                                }
+                            }
+                            if !ok {
+                                return fail_mesh(m, "SU2 marker element references missing node")
+                            }
+                            let eidx = m.elements.len()
+                            m.elements.push(Element { kind: kind_from_code(code), nodes: enodes, nn, dim: elem_dim_of_code(code) })
+                            m.sets[si].elems.push(eidx)
+                        }
+                    }
+                    li += 1
+                }
+            }
+            idx = li
+        } else {
+            idx += 1
+        }
+    }
+    if !has_ndime { return fail_mesh(m, "missing NDIME= in SU2 mesh") }
+    if domain_elems.len() > 0 {
+        let out_sets = Vec.with_capacity<SetInfo>(m.sets.len() + 1)
+        out_sets.push(SetInfo { name: "domain".clone(), dim: ndime.to_u8(), elems: domain_elems, nodes: Vec.new<u64>() })
+        for si in 0..m.sets.len() {
+            let s = m.sets[si]
+            out_sets.push(SetInfo { name: s.name.clone(), dim: s.dim, elems: s.elems.clone(), nodes: s.nodes.clone() })
+        }
+        m.sets = out_sets
+    }
+    derive_set_nodes(mut m)
+    m
+}
+
+// Auto-detect MSH 4.1, MSH 2.2, or SU2 format and parse.
+pub fn parse_auto(text: str) -> Mesh {
+    let lines = text.lines()
+    let nl = lines.len()
+    let idx: u64 = 0
+    while idx < nl {
+        let ln = lines[idx].trim()
+        if ln.is_empty() || ln.starts_with("%") {
+            idx += 1
+            continue
+        }
+        if ln == "$$MeshFormat" {
+            if idx + 1 < nl {
+                let f = toks(lines[idx + 1])
+                if f.len() >= 1 {
+                    if f[0].starts_with("4.1") { return parse_msh(text) }
+                    if f[0].starts_with("2.2") { return parse_msh22(text) }
+                }
+            }
+            return fail_mesh(empty(), "unsupported MSH format version")
+        }
+        if ln.starts_with("NDIME=") {
+            return parse_su2(text)
+        }
+        break
+    }
+    fail_mesh(empty(), "unrecognized mesh format")
+}
