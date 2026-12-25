@@ -1,0 +1,187 @@
+namespace crucible.contact
+
+// Tied interfaces, bolted preload joints, thermal contact conductance,
+// and active-set frictionless normal contact solver.
+
+@derive(Show, Copy)
+pub struct TiedPair {
+    pub slave_dof: u64
+    pub master_dof: u64
+    pub penalty: f64
+}
+
+@derive(Show, Copy)
+pub struct BoltPreload {
+    pub dof_a: u64
+    pub dof_b: u64
+    pub axial_stiffness: f64
+    pub preload_n: f64
+}
+
+@derive(Show, Copy)
+pub struct ThermalContactPair {
+    pub node_a: u64
+    pub node_b: u64
+    pub conductance_w_k: f64
+}
+
+@derive(Show, Copy)
+pub struct ContactNode {
+    pub dof: u64
+    pub normal_sign: f64
+    pub initial_gap: f64
+    pub penalty: f64
+}
+
+pub struct ContactOutcome {
+    pub u: Vec<f64>
+    pub active_count: u64
+    pub max_penetration: f64
+    pub iterations: u64
+    pub converged: bool
+    pub rel_residual: f64
+    pub failure_code: str
+}
+
+// Add symmetric penalty coupling k * (u_s - u_m)^2 / 2.
+pub fn add_tied_triplets(pairs: [TiedPair], mut triplets: Vec<linalg.Triplet>) {
+    for i in 0..pairs.len() {
+        let p = pairs[i]
+        let k = p.penalty
+        if k <= 0.0_f64 { continue }
+        triplets.push(linalg.Triplet { row: p.slave_dof, col: p.slave_dof, val: k })
+        triplets.push(linalg.Triplet { row: p.master_dof, col: p.master_dof, val: k })
+        triplets.push(linalg.Triplet { row: p.slave_dof, col: p.master_dof, val: -k })
+        triplets.push(linalg.Triplet { row: p.master_dof, col: p.slave_dof, val: -k })
+    }
+}
+
+// Add axial bolt shank stiffness and self-equilibrating preload tension.
+// Positive preload_n pulls dof_a toward +direction and dof_b toward -direction
+// (clamping two bodies together when dof_a is on the +side and dof_b is on the -side).
+pub fn add_bolt_preload(bolts: [BoltPreload], mut triplets: Vec<linalg.Triplet>, mut rhs: Vec<f64>) {
+    for i in 0..bolts.len() {
+        let b = bolts[i]
+        let k = b.axial_stiffness
+        if k > 0.0_f64 {
+            triplets.push(linalg.Triplet { row: b.dof_a, col: b.dof_a, val: k })
+            triplets.push(linalg.Triplet { row: b.dof_b, col: b.dof_b, val: k })
+            triplets.push(linalg.Triplet { row: b.dof_a, col: b.dof_b, val: -k })
+            triplets.push(linalg.Triplet { row: b.dof_b, col: b.dof_a, val: -k })
+        }
+        if b.dof_a < rhs.len() { rhs[b.dof_a] -= b.preload_n }
+        if b.dof_b < rhs.len() { rhs[b.dof_b] += b.preload_n }
+    }
+}
+
+// Add thermal contact conductance C_th = h_contact * A_i across interface node pairs.
+pub fn add_thermal_contact(pairs: [ThermalContactPair], mut triplets: Vec<linalg.Triplet>) {
+    for i in 0..pairs.len() {
+        let p = pairs[i]
+        let c = p.conductance_w_k
+        if c <= 0.0_f64 { continue }
+        triplets.push(linalg.Triplet { row: p.node_a, col: p.node_a, val: c })
+        triplets.push(linalg.Triplet { row: p.node_b, col: p.node_b, val: c })
+        triplets.push(linalg.Triplet { row: p.node_a, col: p.node_b, val: -c })
+        triplets.push(linalg.Triplet { row: p.node_b, col: p.node_a, val: -c })
+    }
+}
+
+// Active-set frictionless normal contact solver:
+// Contact activates when normal_sign * u[dof] - initial_gap > 0.0.
+pub fn solve_active_set_contact(
+    k_base: linalg.Csr,
+    f_base: [f64],
+    contacts: [ContactNode],
+    max_iter: u64,
+) -> ContactOutcome {
+    let n = k_base.nrows
+    if n == 0 || f_base.len() != n {
+        return ContactOutcome {
+            u: Vec.new<f64>(),
+            active_count: 0,
+            max_penetration: 0.0_f64,
+            iterations: 0,
+            converged: false,
+            rel_residual: 1.0_f64,
+            failure_code: "invalid_contact_input".clone(),
+        }
+    }
+    let nc = contacts.len()
+    let active = Vec.filled(nc, false)
+    let u = Vec.filled(n, 0.0_f64)
+    let it: u64 = 0
+    let converged = false
+    let rel_res = 1.0_f64
+
+    while it < max_iter {
+        let ts = Vec.with_capacity<linalg.Triplet>(k_base.vals.len() + nc)
+        for r in 0..n {
+            for p in k_base.row_ptr[r]..k_base.row_ptr[r + 1u64] {
+                ts.push(linalg.Triplet { row: r, col: k_base.col_idx[p], val: k_base.vals[p] })
+            }
+        }
+        let rhs = Vec.with_capacity<f64>(n)
+        for i in 0..n { rhs.push(f_base[i]) }
+        for c in 0..nc {
+            if active[c] {
+                let cn = contacts[c]
+                ts.push(linalg.Triplet { row: cn.dof, col: cn.dof, val: cn.penalty })
+                rhs[cn.dof] += cn.penalty * cn.normal_sign * cn.initial_gap
+            }
+        }
+        let k_aug = linalg.build_csr(n, mut ts)
+        let sol = if n <= 4000u64 {
+            linalg.solve_sparse_ldlt(k_aug, rhs.view_of())
+        } else {
+            linalg.solve_pcg(k_aug, rhs.view_of(), linalg.SolveOptions { max_iter: 4000u64, tol: 1.0e-10_f64, precond: .Amg })
+        }
+        if !sol.converged || sol.singular || sol.nonfinite {
+            return ContactOutcome {
+                u,
+                active_count: 0,
+                max_penetration: 0.0_f64,
+                iterations: it,
+                converged: false,
+                rel_residual: sol.rel_residual,
+                failure_code: "contact_solve_failed".clone(),
+            }
+        }
+        u = sol.x
+        rel_res = sol.rel_residual
+        it += 1u64
+
+        let changed = false
+        for c in 0..nc {
+            let cn = contacts[c]
+            let pen = cn.normal_sign * u[cn.dof] - cn.initial_gap
+            let next_active = pen > 0.0_f64
+            if next_active != active[c] {
+                active[c] = next_active
+                changed = true
+            }
+        }
+        if !changed {
+            converged = true
+            break
+        }
+    }
+
+    let act_cnt: u64 = 0
+    let max_pen = 0.0_f64
+    for c in 0..nc {
+        if active[c] { act_cnt += 1u64 }
+        let cn = contacts[c]
+        let pen = cn.normal_sign * u[cn.dof] - cn.initial_gap
+        if pen > max_pen { max_pen = pen }
+    }
+    ContactOutcome {
+        u,
+        active_count: act_cnt,
+        max_penetration: max_pen,
+        iterations: it,
+        converged,
+        rel_residual: rel_res,
+        failure_code: if converged { "".clone() } else { "nonconverged".clone() },
+    }
+}

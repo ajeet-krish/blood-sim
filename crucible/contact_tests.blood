@@ -1,0 +1,81 @@
+namespace crucible.contact_tests
+
+test "test_active_set_rigid_stop_contact" {
+    // 1D bar of stiffness k = 1000 N/m pushed by F = 10 N against rigid stop at gap = 0.002 m.
+    // Free displacement would be 0.01 m > 0.002 m, so contact must activate.
+    let ts = Vec.new<linalg.Triplet>()
+    ts.push(linalg.Triplet { row: 0, col: 0, val: 2000.0_f64 })
+    ts.push(linalg.Triplet { row: 0, col: 1, val: -1000.0_f64 })
+    ts.push(linalg.Triplet { row: 1, col: 0, val: -1000.0_f64 })
+    ts.push(linalg.Triplet { row: 1, col: 1, val: 1000.0_f64 })
+    let k_base = linalg.build_csr(2u64, mut ts)
+    let f_base: [f64; 2] = [0.0_f64, 10.0_f64]
+    let contacts: [crucible.contact.ContactNode; 1] = [
+        crucible.contact.ContactNode {
+            dof: 1u64,
+            normal_sign: 1.0_f64,
+            initial_gap: 0.002_f64,
+            penalty: 1.0e9_f64,
+        },
+    ]
+    let out = crucible.contact.solve_active_set_contact(k_base, f_base, contacts, 10u64)
+    assert out.converged
+    assert out.failure_code.is_empty()
+    assert out.active_count == 1u64
+    assert out.iterations <= 3u64
+    assert out.max_penetration <= 1.0e-6_f64
+    assert (out.u[1] - 0.002_f64).abs() < 1.0e-6_f64
+}
+
+test "test_thermal_contact_conductance_h2000" {
+    // Two 1D thermal bars (each conductance K_bar = 100 W/K) joined by bolted interface
+    // h = 2000 W/(m2*K), A = 0.01 m2 => C_th = 20 W/K.
+    // T0 = 350 K (fixed), T3 = 300 K (fixed); nodes 1 and 2 are free across interface.
+    let k_bar = 100.0_f64
+    let c_th = 2000.0_f64 * 0.01_f64
+    let ts = Vec.new<linalg.Triplet>()
+    ts.push(linalg.Triplet { row: 0, col: 0, val: k_bar })
+    ts.push(linalg.Triplet { row: 1, col: 1, val: k_bar })
+    let pairs: [crucible.contact.ThermalContactPair; 1] = [
+        crucible.contact.ThermalContactPair { node_a: 0u64, node_b: 1u64, conductance_w_k: c_th },
+    ]
+    crucible.contact.add_thermal_contact(pairs, mut ts)
+    let amat = linalg.build_csr(2u64, mut ts)
+    let rhs: [f64; 2] = [k_bar * 350.0_f64, k_bar * 300.0_f64]
+    let sol = linalg.solve_sparse_ldlt(amat, rhs)
+    assert sol.converged
+
+    // Total series resistance R = 1/100 + 1/20 + 1/100 = 0.07 K/W.
+    // Heat flow Q = (350 - 300) / 0.07; interface jump dT = Q / C_th.
+    let q_exact = 50.0_f64 / (2.0_f64 / k_bar + 1.0_f64 / c_th)
+    let dt_exact = q_exact / c_th
+    let dt_got = sol.x[0] - sol.x[1]
+    assert (dt_got - dt_exact).abs() / dt_exact < 1.0e-10_f64
+    let q_left = k_bar * (350.0_f64 - sol.x[0])
+    let q_right = k_bar * (sol.x[1] - 300.0_f64)
+    assert (q_left - q_right).abs() < 1.0e-10_f64
+}
+
+test "test_tied_and_bolt_preload_equilibrium" {
+    // Node 0 anchored (k = 1000), bolt connects node 0 and node 1 (k_bolt = 1000, preload = 50 N),
+    // node 2 tied to node 1 (penalty = 1e8), node 2 anchored (k = 1000).
+    let ts = Vec.new<linalg.Triplet>()
+    ts.push(linalg.Triplet { row: 0, col: 0, val: 1000.0_f64 })
+    ts.push(linalg.Triplet { row: 2, col: 2, val: 1000.0_f64 })
+    let rhs = Vec.filled(3u64, 0.0_f64)
+    let bolts: [crucible.contact.BoltPreload; 1] = [
+        crucible.contact.BoltPreload { dof_a: 0u64, dof_b: 1u64, axial_stiffness: 1000.0_f64, preload_n: 50.0_f64 },
+    ]
+    crucible.contact.add_bolt_preload(bolts, mut ts, mut rhs)
+    let ties: [crucible.contact.TiedPair; 1] = [
+        crucible.contact.TiedPair { slave_dof: 2u64, master_dof: 1u64, penalty: 1.0e10_f64 },
+    ]
+    crucible.contact.add_tied_triplets(ties, mut ts)
+    let amat = linalg.build_csr(3u64, mut ts)
+    let sol = linalg.solve_sparse_ldlt(amat, rhs.view_of())
+    assert sol.converged
+    // Symmetry: u0 = -u2, u1 == u2, and reaction sum = 1000*u0 + 1000*u2 = 0.
+    assert (sol.x[1] - sol.x[2]).abs() < 1.0e-7_f64
+    assert (sol.x[0] + sol.x[2]).abs() < 1.0e-7_f64
+    assert sol.x[0] < 0.0_f64 && sol.x[2] > 0.0_f64
+}
