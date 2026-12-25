@@ -35,6 +35,71 @@ pub fn metal_library_available() -> bool needs { std.sys.Fs } {
     lib_ok && arch_ok
 }
 
+pub fn metal_runner_available() -> bool needs { std.sys.Fs } {
+    let bin_ok = try { std.sys.Fs.exists("build/blood_gpu_lbm_metal")? } catch { _ => false }
+    let src_ok = try { std.sys.Fs.exists("packages/gpu/shim/lbm_d3q19.metal")? } catch { _ => false }
+    bin_ok && src_ok
+}
+
+@derive(std.Json)
+struct MetalRunnerJson {
+    pub ok: bool
+    pub backend: str
+    pub device: str
+    pub nx: u64
+    pub ny: u64
+    pub nz: u64
+    pub steps: u64
+    pub elapsed_ms: f64
+    pub mlups: f64
+    pub total_mass: f64
+}
+
+pub fn run_lbm_metal_or_cpu(cfg: MetalLbmDispatchConfig, budget: guard.DeviceBudget, unified_memory: bool) -> MetalLbmRunOutcome needs { std.sys.Fs, std.sys.Process } {
+    let plan = plan_lbm_grid(cfg.nx, cfg.ny, cfg.nz, cfg.precision, budget, unified_memory)
+    if !plan.allowed {
+        return run_lbm_budgeted_dispatch(cfg, budget, unified_memory)
+    }
+    if metal_runner_available() {
+        let cmd = std.sys.command("./build/blood_gpu_lbm_metal")
+        std.sys.arg(mut cmd, "${cfg.nx}")
+        std.sys.arg(mut cmd, "${cfg.ny}")
+        std.sys.arg(mut cmd, "${cfg.nz}")
+        std.sys.arg(mut cmd, "${cfg.steps}")
+        let omega = 1.0_f64 / (3.0_f64 * cfg.nu_lat + 0.5_f64)
+        std.sys.arg(mut cmd, "${omega}")
+        std.sys.arg(mut cmd, "${budget.max_gpu_vram_mb}")
+        std.sys.arg(mut cmd, "${budget.gpu_batch_ms_cap}")
+        std.sys.arg(mut cmd, "packages/gpu/shim/lbm_d3q19.metal")
+        std.sys.timeout(mut cmd, 30_000_000_000u64)
+        let out_res = try { std.sys.Process.run_status(cmd)? } catch { _ => return run_lbm_budgeted_dispatch(cfg, budget, unified_memory) }
+        if !out_res.timed_out {
+            let trimmed = out_res.stdout.trim()
+            if trimmed.len() > 0 {
+                let parsed: Option<MetalRunnerJson> = try { .Some(std.json.decode<MetalRunnerJson>(trimmed)?) } catch { _ => .None }
+                if parsed is .Some(mj) {
+                    if mj.ok {
+                        let h = contract.sha256_text("${mj.device}:${mj.nx}:${mj.ny}:${mj.nz}:${mj.steps}:${mj.total_mass}")
+                        return MetalLbmRunOutcome {
+                            allowed: true,
+                            backend: "metal_gpu_hardware_${mj.device}_mlups_${mj.mlups}".clone(),
+                            metal_lib_present: true,
+                            estimated_vram_mb: plan.estimated_vram_mb,
+                            batch_ms_cap: plan.batch_ms_cap,
+                            steps_completed: mj.steps,
+                            total_mass: mj.total_mass,
+                            checkpoint_hash: h,
+                            code: "ok".clone(),
+                            reason: "executed on Apple Metal GPU at ${mj.mlups} MLUPS in ${mj.elapsed_ms} ms".clone(),
+                        }
+                    }
+                }
+            }
+        }
+    }
+    run_lbm_budgeted_dispatch(cfg, budget, unified_memory)
+}
+
 pub fn run_lbm_budgeted_dispatch(cfg: MetalLbmDispatchConfig, budget: guard.DeviceBudget, unified_memory: bool) -> MetalLbmRunOutcome needs { std.sys.Fs } {
     let plan = plan_lbm_grid(cfg.nx, cfg.ny, cfg.nz, cfg.precision, budget, unified_memory)
     let has_metal = metal_library_available()

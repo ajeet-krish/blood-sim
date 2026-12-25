@@ -244,7 +244,7 @@ fn handle_run(ps: Parsed) -> Result<str, CliError> needs { std.sys.Fs, std.sys.P
 
     let out = if mode == "lbm_3d" {
         let cfg = gpu.MetalLbmDispatchConfig { nx, ny, nz, steps, nu_lat: 0.02_f64, rho0: 1.0_f64, u0: [0.02_f64, 0.0_f64, 0.0_f64], precision: .F32 }
-        let res = gpu.run_lbm_budgeted_dispatch(cfg, budget, host.unified_memory)
+        let res = gpu.run_lbm_metal_or_cpu(cfg, budget, host.unified_memory)
         RunOut {
             schema: "bloodcfd.result.v2".clone(), mode: mode.clone(),
             verdict: if res.allowed { "verified".clone() } else { "failed".clone() },
