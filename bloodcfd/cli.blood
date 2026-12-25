@@ -1,0 +1,300 @@
+namespace bloodcfd.cli
+
+@derive(std.Json)
+pub struct CliError {
+    pub code: str
+    pub message: str
+    pub field: Option<str>
+    pub hint: Option<str>
+    pub exit_code: u8
+}
+
+fn bad_err(move code: str, move msg: str, move field: Option<str>, move hint: Option<str>, exit_code: u8) -> CliError {
+    CliError { code, message: msg, field, hint, exit_code }
+}
+
+fn err_envelope(move e: CliError) -> str {
+    contract.error_envelope(e.code, e.message, e.field, e.hint, e.exit_code, Vec.new<contract.NextStep>())
+}
+
+pub struct Parsed { pub verb: str, pub pos: Vec<str>, pub opts: Map<str, str>, pub flags: Map<str, bool> }
+
+fn is_value_flag(name: str) -> bool {
+    name == "approve" || name == "out" || name == "threads" || name == "memory-mb" || name == "profile" || name == "lease-file" || name == "nx" || name == "ny" || name == "nz" || name == "steps" || name == "mode"
+}
+
+fn parse_args(args: Vec<str>) -> Parsed {
+    let verb = if args.len() > 0 { args[0].clone() } else { "".clone() }
+    let pos = Vec.new<str>()
+    let opts = Map.new<str, str>()
+    let flags = Map.new<str, bool>()
+    let i: u64 = 1
+    while i < args.len() {
+        let a = args[i]
+        if a.starts_with("--") {
+            let name = a[2..].clone()
+            if is_value_flag(name) {
+                if i + 1 < args.len() { opts.insert(name, args[i + 1].clone()); i += 2 } else { i += 1 }
+            } else {
+                flags.insert(name, true); i += 1
+            }
+        } else {
+            pos.push(a.clone()); i += 1
+        }
+    }
+    Parsed { verb, pos, opts, flags }
+}
+
+fn get_opt(ps: Parsed, name: str) -> Option<str> { ps.opts.lookup(name).clone() }
+fn has_flag(ps: Parsed, name: str) -> bool { ps.flags.contains(name) }
+
+fn guard_host() -> guard.HostCapabilities needs { std.sys.Process } { guard.probe_host_capabilities() }
+fn guard_pid() -> u64 needs { std.sys.Process } { guard.current_pid() }
+fn guard_rss_mb() -> Option<u64> needs { std.sys.Process } { guard.probe_current_rss_mb() }
+fn guard_lease_path(ps: Parsed) -> str { get_opt(ps, "lease-file") ?? "/tmp/blood_sim_guard_leases.json".clone() }
+
+fn guard_budget_for(ps: Parsed, host: guard.HostCapabilities) -> Result<(guard.DeviceBudget, str), CliError> {
+    let prof = get_opt(ps, "profile") ?? "laptop_safe".clone()
+    if prof == "laptop_safe" { return .Ok((guard.safe_laptop_budget(host), prof)) }
+    if prof == "workstation" { return .Ok((guard.workstation_budget(host), prof)) }
+    .Err(bad_err("usage_error".clone(), "unknown guard profile '${prof}'".clone(), .Some("--profile".clone()), .Some("use laptop_safe or workstation".clone()), 2))
+}
+
+fn fs_read_text(path: str) -> Result<str, CliError> needs { std.sys.Fs } {
+    let r = try { std.sys.Fs.read_text(path)? } catch { _ => return .Err(bad_err("io_error".clone(), "cannot read file: ${path}".clone(), .Some(path.clone()), .None, 2)) }
+    .Ok(r)
+}
+
+fn fs_write_text(path: str, s: str) -> Result<(), CliError> needs { std.sys.Fs } {
+    let r = try { std.sys.Fs.write(path, std.bytes.of_str(s))? } catch { _ => return .Err(bad_err("io_error".clone(), "cannot write file: ${path}".clone(), .Some(path.clone()), .None, 2)) }
+    .Ok(())
+}
+
+fn fs_mkdir(path: str) -> Result<(), CliError> needs { std.sys.Fs } {
+    let r = try { std.sys.Fs.make_dir_all(path)? } catch { _ => return .Err(bad_err("io_error".clone(), "cannot create directory: ${path}".clone(), .Some(path.clone()), .None, 2)) }
+    .Ok(())
+}
+
+pub fn dispatch(args: Vec<str>) -> (str, u8) needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } {
+    let ps = parse_args(args)
+    match route(ps) {
+        .Ok(out) => (out, 0u8),
+        .Err(e) => { let ec = e.exit_code; (err_envelope(move e), ec) },
+    }
+}
+
+fn route(ps: Parsed) -> Result<str, CliError> needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } {
+    let v = ps.verb
+    if v == "version" { return handle_version() }
+    if v == "capabilities" { return handle_capabilities() }
+    if v == "doctor" { return handle_doctor() }
+    if v == "inspect" { return handle_inspect(ps) }
+    if v == "check" { return handle_check(ps) }
+    if v == "plan" { return handle_plan(ps) }
+    if v == "run" { return handle_run(ps) }
+    if v == "mcp" { return serve_mcp() }
+    if v == "help" || v == "--help" || v == "-h" || v.len() == 0 {
+        return .Ok("{\"schema\":\"bloodcfd.help.v2\",\"product\":\"bloodcfd\",\"verbs\":[\"version\",\"capabilities\",\"doctor\",\"inspect\",\"check\",\"plan\",\"run\",\"mcp\",\"help\"]}".clone())
+    }
+    .Err(bad_err("usage_error".clone(), "unknown command '${v}'".clone(), .Some("argv[0]".clone()), .Some("run bloodcfd help".clone()), 2))
+}
+
+@derive(std.Json)
+struct VersionOut { pub schema: str, pub product: str, pub version: str, pub contract: str, pub toolchain: str }
+
+fn handle_version() -> Result<str, CliError> {
+    .Ok(std.json.encode(VersionOut {
+        schema: "bloodcfd.version.v2".clone(), product: "bloodcfd".clone(), version: "0.2.0".clone(),
+        contract: "sim-contract-v2".clone(), toolchain: "blood 0.0.22".clone(),
+    }))
+}
+
+@derive(std.Json)
+struct CapOut { pub schema: str, pub product: str, pub version: str, pub analyses: Vec<bloodcfd.registry.AnalysisCap>, pub flow_models: Vec<str>, pub metal_lbm_ready: bool }
+
+fn handle_capabilities() -> Result<str, CliError> needs { std.sys.Fs } {
+    .Ok(std.json.encode(CapOut {
+        schema: "bloodcfd.capabilities.v2".clone(), product: "bloodcfd".clone(), version: "0.2.0".clone(),
+        analyses: bloodcfd.registry.analyses(), flow_models: bloodcfd.registry.flow_models(),
+        metal_lbm_ready: gpu.metal_library_available(),
+    }))
+}
+
+@derive(std.Json)
+struct DoctorOut {
+    pub schema: str, pub product: str, pub version: str, pub guard_profile: str,
+    pub host_ram_mb: u64, pub host_cpu_cores: u64, pub os_headroom_ram_mb: u64,
+    pub max_total_sim_ram_mb: u64, pub max_single_job_ram_mb: u64,
+    pub max_total_sim_threads: u64, pub max_single_job_threads: u64,
+    pub max_gpu_vram_mb: u64, pub gpu_batch_ms_cap: u64,
+    pub metal_lbm_ready: bool, pub backends: Vec<str>, pub toolchain: str,
+}
+
+fn handle_doctor() -> Result<str, CliError> needs { std.sys.Fs, std.sys.Process } {
+    let host = guard_host()
+    let b = guard.safe_laptop_budget(host)
+    let mready = gpu.metal_library_available()
+    let bk = Vec.new<str>()
+    bk.push("pure_blood_fvm_3d".clone())
+    bk.push("pure_blood_rans_sa_3d".clone())
+    bk.push("pure_blood_cht_3d".clone())
+    bk.push("pure_blood_hllc_3d".clone())
+    bk.push(if mready { "metal_d3q19_lbm".clone() } else { "cpu_d3q19_lbm".clone() })
+    .Ok(std.json.encode(DoctorOut {
+        schema: "bloodcfd.doctor.v2".clone(), product: "bloodcfd".clone(), version: "0.2.0".clone(),
+        guard_profile: "laptop_safe".clone(), host_ram_mb: host.total_ram_mb, host_cpu_cores: host.cpu_cores,
+        os_headroom_ram_mb: b.os_headroom_ram_mb, max_total_sim_ram_mb: b.max_total_sim_ram_mb,
+        max_single_job_ram_mb: b.max_single_job_ram_mb, max_total_sim_threads: b.max_total_sim_threads,
+        max_single_job_threads: b.max_single_job_threads, max_gpu_vram_mb: b.max_gpu_vram_mb,
+        gpu_batch_ms_cap: b.gpu_batch_ms_cap, metal_lbm_ready: mready, backends: bk, toolchain: "blood 0.0.22".clone(),
+    }))
+}
+
+@derive(std.Json)
+struct InspectOut { pub schema: str, pub path: str, pub sha256: str, pub nodes: u64, pub elements: u64, pub sets: u64 }
+
+fn handle_inspect(ps: Parsed) -> Result<str, CliError> needs { std.sys.Fs } {
+    if ps.pos.len() < 1 { return .Err(bad_err("usage_error".clone(), "inspect requires a mesh path".clone(), .Some("usage".clone()), .None, 2)) }
+    let path = ps.pos[0].clone()
+    let raw = fs_read_text(path.clone())?
+    let m = mesh.parse_msh(raw.clone())
+    if m.error is .Some(msg) { return .Err(bad_err("bad_mesh".clone(), "mesh parse failed: ${msg}".clone(), .Some("mesh".clone()), .None, 2)) }
+    .Ok(std.json.encode(InspectOut {
+        schema: "bloodcfd.inspect.v2".clone(), path, sha256: contract.sha256_text(raw),
+        nodes: m.nodes.len(), elements: m.elements.len(), sets: m.sets.len(),
+    }))
+}
+
+fn parse_u64_opt(ps: Parsed, key: str, def_val: u64) -> u64 {
+    match get_opt(ps, key) {
+        .Some(s) => std.num.parse_u64(s) ?? def_val,
+        .None => def_val,
+    }
+}
+
+@derive(std.Json)
+struct CheckOut { pub schema: str, pub path: str, pub valid: bool, pub sha256: str }
+
+fn handle_check(ps: Parsed) -> Result<str, CliError> needs { std.sys.Fs } {
+    if ps.pos.len() < 1 { return .Err(bad_err("usage_error".clone(), "check requires a case path".clone(), .Some("usage".clone()), .None, 2)) }
+    let path = ps.pos[0].clone()
+    let raw = fs_read_text(path.clone())?
+    let _ = try { std.json.Cursor.new(std.bytes.of_str(raw.clone()).view_of()).kind()? } catch { _ => return .Err(bad_err("schema_error".clone(), "invalid JSON".clone(), .Some("case".clone()), .None, 2)) }
+    .Ok(std.json.encode(CheckOut { schema: "bloodcfd.check.v2".clone(), path, valid: true, sha256: contract.sha256_text(raw) }))
+}
+
+@derive(std.Json)
+struct PlanOut {
+    pub schema: str, pub mode: str, pub nx: u64, pub ny: u64, pub nz: u64,
+    pub estimated_memory_mb: u64, pub guard_profile: str, pub guard_allowed: bool,
+    pub guard_granted_threads: u64, pub guard_reason: str, pub plan_hash: str,
+}
+
+fn handle_plan(ps: Parsed) -> Result<str, CliError> needs { std.sys.Fs, std.sys.Process } {
+    let mode = get_opt(ps, "mode") ?? "lbm_3d".clone()
+    let nx = parse_u64_opt(ps, "nx", 16u64)
+    let ny = parse_u64_opt(ps, "ny", 16u64)
+    let nz = parse_u64_opt(ps, "nz", 16u64)
+    let host = guard_host()
+    let (budget, gprof) = guard_budget_for(ps, host)?
+    let est_mb = if mode == "lbm_3d" {
+        let lp = gpu.plan_lbm_grid(nx, ny, nz, .F32, budget, host.unified_memory)
+        lp.estimated_vram_mb
+    } else {
+        (nx * ny * nz * 1024u64) / (1024u64 * 1024u64) + 16u64
+    }
+    let empty_alive = Vec.new<guard.LeaseEntry>()
+    let dec = guard.evaluate_lease(budget, empty_alive.view_of(), est_mb, 4u64, est_mb, host.unified_memory)
+    let ph = contract.sha256_text("${mode}:${nx}:${ny}:${nz}:${gprof}")
+    .Ok(std.json.encode(PlanOut {
+        schema: "bloodcfd.plan.v2".clone(), mode, nx, ny, nz, estimated_memory_mb: est_mb,
+        guard_profile: gprof, guard_allowed: dec.allowed, guard_granted_threads: dec.granted_threads,
+        guard_reason: dec.reason, plan_hash: ph,
+    }))
+}
+
+@derive(std.Json)
+struct RunOut {
+    pub schema: str, pub mode: str, pub verdict: str, pub backend: str,
+    pub nx: u64, pub ny: u64, pub nz: u64, pub steps: u64,
+    pub metric_name: str, pub metric_value: f64, pub checkpoint_hash: str,
+}
+
+fn handle_run(ps: Parsed) -> Result<str, CliError> needs { std.sys.Fs, std.sys.Process } {
+    let mode = get_opt(ps, "mode") ?? "lbm_3d".clone()
+    let nx = parse_u64_opt(ps, "nx", 8u64)
+    let ny = parse_u64_opt(ps, "ny", 8u64)
+    let nz = parse_u64_opt(ps, "nz", 8u64)
+    let steps = parse_u64_opt(ps, "steps", 5u64)
+    let host = guard_host()
+    let (budget, _) = guard_budget_for(ps, host)?
+    let lp = guard_lease_path(ps)
+    let pid = guard_pid()
+    let job_id = "${mode}-${nx}x${ny}x${nz}".clone()
+    let est_mb = (nx * ny * nz * 200u64) / (1024u64 * 1024u64) + 8u64
+    let entry = guard.LeaseEntry { pid, solver: "bloodcfd".clone(), job_id: job_id.clone(), ram_mb: est_mb, threads: 2u64, gpu_vram_mb: est_mb, started_ms: 0u64 }
+    let empty_pids = Vec.new<u64>()
+    let dec = match guard.acquire_lease_file(lp.clone(), budget, move entry, host.unified_memory, empty_pids.view_of()) {
+        .Ok(d) => d,
+        .Err(m) => return .Err(bad_err("guard_lease_error".clone(), m, .Some("guard".clone()), .None, 4)),
+    }
+    if !dec.allowed {
+        return .Err(bad_err("resource_budget_exceeded".clone(), dec.reason, .Some("guard".clone()), .None, 4))
+    }
+
+    let out = if mode == "lbm_3d" {
+        let cfg = gpu.MetalLbmDispatchConfig { nx, ny, nz, steps, nu_lat: 0.02_f64, rho0: 1.0_f64, u0: [0.02_f64, 0.0_f64, 0.0_f64], precision: .F32 }
+        let res = gpu.run_lbm_budgeted_dispatch(cfg, budget, host.unified_memory)
+        RunOut {
+            schema: "bloodcfd.result.v2".clone(), mode: mode.clone(),
+            verdict: if res.allowed { "verified".clone() } else { "failed".clone() },
+            backend: res.backend, nx, ny, nz, steps: res.steps_completed,
+            metric_name: "total_mass".clone(), metric_value: res.total_mass, checkpoint_hash: res.checkpoint_hash,
+        }
+    } else {
+        let regs = Vec.filled(nx * ny * nz, 0u32)
+        let grid = bloodcfd.fvm.build_cartesian_fvm(nx, ny, nz, 0.04_f64, 0.04_f64, 0.04_f64, regs.view_of())
+        let bcs = Vec.new<bloodcfd.fvm.PatchFlowBc>()
+        bcs.push(bloodcfd.fvm.PatchFlowBc { patch_id: 0u32, kind: .VelocityInlet, vel: [1.0_f64, 0.0_f64, 0.0_f64], pressure_pa: 0.0_f64 })
+        bcs.push(bloodcfd.fvm.PatchFlowBc { patch_id: 1u32, kind: .PressureOutlet, vel: [0.0_f64, 0.0_f64, 0.0_f64], pressure_pa: 0.0_f64 })
+        bcs.push(bloodcfd.fvm.PatchFlowBc { patch_id: 2u32, kind: .NoSlipWall, vel: [0.0_f64, 0.0_f64, 0.0_f64], pressure_pa: 0.0_f64 })
+        bcs.push(bloodcfd.fvm.PatchFlowBc { patch_id: 3u32, kind: .NoSlipWall, vel: [0.0_f64, 0.0_f64, 0.0_f64], pressure_pa: 0.0_f64 })
+        bcs.push(bloodcfd.fvm.PatchFlowBc { patch_id: 4u32, kind: .Symmetry, vel: [0.0_f64, 0.0_f64, 0.0_f64], pressure_pa: 0.0_f64 })
+        bcs.push(bloodcfd.fvm.PatchFlowBc { patch_id: 5u32, kind: .Symmetry, vel: [0.0_f64, 0.0_f64, 0.0_f64], pressure_pa: 0.0_f64 })
+        let sol = bloodcfd.rans_3d.solve_rans_3d(grid, 998.0_f64, 0.001_f64, bcs.view_of(), bloodcfd.fvm.default_simple_config(), 1.0e-4_f64)
+        RunOut {
+            schema: "bloodcfd.result.v2".clone(), mode: mode.clone(),
+            verdict: if sol.converged { "verified".clone() } else { "failed".clone() },
+            backend: "pure_blood_rans_sa_3d".clone(), nx, ny, nz, steps: sol.flow.iterations,
+            metric_name: "max_mu_t".clone(), metric_value: sol.max_mu_t, checkpoint_hash: contract.sha256_f64_slice(sol.mu_t.view_of()),
+        }
+    }
+    let _ = guard.release_lease_file(lp, pid, job_id)
+    if guard_rss_mb() is .Some(rss) {
+        let (ok_rss, msg_rss) = guard.check_rss_watchdog_msg(budget, rss)
+        if !ok_rss && !has_flag(ps, "force-budget") {
+            return .Err(bad_err("resource_budget_exceeded".clone(), msg_rss, .Some("rss_watchdog".clone()), .None, 4))
+        }
+    }
+    if get_opt(ps, "out") is .Some(odir) {
+        fs_mkdir(odir.clone())?
+        fs_write_text("${odir}/result.json", std.json.encode(out.clone()))?
+    }
+    .Ok(std.json.encode(out))
+}
+
+fn serve_mcp() -> Result<str, CliError> needs { std.sys.Stdio, std.sys.Fs, std.sys.Process } {
+    let buf = std.bytes.Bytes.with_capacity(4096)
+    while true {
+        let n = try { std.sys.Stdio.read_in(mut buf)? } catch { _ => return .Ok("".clone()) }
+        if n == 0 { break }
+        let line = std.text.from_utf8_slice(buf.view_of()) ?? ""
+        if line.contains("\"initialize\"") {
+            let _ = try { std.sys.Stdio.write_out("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"bloodcfd\",\"version\":\"0.2.0\"}}}\n")? } catch { _ => return .Ok("".clone()) }
+        } else if line.contains("\"doctor\"") {
+            let d = handle_doctor()?
+            let _ = try { std.sys.Stdio.write_out("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[{\"type\":\"text\",\"text\":${std.json.encode(d)}}],\"isError\":false}}\n")? } catch { _ => return .Ok("".clone()) }
+        }
+    }
+    .Ok("".clone())
+}

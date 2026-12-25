@@ -1,0 +1,10 @@
+namespace anvil
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let args = std.os.args()
+    let (out, code) = anvil.cli.dispatch(args)
+    if out.len() > 0 {
+        std.sys.Stdio.write_out("${out}\n")?
+    }
+    code
+}

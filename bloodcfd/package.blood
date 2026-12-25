@@ -8,6 +8,7 @@ Package {
         Dep { name: "mesh" },
         Dep { name: "exchange" },
         Dep { name: "guard" },
+        Dep { name: "gpu" },
         Dep { name: "vv" },
     ]
 }

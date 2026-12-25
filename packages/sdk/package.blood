@@ -1,6 +1,7 @@
 Package {
     name: "sdk"
     version: "0.2.0"
+    entry: "sdk.main"
     deps: [
         Dep { name: "contract" },
         Dep { name: "linalg" },

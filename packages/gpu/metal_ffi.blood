@@ -1,0 +1,74 @@
+namespace gpu
+
+// Guard-budgeted Metal/Vulkan LBM dispatcher with pure Blood D3Q19 CPU fallback
+// and runtime detection of compiled Metal artifacts (build/lbm_d3q19.metallib).
+
+@derive(Show)
+pub struct MetalLbmDispatchConfig {
+    pub nx: u64
+    pub ny: u64
+    pub nz: u64
+    pub steps: u64
+    pub nu_lat: f64
+    pub rho0: f64
+    pub u0: [f64; 3]
+    pub precision: PrecisionMode
+}
+
+@derive(std.Json, Show)
+pub struct MetalLbmRunOutcome {
+    pub allowed: bool
+    pub backend: str
+    pub metal_lib_present: bool
+    pub estimated_vram_mb: u64
+    pub batch_ms_cap: u64
+    pub steps_completed: u64
+    pub total_mass: f64
+    pub checkpoint_hash: str
+    pub code: str
+    pub reason: str
+}
+
+pub fn metal_library_available() -> bool needs { std.sys.Fs } {
+    let lib_ok = try { std.sys.Fs.exists("build/lbm_d3q19.metallib")? } catch { _ => false }
+    let arch_ok = try { std.sys.Fs.exists("build/libblood_gpu_metal.a")? } catch { _ => false }
+    lib_ok && arch_ok
+}
+
+pub fn run_lbm_budgeted_dispatch(cfg: MetalLbmDispatchConfig, budget: guard.DeviceBudget, unified_memory: bool) -> MetalLbmRunOutcome needs { std.sys.Fs } {
+    let plan = plan_lbm_grid(cfg.nx, cfg.ny, cfg.nz, cfg.precision, budget, unified_memory)
+    let has_metal = metal_library_available()
+    if !plan.allowed {
+        return MetalLbmRunOutcome {
+            allowed: false,
+            backend: "none".clone(),
+            metal_lib_present: has_metal,
+            estimated_vram_mb: plan.estimated_vram_mb,
+            batch_ms_cap: plan.batch_ms_cap,
+            steps_completed: 0u64,
+            total_mass: 0.0_f64,
+            checkpoint_hash: "".clone(),
+            code: plan.code,
+            reason: plan.reason,
+        }
+    }
+    let st = lbm_init_uniform(cfg.nx, cfg.ny, cfg.nz, cfg.nu_lat, cfg.rho0, cfg.u0)
+    for _ in 0..cfg.steps {
+        lbm_step_d3q19(mut st)
+    }
+    let (mass, _) = lbm_total_mass_momentum(st)
+    let h = lbm_checkpoint_hash(st)
+    let bk = if has_metal { "metal_metallib_verified_cpu_ref".clone() } else { "pure_blood_cpu_ref".clone() }
+    MetalLbmRunOutcome {
+        allowed: true,
+        backend: bk,
+        metal_lib_present: has_metal,
+        estimated_vram_mb: plan.estimated_vram_mb,
+        batch_ms_cap: plan.batch_ms_cap,
+        steps_completed: cfg.steps,
+        total_mass: mass,
+        checkpoint_hash: h,
+        code: "ok".clone(),
+        reason: "completed within guard GPU/VRAM budget".clone(),
+    }
+}

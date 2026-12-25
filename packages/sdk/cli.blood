@@ -1,0 +1,73 @@
+namespace sdk.cli
+
+@derive(std.Json)
+struct DoctorOut {
+    pub schema: str
+    pub product: str
+    pub version: str
+    pub guard_profile: str
+    pub host_ram_mb: u64
+    pub host_cpu_cores: u64
+    pub max_total_sim_ram_mb: u64
+    pub max_single_job_ram_mb: u64
+    pub max_total_sim_threads: u64
+    pub max_single_job_threads: u64
+    pub gpu_batch_ms_cap: u64
+    pub crucible_ready: bool
+    pub bloodcfd_ready: bool
+    pub anvil_ready: bool
+    pub toolchain: str
+}
+
+fn bin_exists(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(path)? } catch { _ => false }
+}
+
+fn delegate_bin(bin_path: str, tail: Vec<str>) -> (str, u8) needs { std.sys.Process } {
+    let cmd = std.sys.command(bin_path)
+    for i in 0..tail.len() { std.sys.arg(mut cmd, tail[i].clone()) }
+    let out = try { std.sys.Process.run_status(cmd)? } catch { _ => return ("{\"error\":{\"code\":\"io_error\",\"message\":\"failed to launch ${bin_path}\"}}".clone(), 2u8) }
+    let code: u8 = match out.status { .Code { code } => code, _ => 1u8 }
+    let text = if out.stdout.trim().len() > 0 { out.stdout.trim().clone() } else { out.stderr.trim().clone() }
+    (text, code)
+}
+
+pub fn dispatch(args: Vec<str>) -> (str, u8) needs { std.sys.Fs, std.sys.Process } {
+    let verb = if args.len() > 0 { args[0].clone() } else { "help".clone() }
+    if verb == "version" {
+        return ("{\"schema\":\"blood-sim.version.v2\",\"product\":\"blood-sim\",\"version\":\"0.2.0\",\"toolchain\":\"blood 0.0.22\"}".clone(), 0u8)
+    }
+    if verb == "doctor" {
+        let host = guard.probe_host_capabilities()
+        let b = guard.safe_laptop_budget(host)
+        let d = DoctorOut {
+            schema: "blood-sim.doctor.v2".clone(), product: "blood-sim".clone(), version: "0.2.0".clone(),
+            guard_profile: "laptop_safe".clone(), host_ram_mb: host.total_ram_mb, host_cpu_cores: host.cpu_cores,
+            max_total_sim_ram_mb: b.max_total_sim_ram_mb, max_single_job_ram_mb: b.max_single_job_ram_mb,
+            max_total_sim_threads: b.max_total_sim_threads, max_single_job_threads: b.max_single_job_threads,
+            gpu_batch_ms_cap: b.gpu_batch_ms_cap,
+            crucible_ready: bin_exists("build/crucible"),
+            bloodcfd_ready: bin_exists("build/bloodcfd"),
+            anvil_ready: bin_exists("build/anvil"),
+            toolchain: "blood 0.0.22".clone(),
+        }
+        return (std.json.encode(d), 0u8)
+    }
+    if verb == "guard" {
+        let lp = if args.len() > 1 { args[1].clone() } else { "/tmp/blood_sim_guard_leases.json".clone() }
+        if !bin_exists(lp.clone()) {
+            return ("{\"schema\":\"blood-sim.guard-lease.v1\",\"leases\":[]}".clone(), 0u8)
+        }
+        let raw = try { std.sys.Fs.read_text(lp)? } catch { _ => "{\"schema\":\"blood-sim.guard-lease.v1\",\"leases\":[]}".clone() }
+        return (raw, 0u8)
+    }
+    let tail = Vec.with_capacity<str>(args.len())
+    for i in 1..args.len() { tail.push(args[i].clone()) }
+    if verb == "fea" { return delegate_bin("./build/crucible".clone(), tail) }
+    if verb == "cfd" { return delegate_bin("./build/bloodcfd".clone(), tail) }
+    if verb == "mesh" { return delegate_bin("./build/anvil".clone(), tail) }
+    if verb == "help" || verb == "--help" || verb == "-h" {
+        return ("{\"schema\":\"blood-sim.help.v2\",\"product\":\"blood-sim\",\"verbs\":[\"version\",\"doctor\",\"guard\",\"fea\",\"cfd\",\"mesh\",\"help\"]}".clone(), 0u8)
+    }
+    ("{\"error\":{\"code\":\"usage_error\",\"message\":\"unknown subcommand '${verb}'\"}}".clone(), 2u8)
+}

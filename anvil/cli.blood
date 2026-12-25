@@ -1,0 +1,281 @@
+namespace anvil.cli
+
+@derive(std.Json)
+pub struct CliError {
+    pub code: str
+    pub message: str
+    pub field: Option<str>
+    pub hint: Option<str>
+    pub exit_code: u8
+}
+
+fn bad_err(move code: str, move msg: str, move field: Option<str>, move hint: Option<str>, exit_code: u8) -> CliError {
+    CliError { code, message: msg, field, hint, exit_code }
+}
+
+fn err_envelope(move e: CliError) -> str {
+    contract.error_envelope(e.code, e.message, e.field, e.hint, e.exit_code, Vec.new<contract.NextStep>())
+}
+
+pub struct Parsed { pub verb: str, pub pos: Vec<str>, pub opts: Map<str, str>, pub flags: Map<str, bool> }
+
+fn is_value_flag(name: str) -> bool {
+    name == "out" || name == "profile" || name == "lease-file" || name == "nx" || name == "ny" || name == "nz" || name == "format" || name == "kind" || name == "size" || name == "order"
+}
+
+fn parse_args(args: Vec<str>) -> Parsed {
+    let verb = if args.len() > 0 { args[0].clone() } else { "".clone() }
+    let pos = Vec.new<str>()
+    let opts = Map.new<str, str>()
+    let flags = Map.new<str, bool>()
+    let i: u64 = 1
+    while i < args.len() {
+        let a = args[i]
+        if a.starts_with("--") {
+            let name = a[2..].clone()
+            if is_value_flag(name) {
+                if i + 1 < args.len() { opts.insert(name, args[i + 1].clone()); i += 2 } else { i += 1 }
+            } else {
+                flags.insert(name, true); i += 1
+            }
+        } else {
+            pos.push(a.clone()); i += 1
+        }
+    }
+    Parsed { verb, pos, opts, flags }
+}
+
+fn get_opt(ps: Parsed, name: str) -> Option<str> { ps.opts.lookup(name).clone() }
+
+fn parse_u64_opt(ps: Parsed, key: str, def_val: u64) -> u64 {
+    match get_opt(ps, key) {
+        .Some(s) => std.num.parse_u64(s) ?? def_val,
+        .None => def_val,
+    }
+}
+
+fn guard_host() -> guard.HostCapabilities needs { std.sys.Process } { guard.probe_host_capabilities() }
+fn guard_pid() -> u64 needs { std.sys.Process } { guard.current_pid() }
+fn guard_lease_path(ps: Parsed) -> str { get_opt(ps, "lease-file") ?? "/tmp/blood_sim_guard_leases.json".clone() }
+
+fn guard_budget_for(ps: Parsed, host: guard.HostCapabilities) -> Result<(guard.DeviceBudget, str), CliError> {
+    let prof = get_opt(ps, "profile") ?? "laptop_safe".clone()
+    if prof == "laptop_safe" { return .Ok((guard.safe_laptop_budget(host), prof)) }
+    if prof == "workstation" { return .Ok((guard.workstation_budget(host), prof)) }
+    .Err(bad_err("usage_error".clone(), "unknown guard profile '${prof}'".clone(), .Some("--profile".clone()), .Some("use laptop_safe or workstation".clone()), 2))
+}
+
+fn probe_gmsh() -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command("gmsh")
+    std.sys.arg(mut cmd, "--version")
+    std.sys.timeout(mut cmd, 2_000_000_000u64)
+    let out = try { std.sys.Process.run_status(cmd)? } catch { _ => return false }
+    if out.timed_out { return false }
+    match out.status {
+        .Code { code } => code == 0u8,
+        _ => false,
+    }
+}
+
+fn fs_read_text(path: str) -> Result<str, CliError> needs { std.sys.Fs } {
+    let r = try { std.sys.Fs.read_text(path)? } catch { _ => return .Err(bad_err("io_error".clone(), "cannot read file: ${path}".clone(), .Some(path.clone()), .None, 2)) }
+    .Ok(r)
+}
+
+fn fs_write_text(path: str, s: str) -> Result<(), CliError> needs { std.sys.Fs } {
+    let r = try { std.sys.Fs.write(path, std.bytes.of_str(s))? } catch { _ => return .Err(bad_err("io_error".clone(), "cannot write file: ${path}".clone(), .Some(path.clone()), .None, 2)) }
+    .Ok(())
+}
+
+pub fn dispatch(args: Vec<str>) -> (str, u8) needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } {
+    let ps = parse_args(args)
+    match route(ps) {
+        .Ok(out) => (out, 0u8),
+        .Err(e) => { let ec = e.exit_code; (err_envelope(move e), ec) },
+    }
+}
+
+fn route(ps: Parsed) -> Result<str, CliError> needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } {
+    let v = ps.verb
+    if v == "version" { return handle_version() }
+    if v == "capabilities" { return handle_capabilities() }
+    if v == "doctor" { return handle_doctor() }
+    if v == "inspect" { return handle_inspect(ps) }
+    if v == "check" { return handle_check(ps) }
+    if v == "plan" { return handle_plan(ps) }
+    if v == "run" { return handle_run(ps) }
+    if v == "mcp" { return serve_mcp() }
+    if v == "help" || v == "--help" || v == "-h" || v.len() == 0 {
+        return .Ok("{\"schema\":\"anvil.help.v2\",\"product\":\"anvil\",\"verbs\":[\"version\",\"capabilities\",\"doctor\",\"inspect\",\"check\",\"plan\",\"run\",\"mcp\",\"help\"]}".clone())
+    }
+    .Err(bad_err("usage_error".clone(), "unknown command '${v}'".clone(), .Some("argv[0]".clone()), .Some("run anvil help".clone()), 2))
+}
+
+@derive(std.Json)
+struct VersionOut { pub schema: str, pub product: str, pub version: str, pub contract: str, pub toolchain: str }
+
+fn handle_version() -> Result<str, CliError> {
+    .Ok(std.json.encode(VersionOut {
+        schema: "anvil.version.v2".clone(), product: "anvil".clone(), version: "0.2.0".clone(),
+        contract: "sim-contract-v2".clone(), toolchain: "blood 0.0.22".clone(),
+    }))
+}
+
+@derive(std.Json)
+struct CapOut { pub schema: str, pub product: str, pub version: str, pub targets: Vec<str>, pub input_formats: Vec<str>, pub output_formats: Vec<str>, pub gmsh_step_bridge: bool }
+
+fn handle_capabilities() -> Result<str, CliError> needs { std.sys.Process } {
+    .Ok(std.json.encode(CapOut {
+        schema: "anvil.capabilities.v2".clone(), product: "anvil".clone(), version: "0.2.0".clone(),
+        targets: anvil.registry.targets_supported(), input_formats: anvil.registry.input_formats(),
+        output_formats: anvil.registry.output_formats_supported(), gmsh_step_bridge: probe_gmsh(),
+    }))
+}
+
+@derive(std.Json)
+struct DoctorOut {
+    pub schema: str, pub product: str, pub version: str, pub guard_profile: str,
+    pub host_ram_mb: u64, pub host_cpu_cores: u64, pub max_single_job_ram_mb: u64,
+    pub max_single_job_threads: u64, pub gmsh_step_bridge: bool, pub backends: Vec<str>, pub toolchain: str,
+}
+
+fn handle_doctor() -> Result<str, CliError> needs { std.sys.Process } {
+    let host = guard_host()
+    let b = guard.safe_laptop_budget(host)
+    let has_gmsh = probe_gmsh()
+    let bk = Vec.new<str>()
+    bk.push("pure_blood_box_tet10_hex8".clone())
+    bk.push("pure_blood_channel_bl".clone())
+    bk.push("pure_blood_step_scanner".clone())
+    if has_gmsh { bk.push("gmsh_occt_step_bridge".clone()) }
+    .Ok(std.json.encode(DoctorOut {
+        schema: "anvil.doctor.v2".clone(), product: "anvil".clone(), version: "0.2.0".clone(),
+        guard_profile: "laptop_safe".clone(), host_ram_mb: host.total_ram_mb, host_cpu_cores: host.cpu_cores,
+        max_single_job_ram_mb: b.max_single_job_ram_mb, max_single_job_threads: b.max_single_job_threads,
+        gmsh_step_bridge: has_gmsh, backends: bk, toolchain: "blood 0.0.22".clone(),
+    }))
+}
+
+@derive(std.Json)
+struct InspectOut { pub schema: str, pub path: str, pub kind: str, pub entities: u64, pub sha256: str }
+
+fn handle_inspect(ps: Parsed) -> Result<str, CliError> needs { std.sys.Fs } {
+    if ps.pos.len() < 1 { return .Err(bad_err("usage_error".clone(), "inspect requires a geometry or mesh path".clone(), .Some("usage".clone()), .None, 2)) }
+    let path = ps.pos[0].clone()
+    let raw = fs_read_text(path.clone())?
+    let sha = contract.sha256_text(raw.clone())
+    if path.ends_with(".step") || path.ends_with(".stp") || path.ends_with(".STEP") || path.ends_with(".STP") {
+        let st = anvil.cad.parse_step_text(raw)
+        return .Ok(std.json.encode(InspectOut { schema: "anvil.inspect.v2".clone(), path, kind: "step_ap214".clone(), entities: st.entity_count, sha256: sha }))
+    }
+    let m = mesh.parse_msh(raw)
+    .Ok(std.json.encode(InspectOut { schema: "anvil.inspect.v2".clone(), path, kind: "msh41".clone(), entities: m.elements.len(), sha256: sha }))
+}
+
+@derive(std.Json)
+struct CheckOut { pub schema: str, pub path: str, pub valid: bool, pub message: str }
+
+fn handle_check(ps: Parsed) -> Result<str, CliError> needs { std.sys.Fs } {
+    if ps.pos.len() < 1 { return .Err(bad_err("usage_error".clone(), "check requires a spec path".clone(), .Some("usage".clone()), .None, 2)) }
+    let path = ps.pos[0].clone()
+    let raw = fs_read_text(path.clone())?
+    match anvil.spec.lint_spec_json(raw) {
+        .Some((msg, field)) => .Err(bad_err("schema_error".clone(), msg, .Some(field), .None, 2)),
+        .None => .Ok(std.json.encode(CheckOut { schema: "anvil.check.v2".clone(), path, valid: true, message: "spec lint ok".clone() })),
+    }
+}
+
+@derive(std.Json)
+struct PlanOut { pub schema: str, pub kind: str, pub estimated_memory_mb: u64, pub guard_profile: str, pub guard_allowed: bool, pub plan_hash: str }
+
+fn handle_plan(ps: Parsed) -> Result<str, CliError> needs { std.sys.Process } {
+    let kind = get_opt(ps, "kind") ?? "box_tet10".clone()
+    let nx = parse_u64_opt(ps, "nx", 4u64)
+    let ny = parse_u64_opt(ps, "ny", 4u64)
+    let nz = parse_u64_opt(ps, "nz", 4u64)
+    let host = guard_host()
+    let (budget, gprof) = guard_budget_for(ps, host)?
+    let est_mb = (nx * ny * nz * 2048u64) / (1024u64 * 1024u64) + 8u64
+    let empty_active = Vec.new<guard.LeaseEntry>()
+    let dec = guard.evaluate_lease(budget, empty_active.view_of(), est_mb, 2u64, 0u64, host.unified_memory)
+    let ph = contract.sha256_text("${kind}:${nx}:${ny}:${nz}:${gprof}")
+    .Ok(std.json.encode(PlanOut { schema: "anvil.plan.v2".clone(), kind, estimated_memory_mb: est_mb, guard_profile: gprof, guard_allowed: dec.allowed, plan_hash: ph }))
+}
+
+@derive(std.Json)
+struct RunOut {
+    pub schema: str, pub kind: str, pub verdict: str, pub nodes: u64, pub elements: u64,
+    pub min_scaled_jacobian: f64, pub max_aspect_ratio: f64, pub out_path: str,
+}
+
+fn handle_run(ps: Parsed) -> Result<str, CliError> needs { std.sys.Fs, std.sys.Process } {
+    let kind = get_opt(ps, "kind") ?? "box_tet10".clone()
+    let nx = parse_u64_opt(ps, "nx", 2u64)
+    let ny = parse_u64_opt(ps, "ny", 2u64)
+    let nz = parse_u64_opt(ps, "nz", 2u64)
+    let fmt = get_opt(ps, "format") ?? "msh41".clone()
+    let host = guard_host()
+    let (budget, _) = guard_budget_for(ps, host)?
+    let lp = guard_lease_path(ps)
+    let pid = guard_pid()
+    let est_mb = (nx * ny * nz * 2048u64) / (1024u64 * 1024u64) + 8u64
+    let entry = guard.LeaseEntry { pid, solver: "anvil".clone(), job_id: kind.clone(), ram_mb: est_mb, threads: 1u64, gpu_vram_mb: 0u64, started_ms: 0u64 }
+    let empty_pids = Vec.new<u64>()
+    let dec = match guard.acquire_lease_file(lp.clone(), budget, move entry, host.unified_memory, empty_pids.view_of()) {
+        .Ok(d) => d,
+        .Err(m) => return .Err(bad_err("guard_lease_error".clone(), m, .Some("guard".clone()), .None, 4)),
+    }
+    if !dec.allowed {
+        return .Err(bad_err("resource_budget_exceeded".clone(), dec.reason, .Some("guard".clone()), .None, 4))
+    }
+
+    let m = if kind == "box_hex8" {
+        anvil.mesher.generate_box_hex8(nx, ny, nz, 1.0_f64, 1.0_f64, 1.0_f64, "solid".clone())
+    } else if kind == "channel_bl" {
+        anvil.mesher.generate_channel_graded_hex8(nx, ny, nz, 1.0_f64, 0.2_f64, 0.2_f64, 0.005_f64, "fluid".clone())
+    } else {
+        anvil.mesher.generate_box_tet10(nx, ny, nz, 1.0_f64, 1.0_f64, 1.0_f64, "solid".clone())
+    }
+    let _ = guard.release_lease_file(lp, pid, kind.clone())
+
+    let dom_name = if kind == "channel_bl" { "fluid".clone() } else { "solid".clone() }
+    let dgroups = Vec.with_capacity<str>(1)
+    dgroups.push(dom_name)
+    let req_groups = Vec.new<str>()
+    let q = anvil.mesher.verify_generated_mesh(m.clone(), 3u8, dgroups.view_of(), req_groups.view_of(), 0.05_f64, 50.0_f64)
+    if !q.passed {
+        return .Err(bad_err("verification_failed".clone(), "mesh quality gate failed: ${q.reason}".clone(), .Some("quality_gates".clone()), .None, 8))
+    }
+    let out_path = get_opt(ps, "out") ?? "".clone()
+    if out_path.len() > 0 {
+        let text = if fmt == "msh22" {
+            anvil.mesher.write_msh22(m.clone())
+        } else if fmt == "su2" {
+            anvil.mesher.write_su2(m.clone(), 3u8)
+        } else {
+            anvil.mesher.write_msh41(m.clone())
+        }
+        fs_write_text(out_path.clone(), text)?
+    }
+    .Ok(std.json.encode(RunOut {
+        schema: "anvil.result.v2".clone(), kind, verdict: "verified".clone(),
+        nodes: m.nodes.len(), elements: m.elements.len(),
+        min_scaled_jacobian: q.summary.min_scaled_jacobian, max_aspect_ratio: q.summary.max_aspect_ratio, out_path,
+    }))
+}
+
+fn serve_mcp() -> Result<str, CliError> needs { std.sys.Stdio, std.sys.Process } {
+    let buf = std.bytes.Bytes.with_capacity(4096)
+    while true {
+        let n = try { std.sys.Stdio.read_in(mut buf)? } catch { _ => return .Ok("".clone()) }
+        if n == 0 { break }
+        let line = std.text.from_utf8_slice(buf.view_of()) ?? ""
+        if line.contains("\"initialize\"") {
+            let _ = try { std.sys.Stdio.write_out("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"anvil\",\"version\":\"0.2.0\"}}}\n")? } catch { _ => return .Ok("".clone()) }
+        } else if line.contains("\"doctor\"") {
+            let d = handle_doctor()?
+            let _ = try { std.sys.Stdio.write_out("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[{\"type\":\"text\",\"text\":${std.json.encode(d)}}],\"isError\":false}}\n")? } catch { _ => return .Ok("".clone()) }
+        }
+    }
+    .Ok("".clone())
+}

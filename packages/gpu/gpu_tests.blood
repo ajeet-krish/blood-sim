@@ -41,3 +41,24 @@ test "test_d3q19_mass_momentum_conservation_and_checkpoint_hash" {
     assert h1.len() == 64u64
     assert h1 == h2
 }
+
+test "test_metal_budgeted_dispatch_and_fallback" {
+    let host = guard.HostCapabilities {
+        total_ram_mb: 16384u64,
+        avail_ram_mb: 12000u64,
+        cpu_cores: 10u64,
+        unified_memory: true,
+        gpu_vram_mb: 16384u64,
+    }
+    let b = guard.safe_laptop_budget(host)
+    let cfg = MetalLbmDispatchConfig {
+        nx: 6u64, ny: 6u64, nz: 6u64, steps: 3u64,
+        nu_lat: 0.02_f64, rho0: 1.0_f64, u0: [0.02_f64, 0.0_f64, 0.0_f64],
+        precision: .F32,
+    }
+    let out = provide { std.sys.MemFs } { run_lbm_budgeted_dispatch(cfg, b, true) }
+    assert out.allowed
+    assert out.steps_completed == 3u64
+    assert (out.total_mass - 216.0_f64).abs() < 1.0e-10_f64
+    assert out.checkpoint_hash.len() == 64u64
+}
