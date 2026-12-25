@@ -1,0 +1,90 @@
+namespace gpu
+
+// GPU compute planning and device abstraction for Direct Metal (macOS) and
+// Vulkan Compute (Linux) with mandatory pure-Blood CPU fallback and guardrails.
+
+@derive(std.Json, Show, Eq, Copy)
+pub enum GpuBackendKind { CpuFallback, Metal, Vulkan }
+
+@derive(std.Json, Show, Eq, Copy)
+pub enum PrecisionMode { F32, F32Kahan, F64 }
+
+@derive(std.Json, Show)
+pub struct GpuDeviceInfo {
+    pub backend: GpuBackendKind
+    pub supports_f64: bool
+    pub unified_memory: bool
+    pub vram_mb: u64
+    pub name: str
+}
+
+@derive(std.Json, Show)
+pub struct LbmGridPlan {
+    pub nx: u64
+    pub ny: u64
+    pub nz: u64
+    pub n_cells: u64
+    pub precision: PrecisionMode
+    pub estimated_vram_mb: u64
+    pub batch_ms_cap: u64
+    pub allowed: bool
+    pub code: str
+    pub reason: str
+}
+
+pub fn cpu_fallback_device() -> GpuDeviceInfo {
+    GpuDeviceInfo {
+        backend: .CpuFallback,
+        supports_f64: true,
+        unified_memory: false,
+        vram_mb: 0u64,
+        name: "pure_blood_cpu_reference".clone(),
+    }
+}
+
+// Plan a D3Q19 LBM grid against guard.DeviceBudget BEFORE allocating any buffers.
+// Accounts for double-buffered 19-population distributions plus macro fields (rho, u, v, w, solid).
+pub fn plan_lbm_grid(
+    nx: u64,
+    ny: u64,
+    nz: u64,
+    precision: PrecisionMode,
+    budget: guard.DeviceBudget,
+    unified_memory: bool,
+) -> LbmGridPlan {
+    let n_cells = nx * ny * nz
+    if n_cells == 0u64 {
+        return LbmGridPlan {
+            nx, ny, nz, n_cells: 0u64, precision,
+            estimated_vram_mb: 0u64,
+            batch_ms_cap: budget.gpu_batch_ms_cap,
+            allowed: false,
+            code: "invalid_grid".clone(),
+            reason: "LBM grid dimensions must be non-zero".clone(),
+        }
+    }
+    let scalar_bytes: u64 = match precision {
+        .F64 => 8u64,
+        .F32 => 4u64,
+        .F32Kahan => 4u64,
+    }
+    // 2 * 19 distributions + 5 macro arrays (rho, ux, uy, uz, flags) -> 43 scalars per cell.
+    let bytes_per_cell = 43u64 * scalar_bytes
+    let total_bytes = n_cells * bytes_per_cell
+    let mb = (total_bytes + 1048575u64) / 1048576u64
+    let empty_active = Vec.new<guard.LeaseEntry>()
+    let req_ram = if unified_memory { mb } else { 256u64 }
+    let dec = guard.evaluate_lease(budget, empty_active.view_of(), req_ram, 1u64, mb, unified_memory)
+    LbmGridPlan {
+        nx,
+        ny,
+        nz,
+        n_cells,
+        precision,
+        estimated_vram_mb: mb,
+        batch_ms_cap: budget.gpu_batch_ms_cap,
+        allowed: dec.allowed,
+        code: dec.code,
+        reason: dec.reason,
+    }
+}

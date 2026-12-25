@@ -1,4 +1,4 @@
 Workspace {
-    members: ["packages/contract", "packages/linalg", "packages/mesh", "packages/vv", "packages/exchange", "packages/guard", "crucible", "bloodcfd", "anvil", "examples/**"]
+    members: ["packages/contract", "packages/linalg", "packages/mesh", "packages/vv", "packages/exchange", "packages/guard", "packages/gpu", "crucible", "bloodcfd", "anvil", "examples/**"]
     toolchain: "0.0.22"
 }

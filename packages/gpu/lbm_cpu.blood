@@ -1,0 +1,144 @@
+namespace gpu
+
+// Pure Blood D3Q19 BGK Lattice Boltzmann CPU reference kernel.
+// Deterministic, bit-reproducible baseline for Metal and Vulkan verification.
+
+pub struct LbmStateD3Q19 {
+    pub nx: u64
+    pub ny: u64
+    pub nz: u64
+    pub n_cells: u64
+    pub omega: f64
+    pub f: Vec<f64>
+    pub f_next: Vec<f64>
+    pub solid: Vec<u8>
+    pub rho: Vec<f64>
+    pub ux: Vec<f64>
+    pub uy: Vec<f64>
+    pub uz: Vec<f64>
+}
+
+fn d3q19_cx() -> [i64; 19] { [0, 1, -1, 0, 0, 0, 0, 1, -1, 1, -1, 1, -1, 1, -1, 0, 0, 0, 0] }
+fn d3q19_cy() -> [i64; 19] { [0, 0, 0, 1, -1, 0, 0, 1, -1, -1, 1, 0, 0, 0, 0, 1, -1, 1, -1] }
+fn d3q19_cz() -> [i64; 19] { [0, 0, 0, 0, 0, 1, -1, 0, 0, 0, 0, 1, -1, -1, 1, 1, -1, -1, 1] }
+fn d3q19_opp() -> [u64; 19] { [0, 2, 1, 4, 3, 6, 5, 8, 7, 10, 9, 12, 11, 14, 13, 16, 15, 18, 17] }
+fn d3q19_w() -> [f64; 19] {
+    let w0 = 1.0_f64 / 3.0_f64
+    let w1 = 1.0_f64 / 18.0_f64
+    let w2 = 1.0_f64 / 36.0_f64
+    [w0, w1, w1, w1, w1, w1, w1, w2, w2, w2, w2, w2, w2, w2, w2, w2, w2, w2, w2]
+}
+
+fn feq_d3q19(q: u64, rho: f64, ux: f64, uy: f64, uz: f64, cx: [i64; 19], cy: [i64; 19], cz: [i64; 19], w: [f64; 19]) -> f64 {
+    let cu = cx[q].to_f64() * ux + cy[q].to_f64() * uy + cz[q].to_f64() * uz
+    let u2 = ux * ux + uy * uy + uz * uz
+    w[q] * rho * (1.0_f64 + 3.0_f64 * cu + 4.5_f64 * cu * cu - 1.5_f64 * u2)
+}
+
+pub fn lbm_init_uniform(nx: u64, ny: u64, nz: u64, nu_lat: f64, rho0: f64, u0: [f64; 3]) -> LbmStateD3Q19 {
+    let n_cells = nx * ny * nz
+    let tau = 3.0_f64 * nu_lat + 0.5_f64
+    let omega = 1.0_f64 / tau
+    let f = Vec.filled(n_cells * 19u64, 0.0_f64)
+    let f_next = Vec.filled(n_cells * 19u64, 0.0_f64)
+    let solid = Vec.filled(n_cells, 0u8)
+    let rho = Vec.filled(n_cells, rho0)
+    let ux = Vec.filled(n_cells, u0[0])
+    let uy = Vec.filled(n_cells, u0[1])
+    let uz = Vec.filled(n_cells, u0[2])
+    let cx = d3q19_cx()
+    let cy = d3q19_cy()
+    let cz = d3q19_cz()
+    let w = d3q19_w()
+    for c in 0..n_cells {
+        let base = c * 19u64
+        for q in 0..19u64 {
+            let v = feq_d3q19(q, rho0, u0[0], u0[1], u0[2], cx, cy, cz, w)
+            f[base + q] = v
+            f_next[base + q] = v
+        }
+    }
+    LbmStateD3Q19 { nx, ny, nz, n_cells, omega, f, f_next, solid, rho, ux, uy, uz }
+}
+
+fn wrap_coord(i: u64, d: i64, n: u64) -> u64 {
+    let ni = n.to_i64()
+    let s = (i.to_i64() + d) % ni
+    let w = if s < 0i64 { s + ni } else { s }
+    w.to_u64()
+}
+
+pub fn lbm_step_d3q19(mut st: LbmStateD3Q19) {
+    let cx = d3q19_cx()
+    let cy = d3q19_cy()
+    let cz = d3q19_cz()
+    let opp = d3q19_opp()
+    let w = d3q19_w()
+    let nx = st.nx
+    let ny = st.ny
+    let nz = st.nz
+    let om = st.omega
+
+    // Collide and stream (push) with periodic boundaries and bounce-back on solid cells.
+    for k in 0..nz {
+        for j in 0..ny {
+            for i in 0..nx {
+                let cid = i + nx * (j + ny * k)
+                if st.solid[cid] != 0u8 { continue }
+                let base = cid * 19u64
+                let r = 0.0_f64
+                let mx = 0.0_f64
+                let my = 0.0_f64
+                let mz = 0.0_f64
+                for q in 0..19u64 {
+                    let fq = st.f[base + q]
+                    r += fq
+                    mx += cx[q].to_f64() * fq
+                    my += cy[q].to_f64() * fq
+                    mz += cz[q].to_f64() * fq
+                }
+                let vx = if r > 0.0_f64 { mx / r } else { 0.0_f64 }
+                let vy = if r > 0.0_f64 { my / r } else { 0.0_f64 }
+                let vz = if r > 0.0_f64 { mz / r } else { 0.0_f64 }
+                st.rho[cid] = r
+                st.ux[cid] = vx
+                st.uy[cid] = vy
+                st.uz[cid] = vz
+
+                for q in 0..19u64 {
+                    let feq = feq_d3q19(q, r, vx, vy, vz, cx, cy, cz, w)
+                    let f_post = st.f[base + q] + om * (feq - st.f[base + q])
+                    let ni = wrap_coord(i, cx[q], nx)
+                    let nj = wrap_coord(j, cy[q], ny)
+                    let nk = wrap_coord(k, cz[q], nz)
+                    let nid = ni + nx * (nj + ny * nk)
+                    if st.solid[nid] != 0u8 {
+                        st.f_next[base + opp[q]] = f_post
+                    } else {
+                        st.f_next[nid * 19u64 + q] = f_post
+                    }
+                }
+            }
+        }
+    }
+    for idx in 0..st.f.len() { st.f[idx] = st.f_next[idx] }
+}
+
+pub fn lbm_total_mass_momentum(st: LbmStateD3Q19) -> (f64, [f64; 3]) {
+    let mass = 0.0_f64
+    let px = 0.0_f64
+    let py = 0.0_f64
+    let pz = 0.0_f64
+    for c in 0..st.n_cells {
+        if st.solid[c] != 0u8 { continue }
+        mass += st.rho[c]
+        px += st.rho[c] * st.ux[c]
+        py += st.rho[c] * st.uy[c]
+        pz += st.rho[c] * st.uz[c]
+    }
+    (mass, [px, py, pz])
+}
+
+pub fn lbm_checkpoint_hash(st: LbmStateD3Q19) -> str {
+    contract.sha256_f64_slice(st.f.view_of())
+}

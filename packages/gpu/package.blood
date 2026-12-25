@@ -1,0 +1,5 @@
+Package {
+    name: "gpu"
+    version: "0.2.0"
+    deps: [Dep { name: "contract" }, Dep { name: "guard" }]
+}

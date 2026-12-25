@@ -1,0 +1,43 @@
+namespace gpu
+
+test "test_lbm_grid_planner_enforces_laptop_guardrails" {
+    let host = guard.HostCapabilities {
+        total_ram_mb: 16384u64,
+        avail_ram_mb: 12000u64,
+        cpu_cores: 8u64,
+        unified_memory: true,
+        gpu_vram_mb: 16384u64,
+    }
+    let budget = guard.safe_laptop_budget(host)
+
+    // 64 x 32 x 32 f32 -> 65,536 cells * 172 B ~ 11 MB => well within laptop GPU cap.
+    let ok_plan = plan_lbm_grid(64u64, 32u64, 32u64, .F32, budget, true)
+    assert ok_plan.allowed
+    assert ok_plan.batch_ms_cap == 50u64
+
+    // 512 x 512 x 512 f32 -> ~22 GB => must fail closed before allocating!
+    let big_plan = plan_lbm_grid(512u64, 512u64, 512u64, .F32, budget, true)
+    assert !big_plan.allowed
+    assert big_plan.code == "resource_budget_exceeded"
+}
+
+test "test_d3q19_mass_momentum_conservation_and_checkpoint_hash" {
+    let st1 = lbm_init_uniform(6u64, 6u64, 6u64, 0.05_f64, 1.0_f64, [0.05_f64, -0.01_f64, 0.02_f64])
+    let st2 = lbm_init_uniform(6u64, 6u64, 6u64, 0.05_f64, 1.0_f64, [0.05_f64, -0.01_f64, 0.02_f64])
+    let (m0, p0) = lbm_total_mass_momentum(st1)
+
+    for _ in 0..15u64 {
+        lbm_step_d3q19(mut st1)
+        lbm_step_d3q19(mut st2)
+    }
+    let (m1, p1) = lbm_total_mass_momentum(st1)
+    assert (m1 - m0).abs() < 1.0e-11_f64
+    assert (p1[0] - p0[0]).abs() < 1.0e-11_f64
+    assert (p1[1] - p0[1]).abs() < 1.0e-11_f64
+    assert (p1[2] - p0[2]).abs() < 1.0e-11_f64
+
+    let h1 = lbm_checkpoint_hash(st1)
+    let h2 = lbm_checkpoint_hash(st2)
+    assert h1.len() == 64u64
+    assert h1 == h2
+}
