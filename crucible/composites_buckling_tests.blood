@@ -1,0 +1,55 @@
+namespace crucible.composites_tests
+
+test "test_clt_symmetric_laminate_and_tsai_wu" {
+    let p0 = crucible.composites.PlySpec {
+        e1: 140.0e9_f64, e2: 10.0e9_f64, g12: 5.0e9_f64, nu12: 0.3_f64,
+        thickness: 0.00025_f64, angle_deg: 0.0_f64,
+        xt: 1500.0e6_f64, xc: 1200.0e6_f64, yt: 50.0e6_f64, yc: 200.0e6_f64, s12: 70.0e6_f64,
+    }
+    let p90 = crucible.composites.PlySpec {
+        e1: 140.0e9_f64, e2: 10.0e9_f64, g12: 5.0e9_f64, nu12: 0.3_f64,
+        thickness: 0.00025_f64, angle_deg: 90.0_f64,
+        xt: 1500.0e6_f64, xc: 1200.0e6_f64, yt: 50.0e6_f64, yc: 200.0e6_f64, s12: 70.0e6_f64,
+    }
+    let plies: [crucible.composites.PlySpec; 4] = [p0, p90, p90, p0]
+    let abd = crucible.composites.compute_laminate_abd(plies)
+    assert (abd.total_thickness - 0.001_f64).abs() < 1.0e-12_f64
+    for i in 0..9u64 {
+        assert abd.b[i].abs() < 1.0e-12_f64
+    }
+    assert (abd.a[0] - abd.a[4]).abs() / abd.a[0] < 1.0e-12_f64
+    assert abd.d[0] > abd.d[4]
+
+    let fi_xt = crucible.composites.tsai_wu_failure_index(p0, p0.xt, 0.0_f64, 0.0_f64)
+    assert (fi_xt - 1.0_f64).abs() < 1.0e-12_f64
+}
+
+test "test_euler_column_buckling_pinned_and_cantilever" {
+    let n_elem: u64 = 16
+    let length = 1.0_f64
+    let ei = 1000.0_f64
+    let pi = 3.14159265358979323846_f64
+    let ndof = (n_elem + 1u64) * 2u64
+
+    // Pinned-pinned: w(0) = 0, w(L) = 0. P_cr = pi^2 * EI / L^2.
+    let fix_pin = Vec.filled(ndof, false)
+    fix_pin[0] = true
+    fix_pin[n_elem * 2u64] = true
+    let (kp, kgp, _) = crucible.composites.assemble_beam_buckling(n_elem, length, ei, 1.0_f64, fix_pin.view_of())
+    let out_pin = crucible.composites.solve_linear_buckling(kp, kgp, 2u64, 80u64, 1.0e-12_f64)
+    assert out_pin.converged
+    assert out_pin.max_residual < 1.0e-6_f64
+    let p_pin_exact = pi * pi * ei / (length * length)
+    assert (out_pin.load_factors[0] - p_pin_exact).abs() / p_pin_exact < 0.005_f64
+
+    // Cantilever: w(0) = 0, theta(0) = 0. P_cr = pi^2 * EI / (4 L^2).
+    let fix_cant = Vec.filled(ndof, false)
+    fix_cant[0] = true
+    fix_cant[1] = true
+    let (kc, kgc, _) = crucible.composites.assemble_beam_buckling(n_elem, length, ei, 1.0_f64, fix_cant.view_of())
+    let out_cant = crucible.composites.solve_linear_buckling(kc, kgc, 2u64, 80u64, 1.0e-12_f64)
+    assert out_cant.converged
+    assert out_cant.max_residual < 1.0e-6_f64
+    let p_cant_exact = pi * pi * ei / (4.0_f64 * length * length)
+    assert (out_cant.load_factors[0] - p_cant_exact).abs() / p_cant_exact < 0.005_f64
+}

@@ -1,0 +1,172 @@
+namespace crucible.composites
+
+// Classical Laminate Theory (CLT) ABD stiffness, Tsai-Wu failure index,
+// and Hermite beam linear eigenvalue buckling solver (K phi = lambda K_g phi).
+
+const PI: f64 = 3.14159265358979323846_f64
+
+@derive(Show, Copy)
+pub struct PlySpec {
+    pub e1: f64
+    pub e2: f64
+    pub g12: f64
+    pub nu12: f64
+    pub thickness: f64
+    pub angle_deg: f64
+    pub xt: f64
+    pub xc: f64
+    pub yt: f64
+    pub yc: f64
+    pub s12: f64
+}
+
+@derive(Show, Copy)
+pub struct LaminateAbd {
+    pub a: [f64; 9]
+    pub b: [f64; 9]
+    pub d: [f64; 9]
+    pub total_thickness: f64
+}
+
+pub struct BucklingOutcome {
+    pub load_factors: Vec<f64>
+    pub modes: Vec<Vec<f64>>
+    pub max_residual: f64
+    pub converged: bool
+    pub failure_code: str
+}
+
+fn transformed_q(ply: PlySpec) -> [f64; 9] {
+    let nu21 = ply.nu12 * (ply.e2 / ply.e1)
+    let denom = 1.0_f64 - ply.nu12 * nu21
+    let q11 = ply.e1 / denom
+    let q22 = ply.e2 / denom
+    let q12 = ply.nu12 * ply.e2 / denom
+    let q66 = ply.g12
+
+    let rad = ply.angle_deg * PI / 180.0_f64
+    let c = rad.cos()
+    let s = rad.sin()
+    let c2 = c * c
+    let s2 = s * s
+    let c4 = c2 * c2
+    let s4 = s2 * s2
+    let sc2 = s2 * c2
+
+    let qb11 = q11 * c4 + 2.0_f64 * (q12 + 2.0_f64 * q66) * sc2 + q22 * s4
+    let qb12 = (q11 + q22 - 4.0_f64 * q66) * sc2 + q12 * (s4 + c4)
+    let qb22 = q11 * s4 + 2.0_f64 * (q12 + 2.0_f64 * q66) * sc2 + q22 * c4
+    let qb16 = (q11 - q12 - 2.0_f64 * q66) * s * c * c2 + (q12 - q22 + 2.0_f64 * q66) * s * s2 * c
+    let qb26 = (q11 - q12 - 2.0_f64 * q66) * s * s2 * c + (q12 - q22 + 2.0_f64 * q66) * s * c * c2
+    let qb66 = (q11 + q22 - 2.0_f64 * q12 - 2.0_f64 * q66) * sc2 + q66 * (s4 + c4)
+
+    [
+        qb11, qb12, qb16,
+        qb12, qb22, qb26,
+        qb16, qb26, qb66,
+    ]
+}
+
+// Compute laminate extensional (A), coupling (B), and bending (D) matrices
+// integrated symmetrically about the mid-plane z = 0.
+pub fn compute_laminate_abd(plies: [PlySpec]) -> LaminateAbd {
+    let total_h = 0.0_f64
+    for i in 0..plies.len() { total_h += plies[i].thickness }
+    let a: [f64; 9] = [0.0_f64; 9]
+    let b: [f64; 9] = [0.0_f64; 9]
+    let d: [f64; 9] = [0.0_f64; 9]
+    let z_cur = -0.5_f64 * total_h
+    for i in 0..plies.len() {
+        let p = plies[i]
+        let z0 = z_cur
+        let z1 = z_cur + p.thickness
+        let dz1 = z1 - z0
+        let dz2 = 0.5_f64 * (z1 * z1 - z0 * z0)
+        let dz3 = (z1 * z1 * z1 - z0 * z0 * z0) / 3.0_f64
+        let qb = transformed_q(p)
+        for k in 0..9u64 {
+            a[k] += qb[k] * dz1
+            b[k] += qb[k] * dz2
+            d[k] += qb[k] * dz3
+        }
+        z_cur = z1
+    }
+    LaminateAbd { a, b, d, total_thickness: total_h }
+}
+
+// Quadratic Tsai-Wu failure index in ply material axes (FI >= 1.0 indicates failure).
+pub fn tsai_wu_failure_index(ply: PlySpec, s1: f64, s2: f64, t12: f64) -> f64 {
+    let f1 = 1.0_f64 / ply.xt - 1.0_f64 / ply.xc
+    let f2 = 1.0_f64 / ply.yt - 1.0_f64 / ply.yc
+    let f11 = 1.0_f64 / (ply.xt * ply.xc)
+    let f22 = 1.0_f64 / (ply.yt * ply.yc)
+    let f66 = 1.0_f64 / (ply.s12 * ply.s12)
+    let f12 = -0.5_f64 * (f11 * f22).sqrt()
+    f1 * s1 + f2 * s2 + f11 * s1 * s1 + f22 * s2 * s2 + f66 * t12 * t12 + 2.0_f64 * f12 * s1 * s2
+}
+
+// Assemble reduced 2-DOF/node Hermite beam stiffness K and geometric stiffness K_g.
+pub fn assemble_beam_buckling(
+    n_elem: u64,
+    length: f64,
+    ei: f64,
+    p_ref: f64,
+    fixed_dofs: [bool],
+) -> (linalg.Csr, linalg.Csr, u64) {
+    let nnodes = n_elem + 1u64
+    let ndof_total = nnodes * 2u64
+    let dof_map = Vec.filled(ndof_total, -1i64)
+    let n_free: u64 = 0
+    for i in 0..ndof_total {
+        if i >= fixed_dofs.len() || !fixed_dofs[i] {
+            dof_map[i] = n_free.to_i64()
+            n_free += 1u64
+        }
+    }
+    let le = length / n_elem.to_f64()
+    let le2 = le * le
+    let le3 = le2 * le
+    let ck = ei / le3
+    let cg = p_ref / (30.0_f64 * le)
+
+    let ke: [f64; 16] = [
+        12.0_f64 * ck, 6.0_f64 * le * ck, -12.0_f64 * ck, 6.0_f64 * le * ck,
+        6.0_f64 * le * ck, 4.0_f64 * le2 * ck, -6.0_f64 * le * ck, 2.0_f64 * le2 * ck,
+        -12.0_f64 * ck, -6.0_f64 * le * ck, 12.0_f64 * ck, -6.0_f64 * le * ck,
+        6.0_f64 * le * ck, 2.0_f64 * le2 * ck, -6.0_f64 * le * ck, 4.0_f64 * le2 * ck,
+    ]
+    let kg: [f64; 16] = [
+        36.0_f64 * cg, 3.0_f64 * le * cg, -36.0_f64 * cg, 3.0_f64 * le * cg,
+        3.0_f64 * le * cg, 4.0_f64 * le2 * cg, -3.0_f64 * le * cg, -le2 * cg,
+        -36.0_f64 * cg, -3.0_f64 * le * cg, 36.0_f64 * cg, -3.0_f64 * le * cg,
+        3.0_f64 * le * cg, -le2 * cg, -3.0_f64 * le * cg, 4.0_f64 * le2 * cg,
+    ]
+
+    let kt = Vec.new<linalg.Triplet>()
+    let kgt = Vec.new<linalg.Triplet>()
+    for e in 0..n_elem {
+        let ldofs: [u64; 4] = [e * 2u64, e * 2u64 + 1u64, (e + 1u64) * 2u64, (e + 1u64) * 2u64 + 1u64]
+        for a in 0..4u64 {
+            let fa = dof_map[ldofs[a]]
+            if fa < 0 { continue }
+            for b in 0..4u64 {
+                let fb = dof_map[ldofs[b]]
+                if fb < 0 { continue }
+                kt.push(linalg.Triplet { row: fa.to_u64(), col: fb.to_u64(), val: ke[a * 4u64 + b] })
+                kgt.push(linalg.Triplet { row: fa.to_u64(), col: fb.to_u64(), val: kg[a * 4u64 + b] })
+            }
+        }
+    }
+    (linalg.build_csr(n_free, mut kt), linalg.build_csr(n_free, mut kgt), n_free)
+}
+
+pub fn solve_linear_buckling(k_mat: linalg.Csr, kg_mat: linalg.Csr, n_modes: u64, max_iter: u64, tol: f64) -> BucklingOutcome {
+    let mo = crucible.modal.solve_modal_free(k_mat, kg_mat, n_modes, max_iter, tol)
+    BucklingOutcome {
+        load_factors: mo.eigenvalues,
+        modes: mo.modes,
+        max_residual: mo.max_eigenpair_residual,
+        converged: mo.converged,
+        failure_code: mo.failure_code,
+    }
+}
