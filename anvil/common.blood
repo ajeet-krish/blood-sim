@@ -1,0 +1,192 @@
+namespace anvil.common
+
+@derive(Show)
+pub struct CliError {
+    pub code: str
+    pub message: str
+    pub field: Option<str>
+    pub hint: Option<str>
+    pub exit_code: u8
+    pub next: Vec<contract.NextStep>
+}
+
+pub fn empty_next() -> Vec<contract.NextStep> {
+    Vec.new<contract.NextStep>()
+}
+
+pub fn next_step(cmd: str, why: str) -> Vec<contract.NextStep> {
+    let v = Vec.with_capacity<contract.NextStep>(1)
+    v.push(contract.NextStep { cmd: cmd.clone(), why: why.clone() })
+    v
+}
+
+pub fn err(move code: str, move message: str, move field: Option<str>, move hint: Option<str>, exit_code: u8) -> CliError {
+    CliError { code, message, field, hint, exit_code, next: Vec.new<contract.NextStep>() }
+}
+
+pub fn err_next(move code: str, move message: str, move field: Option<str>, move hint: Option<str>, exit_code: u8, move next: Vec<contract.NextStep>) -> CliError {
+    CliError { code, message, field, hint, exit_code, next }
+}
+
+pub fn to_envelope(move e: CliError) -> str {
+    contract.error_envelope(e.code, e.message, e.field, e.hint, e.exit_code, e.next)
+}
+
+pub fn usage_err(message: str, field: str, hint: str) -> CliError {
+    err("usage_error".clone(), message.clone(), .Some(field.clone()), .Some(hint.clone()), contract.EXIT_INVALID_INPUT)
+}
+
+pub fn schema_err(message: str, field: str, hint: str) -> CliError {
+    err("schema_error".clone(), message.clone(), .Some(field.clone()), .Some(hint.clone()), contract.EXIT_INVALID_INPUT)
+}
+
+pub fn validation_err(message: str, field: str, hint: str) -> CliError {
+    err("validation_error".clone(), message.clone(), .Some(field.clone()), .Some(hint.clone()), contract.EXIT_INVALID_INPUT)
+}
+
+pub fn io_err(message: str, field: str, hint: str) -> CliError {
+    err("io_error".clone(), message.clone(), .Some(field.clone()), .Some(hint.clone()), contract.EXIT_INVALID_INPUT)
+}
+
+pub fn dep_missing_err(message: str, hint: str) -> CliError {
+    err_next("dependency_missing".clone(), message.clone(), .Some("gmsh".clone()), .Some(hint.clone()), contract.EXIT_INVALID_INPUT, next_step("anvil doctor".clone(), "check gmsh availability and host readiness".clone()))
+}
+
+pub fn is_absolute(path: str) -> bool {
+    path.len() > 0 && path[0..1] == "/"
+}
+
+pub fn join_path(a: str, b: str) -> str {
+    if is_absolute(b.clone()) { return b.clone() }
+    if a.len() == 0 || a == "." { return b.clone() }
+    if a.ends_with("/") { "${a}${b}" }
+    else { "${a}/${b}" }
+}
+
+pub fn parent_dir(path: str) -> str {
+    let found = "/".clone()
+    for i in 0..path.len() {
+        if path[i..i + 1] == "/" { found = path[0..i].clone() }
+    }
+    if found.len() == 0 { ".".clone() } else { found }
+}
+
+pub fn basename(path: str) -> str {
+    let found = path.clone()
+    for i in 0..path.len() {
+        if path[i..i + 1] == "/" { found = path[i + 1..path.len()].clone() }
+    }
+    found
+}
+
+fn ends_with_ci(s: str, suffix: str) -> bool {
+    if s.len() < suffix.len() { return false }
+    let tail = s[s.len() - suffix.len()..s.len()].clone()
+    tail == suffix
+}
+
+pub fn extension_lower(path: str) -> str {
+    let base = basename(path.clone())
+    let dot: i64 = -1i64
+    for i in 0..base.len() {
+        if base[i..i + 1] == "." { dot = i.to_i64() }
+    }
+    if dot < 0 { return "".clone() }
+    let idx = dot.to_u64()
+    let ext = base[idx + 1..base.len()].clone()
+    ext
+}
+
+pub fn ci_eq(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    let i: u64 = 0
+    while i < a.len() {
+        let ca = a[i..i + 1].clone()
+        let cb = b[i..i + 1].clone()
+        if !eq_lower(ca, cb) { return false }
+        i += 1
+    }
+    true
+}
+
+fn eq_lower(a: str, b: str) -> bool {
+    let al = to_lower(a)
+    let bl = to_lower(b)
+    al == bl
+}
+
+pub fn to_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let ch = s.byte(i)
+        if ch >= 65u8 && ch <= 90u8 {
+            out.push_byte(ch + 32u8)
+        } else {
+            out.push_byte(ch)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+pub fn format_f64(v: f64) -> str {
+    "${v}"
+}
+
+pub fn resolve_abs(path: str, base_dir: str) -> str {
+    if is_absolute(path.clone()) { return std.path.normalize(path.clone()) }
+    std.path.normalize(join_path(base_dir.clone(), path.clone()))
+}
+
+pub fn current_dir() -> str needs { std.sys.Env } {
+    match std.sys.Env.var("PWD") {
+        .Some(v) => { if v.len() > 0 { v.clone() } else { ".".clone() } }
+        .None => ".".clone(),
+    }
+}
+
+pub fn abs_from_cwd(path: str) -> str needs { std.sys.Env } {
+    if is_absolute(path.clone()) { return std.path.normalize(path.clone()) }
+    std.path.normalize(join_path(current_dir(), path.clone()))
+}
+
+pub fn fs_read_text(path: str) -> Result<str, CliError> needs { std.sys.Fs } {
+    let r = try { std.sys.Fs.read_text(path)? } catch { _ => return .Err(io_err("cannot read file: ${path}".clone(), path.clone(), "check the path and permissions".clone())) }
+    .Ok(r)
+}
+
+pub fn fs_write_text(path: str, s: str) -> Result<(), CliError> needs { std.sys.Fs } {
+    let r = try { std.sys.Fs.write(path, std.bytes.of_str(s))? } catch { _ => return .Err(io_err("cannot write file: ${path}".clone(), path.clone(), "check the path and permissions".clone())) }
+    .Ok(())
+}
+
+pub fn fs_exists(path: str) -> bool needs { std.sys.Fs } {
+    let r = try { std.sys.Fs.exists(path)? } catch { _ => return false }
+    r
+}
+
+pub fn fs_mkdir(path: str) -> Result<(), CliError> needs { std.sys.Fs } {
+    let r = try { std.sys.Fs.make_dir_all(path)? } catch { _ => return .Err(io_err("cannot create directory: ${path}".clone(), path.clone(), "check the path and permissions".clone())) }
+    .Ok(())
+}
+
+pub fn fs_remove_tree(path: str) needs { std.sys.Fs } {
+    try { std.sys.Fs.remove_tree(path)? } catch { _ => {} }
+}
+
+pub fn fs_rename(from: str, to: str) -> Result<(), CliError> needs { std.sys.Fs } {
+    let r = try { std.sys.Fs.rename(from.clone(), to.clone())? } catch { _ => return .Err(io_err("cannot publish directory ${from} to ${to}".clone(), to.clone(), "check directory permissions and target existence".clone())) }
+    .Ok(())
+}
+
+pub fn sha256_file(path: str) -> Result<(u64, str), CliError> needs { std.sys.Fs } {
+    let bytes = try { std.sys.Fs.read(path)? } catch { _ => return .Err(io_err("cannot read file: ${path}".clone(), path.clone(), "check the path and permissions".clone())) }
+    let sz = bytes.len()
+    let view = bytes.view_of()
+    .Ok((sz, contract.sha256_hex(view)))
+}
+
+pub fn sha256_text_file(text: str) -> str {
+    contract.sha256_text(text)
+}
+
+fn _unused_ends(s: str) -> bool { ends_with_ci(s.clone(), "".clone()) }

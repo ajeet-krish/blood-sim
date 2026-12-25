@@ -1,0 +1,285 @@
+namespace bloodcfd.case
+
+@derive(std.Json, Show)
+pub struct CaseError {
+    pub code: str
+    pub message: str
+    pub field: Option<str>
+    pub hint: Option<str>
+}
+
+pub fn case_error(move code: str, move message: str, move field: Option<str>, move hint: Option<str>) -> CaseError {
+    CaseError { code, message, field, hint }
+}
+
+pub fn schema_error(move message: str, move field: str, move hint: str) -> CaseError {
+    case_error("schema_error", message, .Some(field), .Some(hint))
+}
+
+pub fn val_error(move code: str, move message: str, move field: str, move hint: str) -> CaseError {
+    case_error(code, message, .Some(field), .Some(hint))
+}
+
+@derive(Show, Copy, Eq)
+pub enum AnalysisKind { SteadyFlow, SteadyCht }
+
+@derive(Show, Copy, Eq)
+pub enum FlowModel { Laminar, RansSa, RansSst }
+
+@derive(Show, Copy, Eq)
+pub enum ConvectionScheme { Upwind, SecondOrder }
+
+@derive(Show, Copy, Eq)
+pub enum Units { Si }
+
+@derive(Show, Copy, Eq)
+pub enum GradingKind { Uniform, Geometric }
+
+@derive(Show, Copy, Eq)
+pub enum Cluster { Min, Max, Both }
+
+@derive(Show, Copy, Eq)
+pub enum RegionKind { Fluid, Solid }
+
+@derive(Show, Copy, Eq)
+pub enum Patch { XMin, XMax, YMin, YMax, ZMin, ZMax }
+
+@derive(Show, Copy, Eq)
+pub enum FlowBcKind { VelocityInlet, MassFlowInlet, PressureOutlet, Wall, Symmetry }
+
+@derive(Show, Copy, Eq)
+pub enum ThermalBcKind { Temperature, HeatFlux, Convection, Adiabatic }
+
+@derive(Show, Copy, Eq)
+pub enum CritOp { Le, Ge, Between }
+
+pub fn AnalysisKind.text(a: AnalysisKind) -> str {
+    match a { .SteadyFlow => "steady_flow", .SteadyCht => "steady_cht" }
+}
+
+pub fn FlowModel.text(m: FlowModel) -> str {
+    match m { .Laminar => "laminar", .RansSa => "rans_sa", .RansSst => "rans_sst" }
+}
+
+pub fn FlowModel.is_rans(m: FlowModel) -> bool {
+    match m { .Laminar => false, _ => true }
+}
+
+pub fn ConvectionScheme.text(c: ConvectionScheme) -> str {
+    match c { .Upwind => "upwind", .SecondOrder => "second_order" }
+}
+
+pub fn Units.text(u: Units) -> str { match u { .Si => "si" } }
+
+pub fn Patch.name(p: Patch) -> str {
+    match p {
+        .XMin => "x_min", .XMax => "x_max",
+        .YMin => "y_min", .YMax => "y_max",
+        .ZMin => "z_min", .ZMax => "z_max",
+    }
+}
+
+pub fn Patch.from_name(s: str) -> Option<Patch> {
+    if s == "x_min" { return .Some(.XMin) }
+    if s == "x_max" { return .Some(.XMax) }
+    if s == "y_min" { return .Some(.YMin) }
+    if s == "y_max" { return .Some(.YMax) }
+    if s == "z_min" { return .Some(.ZMin) }
+    if s == "z_max" { return .Some(.ZMax) }
+    .None
+}
+
+pub fn Patch.index(p: Patch) -> u64 {
+    match p { .XMin => 0, .XMax => 1, .YMin => 2, .YMax => 3, .ZMin => 4, .ZMax => 5 }
+}
+
+pub fn Patch.axis(p: Patch) -> u64 {
+    match p { .XMin | .XMax => 0, .YMin | .YMax => 1, .ZMin | .ZMax => 2 }
+}
+
+pub fn Patch.sign(p: Patch) -> i64 {
+    match p { .XMin | .YMin | .ZMin => 1, .XMax | .YMax | .ZMax => -1 }
+}
+
+pub fn FlowBcKind.text(k: FlowBcKind) -> str {
+    match k {
+        .VelocityInlet => "velocity_inlet", .MassFlowInlet => "mass_flow_inlet",
+        .PressureOutlet => "pressure_outlet", .Wall => "wall", .Symmetry => "symmetry",
+    }
+}
+
+pub fn ThermalBcKind.text(k: ThermalBcKind) -> str {
+    match k {
+        .Temperature => "temperature", .HeatFlux => "heat_flux",
+        .Convection => "convection", .Adiabatic => "adiabatic",
+    }
+}
+
+pub fn CritOp.text(o: CritOp) -> str {
+    match o { .Le => "le", .Ge => "ge", .Between => "between" }
+}
+
+@derive(Show, Copy)
+pub struct Grading {
+    pub kind: GradingKind
+    pub ratio: f64
+    pub cluster: Cluster
+}
+
+pub fn uniform_grading() -> Grading {
+    Grading { kind: .Uniform, ratio: 1.0_f64, cluster: .Min }
+}
+
+@derive(Show, Copy)
+pub struct GridBox {
+    pub min: [f64; 3]
+    pub max: [f64; 3]
+}
+
+pub struct Region {
+    pub id: str
+    pub kind: RegionKind
+    pub material: str
+    pub has_material: bool
+    pub boxes: Vec<GridBox>
+}
+
+pub struct GridSpec {
+    pub dimension: u64
+    pub nx: u64
+    pub ny: u64
+    pub nz: u64
+    pub bx0: f64
+    pub bx1: f64
+    pub by0: f64
+    pub by1: f64
+    pub bz0: f64
+    pub bz1: f64
+    pub gx: Grading
+    pub gy: Grading
+    pub gz: Grading
+    pub regions: Vec<Region>
+}
+
+pub struct Fluid {
+    pub rho: f64
+    pub mu: f64
+    pub k: f64
+    pub cp: f64
+}
+
+pub struct Material {
+    pub id: str
+    pub k: f64
+}
+
+pub struct Interface {
+    pub region_a: str
+    pub region_b: str
+    pub conductance_w_m2k: f64
+}
+
+pub struct FlowBc {
+    pub kind: FlowBcKind
+    pub patch: Patch
+    pub velocity: [f64; 3]
+    pub mass_flow_kg_s: f64
+    pub pressure_pa: f64
+}
+
+pub struct ThermalBc {
+    pub kind: ThermalBcKind
+    pub patch: Patch
+    pub region_id: str
+    pub has_region: bool
+    pub temperature_k: f64
+    pub heat_flux_w_m2: f64
+    pub h: f64
+    pub t_inf: f64
+}
+
+pub struct HeatGen {
+    pub region_id: str
+    pub value: f64
+}
+
+pub struct Turbulence {
+    pub intensity: f64
+    pub length_scale_m: f64
+}
+
+@derive(Show, Copy, Eq)
+pub enum CritOpCopy { Le }
+
+pub struct Criterion {
+    pub metric: str
+    pub op: CritOp
+    pub limit: f64
+    pub low: f64
+    pub high: f64
+    pub source: str
+}
+
+pub struct Tolerance {
+    pub check: str
+    pub limit: f64
+}
+
+pub struct Outputs {
+    pub vtu: bool
+    pub report: bool
+    pub plots: bool
+}
+
+pub struct Resources {
+    pub profile: str
+    pub threads: u64
+    pub memory_mb: u64
+    pub timeout_s: u64
+    pub threads_declared: bool
+}
+
+pub struct AuditEntry {
+    pub field: str
+    pub declared_unit: str
+    pub factor_to_si: f64
+    pub si_value: f64
+}
+
+pub struct Confirmation {
+    pub id: str
+    pub severity: str
+    pub field: str
+    pub message: str
+    pub resolution: str
+}
+
+pub struct Case {
+    pub name: str
+    pub units: Units
+    pub units_declared: bool
+    pub analysis: AnalysisKind
+    pub flow: FlowModel
+    pub convection: ConvectionScheme
+    pub grid: GridSpec
+    pub fluid: Fluid
+    pub materials: Vec<Material>
+    pub interfaces: Vec<Interface>
+    pub flow_bcs: Vec<FlowBc>
+    pub thermal_bcs: Vec<ThermalBc>
+    pub heat_generation: Vec<HeatGen>
+    pub has_turbulence: bool
+    pub turbulence: Turbulence
+    pub acceptance: Vec<Criterion>
+    pub tolerances: Vec<Tolerance>
+    pub outputs: Outputs
+    pub resources: Resources
+    pub audit: Vec<AuditEntry>
+    pub assumptions: Vec<str>
+    pub confirmations: Vec<Confirmation>
+    pub base_caveats: Vec<str>
+}
+
+pub fn units_basis(c: Case) -> str {
+    if c.units_declared { "declared_si".clone() } else { "default_si".clone() }
+}

@@ -1,0 +1,209 @@
+namespace anvil.registry
+
+pub const VERSION: str = "0.2.0"
+pub const CONTRACT: str = "anvil-contract-v2"
+pub const PRODUCT: str = "anvil"
+pub const SPEC_SCHEMA: str = "anvil.mesh-spec.v2"
+pub const INSPECT_SCHEMA: str = "anvil.inspect.geometry.v2"
+pub const PLAN_SCHEMA: str = "anvil.plan.v2"
+pub const RESULT_SCHEMA: str = "anvil.result.v2"
+pub const SIGNOFF_SCHEMA: str = "anvil.signoff.v2"
+pub const APPROVAL_SCHEMA: str = "anvil.approval.v2"
+pub const RUN_SCHEMA: str = "anvil.run.v2"
+pub const RESULT_SUMMARY_SCHEMA: str = "anvil.result-summary.v2"
+pub const CHECK_SCHEMA: str = "anvil.check.v2"
+pub const DOCTOR_SCHEMA: str = "anvil.doctor.v2"
+pub const CAPABILITIES_SCHEMA: str = "anvil.capabilities.v2"
+pub const VERSION_SCHEMA: str = "anvil.version.v2"
+pub const HELP_SCHEMA: str = "anvil.help.v2"
+pub const VV_SCHEMA: str = "anvil.vv.v2"
+pub const VV_RUN_SCHEMA: str = "anvil.vv-run.v2"
+pub const BATCH_SCHEMA: str = "anvil.batch.v2"
+pub const BATCH_MANIFEST_SCHEMA: str = "anvil.batch.v2"
+pub const REPORT_SCHEMA: str = "anvil.report.v2"
+pub const PLAN_HASH_SCHEMA: str = "anvil.plan-hash.v2"
+pub const GMSH_POLICY: str = "opencascade|msh41_ascii|algorithm2d=6|algorithm3d=1|threads=1|recombine=0|second_order_complete|order_linear_or_quadratic"
+pub const APPROVAL_POLICY: str = "anvil-approval-v2"
+pub const GMSH_POLICY_ID: str = "external_process_only"
+
+pub const BALANCED_PROFILE: str = "balanced"
+pub const BALANCED_TIMEOUT_S: u64 = 600
+pub const BALANCED_THREADS: u64 = 1
+pub const BALANCED_MAX_ESTIMATED_ELEMENTS: u64 = 2000000
+pub const DEFAULT_TIMEOUT_S: u64 = 600
+pub const MAX_TIMEOUT_S: u64 = 86400
+pub const TOOLCHAIN: str = "blood 0.0.22"
+
+pub fn exit_code_class(code: u8) -> str {
+    if code == 0 { "ok".clone() }
+    else if code == 1 { "error".clone() }
+    else if code == 2 { "invalid_input".clone() }
+    else if code == 3 { "diverged".clone() }
+    else if code == 4 { "refused".clone() }
+    else if code == 5 { "cancelled".clone() }
+    else if code == 8 { "verification_failed".clone() }
+    else { "error".clone() }
+}
+
+pub fn limitations() -> Vec<str> {
+    let v = Vec.with_capacity<str>(15)
+    v.push("A-L001: tetrahedral 3D and triangular 2D elements only".clone())
+    v.push("A-L002: crucible target only; no bloodcfd fluid mesh, MSH 2.2, SU2 or boundary layers".clone())
+    v.push("A-L003: external gmsh 4.x is required".clone())
+    v.push("A-L004: areas, centroids, normals and volumes are fixed resolution tessellation estimates".clone())
+    v.push("A-L005: coordinate units are meters or millimeters only".clone())
+    v.push("A-L006: no automatic mesh adaptation, refinement, healing, boolean operations or embedded coarse meshes".clone())
+    v.push("A-L007: starter case is a placeholder template requiring engineering review".clone())
+    v.push("A-L008: no drift detection on result and report".clone())
+    v.push("A-L009: deterministic hashes hold for the same gmsh version, build, platform, flags and paths".clone())
+    v.push("A-L010: Blood 0.0.22 is a pre-alpha toolchain".clone())
+    v.push("A-L011: quadratic Jacobian sampling uses element vertices and centroid".clone())
+    v.push("A-L012: element_order 1 generates Tet4 and has no Crucible starter case".clone())
+    v.push("A-L013: 2D meshes generate Tri3 or Tri6 and have no Crucible starter case".clone())
+    v.push("A-L014: MSH 4.1 inspection only; MSH 2.2, SU2 and STL inspection are unsupported".clone())
+    v.push("A-L015: batch runs sequentially and meshing is single-threaded".clone())
+    v
+}
+
+pub fn limitations_short() -> Vec<str> {
+    let v = Vec.with_capacity<str>(15)
+    v.push("A-L001".clone()); v.push("A-L002".clone()); v.push("A-L003".clone())
+    v.push("A-L004".clone()); v.push("A-L005".clone()); v.push("A-L006".clone())
+    v.push("A-L007".clone()); v.push("A-L008".clone()); v.push("A-L009".clone())
+    v.push("A-L010".clone()); v.push("A-L011".clone()); v.push("A-L012".clone())
+    v.push("A-L013".clone()); v.push("A-L014".clone()); v.push("A-L015".clone())
+    v
+}
+
+pub fn verbs() -> Vec<str> {
+    let v = Vec.with_capacity<str>(17)
+    v.push("version".clone())
+    v.push("capabilities".clone())
+    v.push("doctor".clone())
+    v.push("inspect".clone())
+    v.push("geometry inspect".clone())
+    v.push("check".clone())
+    v.push("plan".clone())
+    v.push("run".clone())
+    v.push("mesh generate".clone())
+    v.push("result".clone())
+    v.push("report".clone())
+    v.push("vv".clone())
+    v.push("batch".clone())
+    v.push("help".clone())
+    v.push("mcp".clone())
+    v.push("sweep".clone())
+    v.push("gci".clone())
+    v
+}
+
+pub fn selectors() -> Vec<str> {
+    let v = Vec.with_capacity<str>(4)
+    v.push("entity_ids".clone())
+    v.push("plane".clone())
+    v.push("bbox".clone())
+    v.push("all".clone())
+    v
+}
+
+pub fn gates() -> Vec<str> {
+    let v = Vec.with_capacity<str>(4)
+    v.push("min_elements".clone())
+    v.push("max_elements".clone())
+    v.push("min_scaled_jacobian".clone())
+    v.push("max_aspect_ratio".clone())
+    v
+}
+
+pub fn checks() -> Vec<str> {
+    let v = Vec.with_capacity<str>(13)
+    v.push("gmsh_run".clone())
+    v.push("msh_parse".clone())
+    v.push("nonzero_mesh".clone())
+    v.push("expected_elements".clone())
+    v.push("domain_group_coverage".clone())
+    v.push("empty_physical_group:<name>".clone())
+    v.push("degenerate_elements".clone())
+    v.push("negative_jacobian".clone())
+    v.push("min_elements".clone())
+    v.push("max_elements".clone())
+    v.push("min_scaled_jacobian".clone())
+    v.push("max_aspect_ratio".clone())
+    v.push("target_elements".clone())
+    v
+}
+
+fn put_exit(mut m: Map<str, u8>) {
+    m.insert("ok".clone(), 0u8)
+    m.insert("error".clone(), 1u8)
+    m.insert("invalid_input".clone(), 2u8)
+    m.insert("diverged".clone(), 3u8)
+    m.insert("refused".clone(), 4u8)
+    m.insert("cancelled".clone(), 5u8)
+    m.insert("verification_failed".clone(), 8u8)
+}
+
+pub fn exit_codes_map() -> Map<str, u8> {
+    let m = Map.new<str, u8>()
+    put_exit(mut m)
+    m
+}
+
+pub fn schemas() -> Vec<str> {
+    let v = Vec.with_capacity<str>(7)
+    v.push("anvil.mesh-spec.v2".clone())
+    v.push("anvil.inspect.geometry.v2".clone())
+    v.push("anvil.plan.v2".clone())
+    v.push("anvil.result.v2".clone())
+    v.push("anvil.signoff.v2".clone())
+    v.push("anvil.batch.v2".clone())
+    v.push("error.v2".clone())
+    v
+}
+
+pub fn targets_supported() -> Vec<str> {
+    let v = Vec.with_capacity<str>(1)
+    v.push("crucible".clone())
+    v
+}
+
+pub fn targets_planned() -> Vec<str> {
+    let v = Vec.with_capacity<str>(1)
+    v.push("bloodcfd".clone())
+    v
+}
+
+pub fn input_formats() -> Vec<str> {
+    let v = Vec.with_capacity<str>(5)
+    v.push(".step".clone()); v.push(".stp".clone()); v.push(".brep".clone())
+    v.push(".iges".clone()); v.push(".igs".clone())
+    v
+}
+
+pub fn input_formats_planned() -> Vec<str> {
+    let v = Vec.with_capacity<str>(6)
+    v.push(".stl".clone()); v.push(".msh:2.2".clone()); v.push(".su2".clone())
+    v
+}
+
+pub fn output_formats_supported() -> Vec<str> {
+    let v = Vec.with_capacity<str>(1)
+    v.push("msh41".clone())
+    v
+}
+
+pub fn output_formats_planned() -> Vec<str> {
+    let v = Vec.with_capacity<str>(2)
+    v.push("msh22".clone()); v.push("su2".clone())
+    v
+}
+
+test "registry_version_and_schemas" {
+    assert VERSION == "0.2.0"
+    assert CONTRACT == "anvil-contract-v2"
+    assert SPEC_SCHEMA == "anvil.mesh-spec.v2"
+    let ex = exit_codes_map()
+    assert ex.lookup("verification_failed") == .Some(8u8)
+    assert checks().len() == 13
+    assert limitations().len() == 15
+}

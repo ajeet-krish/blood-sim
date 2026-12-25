@@ -302,6 +302,10 @@ fn decode_case(text: str) -> Result<CaseJson, CaseError> {
 }
 
 pub fn parse_case_json(text: str) -> Result<Case, CaseError> {
+    match crucible.case_strict.lint_case(text) {
+        .Some(le) => return .Err(case_error("schema_error", le.message.clone(), .Some(le.field.clone()), .Some("remove unknown keys; see schema/case-v2.schema.json"))),
+        .None => {}
+    }
     let cj = match decode_case(text) { .Ok(v) => v, .Err(e) => return .Err(e) }
             if cj.schema is .Some(s) {
                 if s != "crucible.case.v2" {

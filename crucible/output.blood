@@ -103,6 +103,8 @@ pub struct SummaryJson {
     pub fields_hash: str
     pub artifacts: Map<str, str>
     pub reused: bool
+    pub stale: bool
+    pub drift: Vec<str>
 }
 
 @derive(std.Json)
@@ -596,7 +598,7 @@ pub fn report_html(r: ResultJson) -> str {
     o.to_str() ?? ""
 }
 
-pub fn summary_of(r: ResultJson, reused: bool) -> str {
+pub fn summary_of(r: ResultJson, reused: bool, stale: bool, drift: Vec<str>) -> str {
     let arts = Map.new<str, str>()
     for i in 0..r.artifacts.len() { arts.insert(r.artifacts[i].path.clone(), r.artifacts[i].sha256.clone()) }
     let s = SummaryJson {
@@ -613,6 +615,8 @@ pub fn summary_of(r: ResultJson, reused: bool) -> str {
         fields_hash: r.fields_hash.clone(),
         artifacts: arts,
         reused,
+        stale,
+        drift: drift.clone(),
     }
     std.json.encode(s)
 }

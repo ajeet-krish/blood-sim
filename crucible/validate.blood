@@ -5,18 +5,12 @@ fn err(move code: str, move message: str, move field: str, move hint: str) -> cr
 }
 
 pub fn default_limit_for(check: str) -> f64 {
-    if check == "linear_residual" { 1.0e-8_f64 }
-    else if check == "reaction_balance" { 1.0e-6_f64 }
-    else if check == "equilibrium" { 1.0e-6_f64 }
-    else if check == "energy_balance" { 1.0e-6_f64 }
-    else { -1.0_f64 }
+    match crucible.registry.default_limit(check) { .Some(v) => v, .None => -1.0_f64 }
 }
 
 pub fn check_overridable(analysis: crucible.case.AnalysisKind, check: str) -> bool {
-    match analysis {
-        .StaticLinear => check == "linear_residual" || check == "reaction_balance" || check == "equilibrium" || check == "energy_balance",
-        .SteadyThermal => check == "linear_residual" || check == "energy_balance",
-    }
+    let id = if analysis is .StaticLinear { "static_linear" } else { "steady_thermal" }
+    crucible.registry.overridable(id.clone(), check)
 }
 
 fn is_domain_kind(kind: mesh.ElemKind, f: crucible.case.Formulation) -> bool {

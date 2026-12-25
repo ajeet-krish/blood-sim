@@ -1,0 +1,16 @@
+{
+  "schema": "crucible.case.v2",
+  "name": "cube_h8_patch",
+  "mesh": { "path": "../meshes/h8_cube.msh", "format": "msh41" },
+  "units": { "system": "si" },
+  "analysis": { "type": "static_linear", "formulation": "solid_3d" },
+  "materials": [ { "id": "mat", "E": 1000.0, "nu": 0.25 } ],
+  "assignments": [ { "set": "solid", "material": "mat" } ],
+  "constraints": [
+    { "type": "constraint", "set": "fixed", "dofs": ["ux"] },
+    { "type": "constraint", "nodes": [1, 2], "dofs": ["uy"] },
+    { "type": "constraint", "nodes": [2], "dofs": ["uz"] }
+  ],
+  "loads": [ { "type": "traction", "set": "tip", "vector": [100.0, 0.0, 0.0] } ],
+  "acceptance": [ { "metric": "max_von_mises_pa", "op": "le", "limit": 120.0, "source": "patch allowance" } ]
+}

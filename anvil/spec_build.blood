@@ -1,0 +1,89 @@
+namespace anvil.spec_build
+
+pub fn selector_entity_ids(move ids: Vec<u64>) -> anvil.spec.Selector {
+    anvil.spec.Selector { kind: .EntityIds, ids, axis: "".clone(), value: 0.0_f64, tol: 0.0_f64, min: [0.0_f64; 3], max: [0.0_f64; 3] }
+}
+
+pub fn selector_plane(move axis: str, value: f64, tol: f64) -> anvil.spec.Selector {
+    anvil.spec.Selector { kind: .Plane, ids: Vec.new<u64>(), axis, value, tol, min: [0.0_f64; 3], max: [0.0_f64; 3] }
+}
+
+pub fn selector_bbox(min: [f64; 3], max: [f64; 3], tol: f64) -> anvil.spec.Selector {
+    anvil.spec.Selector { kind: .Bbox, ids: Vec.new<u64>(), axis: "".clone(), value: 0.0_f64, tol, min, max }
+}
+
+pub fn selector_all() -> anvil.spec.Selector {
+    anvil.spec.Selector { kind: .All, ids: Vec.new<u64>(), axis: "".clone(), value: 0.0_f64, tol: 0.0_f64, min: [0.0_f64; 3], max: [0.0_f64; 3] }
+}
+
+pub fn group_entity_ids(move name: str, dim: u8, move ids: Vec<u64>) -> anvil.spec.Group {
+    anvil.spec.Group { name, dim, selector: selector_entity_ids(ids) }
+}
+
+pub fn group_plane(move name: str, dim: u8, move axis: str, value: f64, tol: f64) -> anvil.spec.Group {
+    anvil.spec.Group { name, dim, selector: selector_plane(axis, value, tol) }
+}
+
+pub fn group_bbox(move name: str, dim: u8, min: [f64; 3], max: [f64; 3], tol: f64) -> anvil.spec.Group {
+    anvil.spec.Group { name, dim, selector: selector_bbox(min, max, tol) }
+}
+
+pub fn group_all(move name: str, dim: u8) -> anvil.spec.Group {
+    anvil.spec.Group { name, dim, selector: selector_all() }
+}
+
+pub fn sizing_size(element_size: f64) -> anvil.spec.Sizing {
+    anvil.spec.Sizing { kind: .Size, element_size, target_elements: 0u64, tolerance: 0.15_f64, min_size: .None, max_size: .None }
+}
+
+pub fn sizing_elements(count: u64, tolerance: f64) -> anvil.spec.Sizing {
+    anvil.spec.Sizing { kind: .Elements, element_size: 0.0_f64, target_elements: count, tolerance, min_size: .None, max_size: .None }
+}
+
+pub fn gates_none() -> anvil.spec.QualityGates {
+    anvil.spec.QualityGates { min_elements: .None, max_elements: .None, min_scaled_jacobian: .None, max_aspect_ratio: .None }
+}
+
+pub fn mesh_spec(
+    move id: str,
+    move geometry: str,
+    units: Option<anvil.spec.Units>,
+    move target: str,
+    dimension: u8,
+    element_order: u8,
+    move output_format: str,
+    sizing: anvil.spec.Sizing,
+    groups: Vec<anvil.spec.Group>,
+) -> anvil.spec.Spec {
+    anvil.spec.Spec {
+        schema: anvil.registry.SPEC_SCHEMA.clone(),
+        id,
+        geometry: geometry.clone(),
+        geometry_abs: geometry,
+        units,
+        units_declared: units is .Some(_),
+        units_ack: .None,
+        scale_to_si: false,
+        target,
+        dimension,
+        element_order,
+        output_format,
+        sizing: sizing.clone(),
+        groups: groups.clone(),
+        gates: gates_none(),
+        resources: anvil.spec.Resources { timeout_s: anvil.registry.DEFAULT_TIMEOUT_S, timeout_declared: false },
+    }
+}
+
+test "build_typed_spec" {
+    let g = Vec.with_capacity<anvil.spec.Group>(2)
+    g.push(group_plane("fixed_base".clone(), 2u8, "x".clone(), 0.0_f64, 1.0e-4_f64))
+    g.push(group_all("body".clone(), 3u8))
+    let s = mesh_spec("bracket".clone(), "bracket.step".clone(), .Some(.Mm), "crucible".clone(), 3u8, 2u8, "msh41".clone(), sizing_size(0.008_f64), g)
+    assert s.id == "bracket"
+    assert s.units_declared
+    assert s.groups.len() == 2
+    let j = std.json.decode<anvil.spec.SpecJson>(anvil.spec.canonical_json(s))?
+    assert j.id == "bracket"
+    assert j.groups.len() == 2
+}

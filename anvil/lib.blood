@@ -1,9 +1,0 @@
-namespace anvil
-
-pub fn status() -> str {
-    "scaffold"
-}
-
-test "test_status" {
-    assert status() == "scaffold"
-}

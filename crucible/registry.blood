@@ -1,0 +1,153 @@
+namespace crucible.registry
+
+@derive(std.Json)
+pub struct AnalysisDef {
+    pub id: str
+    pub maturity: str
+    pub callable: bool
+    pub formulations: Vec<str>
+    pub elements: Vec<str>
+    pub checks: Vec<str>
+    pub conditional_checks: Vec<str>
+    pub metrics: Vec<str>
+    pub vv_pack: str
+}
+
+fn s1(a: str) -> Vec<str> {
+    let v = Vec.with_capacity<str>(1)
+    v.push(a.clone())
+    v
+}
+fn s2(a: str, b: str) -> Vec<str> {
+    let v = Vec.with_capacity<str>(2)
+    v.push(a.clone()); v.push(b.clone())
+    v
+}
+fn s4(a: str, b: str, c: str, d: str) -> Vec<str> {
+    let v = Vec.with_capacity<str>(4)
+    v.push(a.clone()); v.push(b.clone()); v.push(c.clone()); v.push(d.clone())
+    v
+}
+fn s6(a: str, b: str, c: str, d: str, e: str, f: str) -> Vec<str> {
+    let v = Vec.with_capacity<str>(6)
+    v.push(a.clone()); v.push(b.clone()); v.push(c.clone()); v.push(d.clone()); v.push(e.clone()); v.push(f.clone())
+    v
+}
+
+pub fn analyses() -> Vec<AnalysisDef> {
+    let out = Vec.with_capacity<AnalysisDef>(2)
+    let sc = Vec.with_capacity<str>(10)
+    sc.push("boundary_resolution".clone()); sc.push("mesh_validity".clone()); sc.push("material_assignment".clone())
+    sc.push("linear_residual".clone()); sc.push("solver_convergence".clone()); sc.push("reaction_balance".clone())
+    sc.push("equilibrium".clone()); sc.push("energy_balance".clone()); sc.push("finite_values".clone()); sc.push("stress_sanity".clone())
+    let sm = Vec.with_capacity<str>(6)
+    sm.push("max_displacement_m".clone()); sm.push("max_von_mises_pa".clone()); sm.push("min_von_mises_pa".clone())
+    sm.push("max_reaction_force_n".clone()); sm.push("strain_energy_j".clone()); sm.push("external_work_j".clone())
+    out.push(AnalysisDef {
+        id: "static_linear".clone(), maturity: "stable".clone(), callable: true,
+        formulations: s4("solid_3d".clone(), "plane_stress".clone(), "plane_strain".clone(), "2d".clone()),
+        elements: s4("T10".clone(), "H8".clone(), "Q4".clone(), "Q8".clone()),
+        checks: sc, conditional_checks: Vec.new<str>(), metrics: sm, vv_pack: "vv-static-v2".clone(),
+    })
+    let tc = Vec.with_capacity<str>(7)
+    tc.push("boundary_resolution".clone()); tc.push("mesh_validity".clone()); tc.push("material_assignment".clone())
+    tc.push("linear_residual".clone()); tc.push("solver_convergence".clone()); tc.push("energy_balance".clone())
+    tc.push("temperature_sanity".clone())
+    let tm = Vec.with_capacity<str>(5)
+    tm.push("min_temperature_k".clone()); tm.push("max_temperature_k".clone()); tm.push("total_heat_input_w".clone())
+    tm.push("total_heat_output_w".clone()); tm.push("max_heat_flux_w_m2".clone())
+    out.push(AnalysisDef {
+        id: "steady_thermal".clone(), maturity: "stable".clone(), callable: true,
+        formulations: s2("solid_3d".clone(), "plane".clone()),
+        elements: s4("T10".clone(), "H8".clone(), "Q4".clone(), "Q8".clone()),
+        checks: tc, conditional_checks: s1("radiation_convergence".clone()), metrics: tm, vv_pack: "vv-thermal-v2".clone(),
+    })
+    out
+}
+
+pub fn analysis(id: str) -> Option<AnalysisDef> {
+    let all = analyses()
+    for i in 0..all.len() {
+        if all[i].id == id { return .Some(all[i].clone()) }
+    }
+    .None
+}
+
+pub fn default_limit(check: str) -> Option<f64> {
+    if check == "linear_residual" { return .Some(1.0e-8_f64) }
+    if check == "reaction_balance" { return .Some(1.0e-6_f64) }
+    if check == "equilibrium" { return .Some(1.0e-6_f64) }
+    if check == "energy_balance" { return .Some(1.0e-6_f64) }
+    .None
+}
+
+pub fn overridable(analysis_id: str, check: str) -> bool {
+    if analysis_id == "static_linear" {
+        check == "linear_residual" || check == "reaction_balance" || check == "equilibrium" || check == "energy_balance"
+    } else if analysis_id == "steady_thermal" {
+        check == "linear_residual" || check == "energy_balance"
+    } else { false }
+}
+
+@derive(std.Json)
+pub struct Prop { pub type: str }
+
+@derive(std.Json)
+pub struct ToolSchema {
+    pub type: str
+    pub properties: Map<str, Prop>
+    pub required: Vec<str>
+}
+
+@derive(std.Json)
+pub struct ToolDef {
+    pub name: str
+    pub description: str
+    pub inputSchema: ToolSchema
+}
+
+@derive(std.Json)
+pub struct ToolsOut { pub tools: Vec<ToolDef> }
+
+fn tool(name: str, description: str, props: Vec<(str, str)>, required: Vec<str>) -> ToolDef {
+    let pm = Map.new<str, Prop>()
+    for i in 0..props.len() {
+        let (k, t) = props[i]
+        pm.insert(k.clone(), Prop { type: t.clone() })
+    }
+    ToolDef {
+        name: name.clone(), description: description.clone(),
+        inputSchema: ToolSchema { type: "object".clone(), properties: pm, required: required.clone() },
+    }
+}
+
+fn pair(a: str, b: str) -> (str, str) { (a.clone(), b.clone()) }
+
+pub fn tools() -> Vec<ToolDef> {
+    let out = Vec.with_capacity<ToolDef>(14)
+    out.push(tool("version".clone(), "Product and contract version".clone(), Vec.new<(str, str)>(), Vec.new<str>()))
+    out.push(tool("capabilities".clone(), "Machine readable capability registry".clone(), Vec.new<(str, str)>(), Vec.new<str>()))
+    out.push(tool("doctor".clone(), "Host and toolchain report".clone(), Vec.new<(str, str)>(), Vec.new<str>()))
+    let p = Vec.with_capacity<(str, str)>(1); p.push(pair("path".clone(), "string".clone()))
+    out.push(tool("inspect".clone(), "Inspect a Gmsh MSH 4.1 mesh".clone(), p, s1("path".clone())))
+    let p = Vec.with_capacity<(str, str)>(3); p.push(pair("case".clone(), "string".clone())); p.push(pair("out".clone(), "string".clone()))
+    out.push(tool("plan".clone(), "Resolve a case, estimate resources and decide approval".clone(), p.clone(), s1("case".clone())))
+    p.push(pair("approve".clone(), "string".clone()))
+    out.push(tool("run".clone(), "Validate, approve, solve and verify a case".clone(), p, s1("case".clone())))
+    let p = Vec.with_capacity<(str, str)>(2); p.push(pair("run_dir".clone(), "string".clone())); p.push(pair("full".clone(), "boolean".clone()))
+    out.push(tool("result".clone(), "Read a run summary or full result".clone(), p, s1("run_dir".clone())))
+    let p = Vec.with_capacity<(str, str)>(1); p.push(pair("run_dir".clone(), "string".clone()))
+    out.push(tool("report".clone(), "Regenerate reports and plots for a run".clone(), p.clone(), s1("run_dir".clone())))
+    out.push(tool("check".clone(), "Validate a case or evaluate run acceptance".clone(), p.clone(), s1("target".clone())))
+    let p = Vec.with_capacity<(str, str)>(1); p.push(pair("run".clone(), "boolean".clone()))
+    out.push(tool("vv".clone(), "List or run verified benchmark packs".clone(), p, Vec.new<str>()))
+    let p = Vec.with_capacity<(str, str)>(1); p.push(pair("manifest".clone(), "string".clone()))
+    out.push(tool("batch".clone(), "Run a batch manifest".clone(), p.clone(), s1("manifest".clone())))
+    out.push(tool("sweep".clone(), "Run a sweep manifest of explicit case variants".clone(), p.clone(), s1("manifest".clone())))
+    out.push(tool("gci".clone(), "Run grid convergence index over mesh levels".clone(), p, s1("manifest".clone())))
+    out
+}
+
+pub fn tools_text() -> str {
+    std.json.encode(ToolsOut { tools: tools() })
+}

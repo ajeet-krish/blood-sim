@@ -1,0 +1,735 @@
+namespace anvil.spec
+
+@derive(Show, Copy, Eq)
+pub enum Units { M, Mm }
+
+@derive(Show, Copy, Eq)
+pub enum SelectorKind { EntityIds, Plane, Bbox, All }
+
+@derive(Show, Copy, Eq)
+pub enum SizingKind { Size, Elements }
+
+pub struct Ack {
+    pub accept: bool
+    pub reason: str
+}
+
+pub struct Selector {
+    pub kind: SelectorKind
+    pub ids: Vec<u64>
+    pub axis: str
+    pub value: f64
+    pub tol: f64
+    pub min: [f64; 3]
+    pub max: [f64; 3]
+}
+
+pub struct Group {
+    pub name: str
+    pub dim: u8
+    pub selector: Selector
+}
+
+pub struct Sizing {
+    pub kind: SizingKind
+    pub element_size: f64
+    pub target_elements: u64
+    pub tolerance: f64
+    pub min_size: Option<f64>
+    pub max_size: Option<f64>
+}
+
+pub struct QualityGates {
+    pub min_elements: Option<u64>
+    pub max_elements: Option<u64>
+    pub min_scaled_jacobian: Option<f64>
+    pub max_aspect_ratio: Option<f64>
+}
+
+pub struct Resources {
+    pub timeout_s: u64
+    pub timeout_declared: bool
+}
+
+pub struct Spec {
+    pub schema: str
+    pub id: str
+    pub geometry: str
+    pub geometry_abs: str
+    pub units: Option<Units>
+    pub units_declared: bool
+    pub units_ack: Option<Ack>
+    pub scale_to_si: bool
+    pub target: str
+    pub dimension: u8
+    pub element_order: u8
+    pub output_format: str
+    pub sizing: Sizing
+    pub groups: Vec<Group>
+    pub gates: QualityGates
+    pub resources: Resources
+}
+
+@derive(std.Json)
+pub struct UnitsAckJson {
+    pub accept: Option<bool>
+    pub reason: Option<str>
+}
+
+@derive(std.Json)
+pub struct SelectorJson {
+    pub kind: str
+    pub ids: Option<Vec<u64>>
+    pub axis: Option<str>
+    pub value: Option<f64>
+    pub tol: Option<f64>
+    pub min: Option<Vec<f64>>
+    pub max: Option<Vec<f64>>
+}
+
+@derive(std.Json)
+pub struct GroupJson {
+    pub name: str
+    pub dim: u64
+    pub selector: SelectorJson
+}
+
+@derive(std.Json)
+pub struct QualityGatesJson {
+    pub min_elements: Option<u64>
+    pub max_elements: Option<u64>
+    pub min_scaled_jacobian: Option<f64>
+    pub max_aspect_ratio: Option<f64>
+}
+
+@derive(std.Json)
+pub struct ResourcesJson {
+    pub timeout_s: Option<u64>
+}
+
+@derive(std.Json)
+pub struct SpecJson {
+    pub schema: Option<str>
+    pub id: str
+    pub geometry: str
+    pub units: Option<str>
+    pub units_acknowledgement: Option<UnitsAckJson>
+    pub scale_to_si: Option<bool>
+    pub target: str
+    pub dimension: u64
+    pub element_order: u64
+    pub output_format: str
+    pub element_size: Option<f64>
+    pub target_elements: Option<u64>
+    pub element_count_tolerance: Option<f64>
+    pub min_size: Option<f64>
+    pub max_size: Option<f64>
+    pub groups: Vec<GroupJson>
+    pub quality_gates: Option<QualityGatesJson>
+    pub resources: Option<ResourcesJson>
+}
+
+@derive(std.Json)
+struct CanonSelector {
+    pub kind: str
+    pub ids: Vec<u64>
+    pub axis: str
+    pub value: f64
+    pub tol: f64
+    pub min: Vec<f64>
+    pub max: Vec<f64>
+}
+
+@derive(std.Json)
+struct CanonGroup {
+    pub name: str
+    pub dim: u64
+    pub selector: CanonSelector
+}
+
+@derive(std.Json)
+struct CanonAck {
+    pub accept: bool
+    pub reason: str
+}
+
+@derive(std.Json)
+struct CanonQuality {
+    pub min_elements: Option<u64>
+    pub max_elements: Option<u64>
+    pub min_scaled_jacobian: Option<f64>
+    pub max_aspect_ratio: Option<f64>
+}
+
+@derive(std.Json)
+struct CanonResources {
+    pub timeout_s: u64
+}
+
+@derive(std.Json)
+struct CanonSpec {
+    pub schema: str
+    pub id: str
+    pub geometry: str
+    pub units: Option<str>
+    pub units_acknowledgement: Option<CanonAck>
+    pub scale_to_si: bool
+    pub target: str
+    pub dimension: u64
+    pub element_order: u64
+    pub output_format: str
+    pub sizing_kind: str
+    pub element_size: Option<f64>
+    pub target_elements: Option<u64>
+    pub element_count_tolerance: Option<f64>
+    pub min_size: Option<f64>
+    pub max_size: Option<f64>
+    pub groups: Vec<CanonGroup>
+    pub quality_gates: CanonQuality
+    pub resources: CanonResources
+}
+
+pub fn units_text(u: Units) -> str {
+    match u { .M => "m".clone(), .Mm => "mm".clone() }
+}
+
+pub fn parse_units(s: str) -> Option<Units> {
+    if s == "m" { .Some(.M) }
+    else if s == "mm" { .Some(.Mm) }
+    else { .None }
+}
+
+pub fn units_factor(u: Units) -> f64 {
+    match u { .M => 1.0_f64, .Mm => 1.0e-3_f64 }
+}
+
+pub fn selector_kind_text(k: SelectorKind) -> str {
+    match k { .EntityIds => "entity_ids".clone(), .Plane => "plane".clone(), .Bbox => "bbox".clone(), .All => "all".clone() }
+}
+
+pub fn sizing_kind_text(k: SizingKind) -> str {
+    match k { .Size => "element_size".clone(), .Elements => "target_elements".clone() }
+}
+
+fn is_lower_alnum_underscore(s: str, allow_upper: bool) -> bool {
+    if s.len() == 0 { return false }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        let ok_lower = c >= 97u8 && c <= 122u8
+        let ok_upper = allow_upper && c >= 65u8 && c <= 90u8
+        let ok_digit = c >= 48u8 && c <= 57u8
+        let ok_us = c == 95u8
+        if !(ok_lower || ok_upper || ok_digit || ok_us) { return false }
+    }
+    true
+}
+
+pub fn valid_id(s: str) -> bool {
+    s.len() >= 1 && s.len() <= 64 && is_lower_alnum_underscore(s, false)
+}
+
+pub fn valid_group_name(s: str) -> bool {
+    s.len() >= 1 && s.len() <= 64 && is_lower_alnum_underscore(s, true)
+}
+
+pub fn finite(v: f64) -> bool {
+    !v.is_nan() && !(v == 1.0_f64 / 0.0_f64) && !(v == -1.0_f64 / 0.0_f64)
+}
+
+// ---- strict unknown key lint -------------------------------------------------
+
+fn key_allowed(name: str, allowed: Vec<str>) -> bool {
+    for i in 0..allowed.len() {
+        if allowed[i] == name { return true }
+    }
+    false
+}
+
+fn lint_flat(mut c: std.json.Cursor, allowed: Vec<str>, path: str) -> Option<CliLint> fails { std.json.Bad } {
+    while c.next_field()? is .Some(f) {
+        let key = f.key_str()?
+        if !key_allowed(key.clone(), allowed.clone()) {
+            return .Some(CliLint { message: "unknown key '${key}' in ${path}".clone(), field: "${path}.${key}".clone() })
+        }
+    }
+    .None
+}
+
+fn lint_array_objects(mut c: std.json.Cursor, allowed: Vec<str>, path: str, extra_selector: bool) -> Option<CliLint> fails { std.json.Bad } {
+    let idx: u64 = 0
+    while c.next_elem()? is .Some(e) {
+        let e2 = e
+        let e3 = e
+        if e2.kind()? is .Object {
+            match lint_flat(mut e2, allowed.clone(), "${path}[${idx}]")? {
+                .Some(er) => return .Some(er),
+                .None => {}
+            }
+            if extra_selector {
+                if e3.opt_field("selector")? is .Some(sc) {
+                    let sc2 = sc
+                    match lint_selector(mut sc2, "${path}[${idx}].selector")? {
+                        .Some(er) => return .Some(er),
+                        .None => {}
+                    }
+                }
+            }
+        }
+        idx += 1
+    }
+    .None
+}
+
+fn lint_selector(mut c: std.json.Cursor, path: str) -> Option<CliLint> fails { std.json.Bad } {
+    let allowed = Vec.with_capacity<str>(8)
+    allowed.push("kind".clone()); allowed.push("ids".clone()); allowed.push("axis".clone())
+    allowed.push("value".clone()); allowed.push("tol".clone()); allowed.push("min".clone()); allowed.push("max".clone())
+    lint_flat(mut c, allowed, path)?
+}
+
+fn lint_spec(c: std.json.Cursor, path: str) -> Option<CliLint> fails { std.json.Bad } {
+    let allowed = Vec.with_capacity<str>(20)
+    allowed.push("schema".clone()); allowed.push("id".clone()); allowed.push("geometry".clone())
+    allowed.push("units".clone()); allowed.push("units_acknowledgement".clone()); allowed.push("scale_to_si".clone())
+    allowed.push("target".clone()); allowed.push("dimension".clone()); allowed.push("element_order".clone())
+    allowed.push("output_format".clone()); allowed.push("element_size".clone()); allowed.push("target_elements".clone())
+    allowed.push("element_count_tolerance".clone()); allowed.push("min_size".clone()); allowed.push("max_size".clone())
+    allowed.push("groups".clone()); allowed.push("quality_gates".clone()); allowed.push("resources".clone())
+    let cur = c
+    while cur.next_field()? is .Some(f) {
+        let key = f.key_str()?
+        if !key_allowed(key.clone(), allowed.clone()) {
+            return .Some(CliLint { message: "unknown key '${key}' in mesh spec".clone(), field: "${path}.${key}".clone() })
+        }
+        let fv = f.value
+        if key == "units_acknowledgement" {
+            let al = Vec.with_capacity<str>(2)
+            al.push("accept".clone()); al.push("reason".clone())
+            match lint_flat(mut fv, al, "${path}.${key}")? { .Some(er) => return .Some(er), .None => {} }
+        } else if key == "groups" {
+            let al = Vec.with_capacity<str>(3)
+            al.push("name".clone()); al.push("dim".clone()); al.push("selector".clone())
+            match lint_array_objects(mut fv, al, "${path}.${key}", true)? { .Some(er) => return .Some(er), .None => {} }
+        } else if key == "quality_gates" {
+            let al = Vec.with_capacity<str>(4)
+            al.push("min_elements".clone()); al.push("max_elements".clone())
+            al.push("min_scaled_jacobian".clone()); al.push("max_aspect_ratio".clone())
+            match lint_flat(mut fv, al, "${path}.${key}")? { .Some(er) => return .Some(er), .None => {} }
+        } else if key == "resources" {
+            let al = Vec.with_capacity<str>(1)
+            al.push("timeout_s".clone())
+            match lint_flat(mut fv, al, "${path}.${key}")? { .Some(er) => return .Some(er), .None => {} }
+        }
+    }
+    .None
+}
+
+struct CliLint { pub message: str, pub field: str }
+
+pub fn lint_spec_json(text: str) -> Option<(str, str)> {
+    let bytes = std.bytes.of_str(text)
+    let c = std.json.Cursor.new(bytes.view_of())
+    let r = try { lint_root(c)? } catch { std.json.Bad { .. } => return .None }
+    match r {
+        .Some(inner) => inner,
+        .None => .None,
+    }
+}
+
+fn lint_root(c: std.json.Cursor) -> Option<Option<(str, str)>> fails { std.json.Bad } {
+    if c.kind()? is .Object {
+        match lint_spec(c, "$".clone())? {
+            .Some(er) => return .Some(.Some((er.message.clone(), er.field.clone()))),
+            .None => return .Some(.None),
+        }
+    }
+    .Some(.None)
+}
+
+// ---- load and validate -------------------------------------------------------
+
+pub fn load_file(spec_path: str) -> Result<Spec, anvil.common.CliError> needs { std.sys.Fs } {
+    let raw = anvil.common.fs_read_text(spec_path.clone())?
+    let dir = anvil.common.parent_dir(spec_path.clone())
+    parse_json(raw, dir)
+}
+
+pub fn parse_json(raw: str, spec_dir: str) -> Result<Spec, anvil.common.CliError> needs { std.sys.Fs } {
+    match lint_spec_json(raw.clone()) {
+        .Some((msg, field)) => return .Err(anvil.common.schema_err(msg.clone(), field.clone(), "remove unknown keys; see schema/anvil-mesh-spec-v2.schema.json".clone())),
+        .None => {}
+    }
+    let jr = try { std.json.decode<SpecJson>(raw.clone())? } catch { std.json.Bad { .. } => return .Err(anvil.common.schema_err("invalid mesh spec JSON".clone(), "$".clone(), "check JSON syntax and types against schema/anvil-mesh-spec-v2.schema.json".clone())) }
+    validate_json(jr, spec_dir)
+}
+
+fn validate_json(j: SpecJson, spec_dir: str) -> Result<Spec, anvil.common.CliError> needs { std.sys.Fs } {
+    let schema = match j.schema { .Some(s) => s, .None => return .Err(anvil.common.schema_err("missing schema field".clone(), "$.schema".clone(), "set schema to anvil.mesh-spec.v2".clone())) }
+    if schema != anvil.registry.SPEC_SCHEMA {
+        return .Err(anvil.common.schema_err("unsupported schema '${schema}'; expected anvil.mesh-spec.v2".clone(), "$.schema".clone(), "set schema to anvil.mesh-spec.v2".clone()))
+    }
+    if !valid_id(j.id.clone()) {
+        return .Err(anvil.common.validation_err("id must match ^[a-z0-9_]{1,64}$".clone(), "$.id".clone(), "use lower case letters, digits and underscores, at most 64 chars".clone()))
+    }
+    if j.geometry.trim().len() == 0 {
+        return .Err(anvil.common.validation_err("geometry path must be non-empty".clone(), "$.geometry".clone(), "give a STEP, BREP or IGES file path".clone()))
+    }
+    let units_opt: Option<Units> = .None
+    if j.units is .Some(u) {
+        match parse_units(u.clone()) {
+            .Some(uu) => units_opt = .Some(uu),
+            .None => return .Err(anvil.common.err("bad_units".clone(), "unsupported units '${u}'; expected m or mm".clone(), .Some("$.units".clone()), .Some("declare units m or mm; other units require manual conversion".clone()), contract.EXIT_INVALID_INPUT)),
+        }
+    }
+    let units_declared = units_opt is .Some(_)
+    let ack_opt: Option<Ack> = .None
+    if j.units_acknowledgement is .Some(a) {
+        let accept = match a.accept { .Some(v) => v, .None => false }
+        let reason = match a.reason { .Some(r) => r.clone(), .None => "".clone() }
+        if !accept || reason.trim().len() == 0 {
+            return .Err(anvil.common.validation_err("units_acknowledgement requires accept true and a non-empty reason".clone(), "$.units_acknowledgement".clone(), "set accept true and explain why the CAD unit mismatch is accepted".clone()))
+        }
+        ack_opt = .Some(Ack { accept: true, reason })
+    }
+    let scale_to_si = match j.scale_to_si { .Some(v) => v, .None => false }
+    if j.target != "crucible" && j.target != "bloodcfd" {
+        return .Err(anvil.common.validation_err("unsupported target '${j.target}'; expected crucible or bloodcfd".clone(), "$.target".clone(), "use target crucible for this release".clone()))
+    }
+    if j.target == "bloodcfd" {
+        return .Err(anvil.common.err("not_supported".clone(), "target 'bloodcfd' is planned for the second milestone".clone(), .Some("$.target".clone()), .Some("generate a crucible MSH 4.1 mesh in this slice; bloodcfd fluid meshes are not supported yet".clone()), contract.EXIT_INVALID_INPUT))
+    }
+    if j.dimension != 2 && j.dimension != 3 {
+        return .Err(anvil.common.validation_err("dimension must be 2 or 3".clone(), "$.dimension".clone(), "use dimension 2 or 3".clone()))
+    }
+    if j.element_order != 1 && j.element_order != 2 {
+        return .Err(anvil.common.validation_err("element_order must be 1 or 2".clone(), "$.element_order".clone(), "use element_order 1 or 2".clone()))
+    }
+    if j.output_format != "msh41" {
+        if j.output_format == "msh22" || j.output_format == "su2" {
+            return .Err(anvil.common.err("not_supported".clone(), "output_format '${j.output_format}' is planned for the second milestone".clone(), .Some("$.output_format".clone()), .Some("use output_format msh41 for the first slice".clone()), contract.EXIT_INVALID_INPUT))
+        }
+        return .Err(anvil.common.validation_err("unsupported output_format '${j.output_format}'; expected msh41".clone(), "$.output_format".clone(), "use output_format msh41".clone()))
+    }
+    let has_size = j.element_size is .Some(_)
+    let has_count = j.target_elements is .Some(_)
+    if has_size == has_count {
+        return .Err(anvil.common.validation_err("exactly one of element_size or target_elements is required".clone(), "$.element_size".clone(), "supply element_size or target_elements, not both or neither".clone()))
+    }
+    let element_size = 0.0_f64
+    let target_elements: u64 = 0u64
+    let tolerance = 0.15_f64
+    if has_size {
+        let es = match j.element_size { .Some(v) => v, .None => 0.0_f64 }
+        if !finite(es) || es <= 0.0_f64 {
+            return .Err(anvil.common.validation_err("element_size must be finite and > 0".clone(), "$.element_size".clone(), "give a positive characteristic size in spec units".clone()))
+        }
+        if j.element_count_tolerance is .Some(_) {
+            return .Err(anvil.common.validation_err("element_count_tolerance is only valid with target_elements".clone(), "$.element_count_tolerance".clone(), "remove it when using element_size".clone()))
+        }
+        element_size = es
+    } else {
+        let te = match j.target_elements { .Some(v) => v, .None => 0u64 }
+        if te < 1u64 {
+            return .Err(anvil.common.validation_err("target_elements must be >= 1".clone(), "$.target_elements".clone(), "give a positive element count".clone()))
+        }
+        if j.element_count_tolerance is .Some(t) {
+            if !finite(t.clone()) || t <= 0.0_f64 || t >= 1.0_f64 {
+                return .Err(anvil.common.validation_err("element_count_tolerance must be in (0, 1)".clone(), "$.element_count_tolerance".clone(), "use a tolerance fraction such as 0.15".clone()))
+            }
+            tolerance = t
+        }
+        target_elements = te
+    }
+    let min_size: Option<f64> = .None
+    let max_size: Option<f64> = .None
+    if j.min_size is .Some(v) {
+        if !finite(v.clone()) || v <= 0.0_f64 {
+            return .Err(anvil.common.validation_err("min_size must be finite and > 0".clone(), "$.min_size".clone(), "give a positive size".clone()))
+        }
+        min_size = .Some(v)
+    }
+    if j.max_size is .Some(v) {
+        if !finite(v.clone()) || v <= 0.0_f64 {
+            return .Err(anvil.common.validation_err("max_size must be finite and > 0".clone(), "$.max_size".clone(), "give a positive size".clone()))
+        }
+        max_size = .Some(v)
+    }
+    if min_size is .Some(_) && max_size is .Some(_) {
+        let mn = match min_size { .Some(v) => v, .None => 0.0_f64 }
+        let mx = match max_size { .Some(v) => v, .None => 0.0_f64 }
+        if mn > mx {
+            return .Err(anvil.common.validation_err("min_size must be <= max_size".clone(), "$.min_size".clone(), "raise max_size or lower min_size".clone()))
+        }
+    }
+    if j.groups.len() == 0 {
+        return .Err(anvil.common.validation_err("groups must contain at least one group".clone(), "$.groups".clone(), "declare named domain and boundary groups".clone()))
+    }
+    let groups = Vec.with_capacity<Group>(j.groups.len())
+    let seen = Set.new<str>()
+    let domain_group_count: u64 = 0
+    let boundary_group_count: u64 = 0
+    for i in 0..j.groups.len() {
+        let g = j.groups[i]
+        if !valid_group_name(g.name.clone()) {
+            return .Err(anvil.common.validation_err("group name must match ^[A-Za-z0-9_]{1,64}$".clone(), "$.groups[${i}].name".clone(), "use letters, digits and underscores, at most 64 chars".clone()))
+        }
+        if seen.contains(g.name.clone()) {
+            return .Err(anvil.common.validation_err("duplicate group name '${g.name}'".clone(), "$.groups[${i}].name".clone(), "use unique physical group names".clone()))
+        }
+        seen.insert(g.name.clone())
+        if g.dim < 1u64 || g.dim > j.dimension {
+            return .Err(anvil.common.validation_err("group '${g.name}' dim ${g.dim} must be in 1..=${j.dimension}".clone(), "$.groups[${i}].dim".clone(), "use a dimension between 1 and the mesh dimension".clone()))
+        }
+        if g.dim == j.dimension { domain_group_count += 1 }
+        if g.dim + 1u64 == j.dimension { boundary_group_count += 1 }
+        let sel = parse_selector(g.selector, g.name.clone(), i)?
+        let gg = Group { name: g.name.clone(), dim: g.dim.to_u8(), selector: sel }
+        groups.push(gg)
+    }
+    if domain_group_count == 0 {
+        return .Err(anvil.common.validation_err("groups need at least one domain group with dim ${j.dimension}".clone(), "$.groups".clone(), "include a selector for the volume or surface domain".clone()))
+    }
+    if boundary_group_count == 0 {
+        return .Err(anvil.common.validation_err("groups need at least one boundary group with dim ${j.dimension - 1u64}".clone(), "$.groups".clone(), "include a selector for boundary faces or edges".clone()))
+    }
+    let gates = QualityGates { min_elements: .None, max_elements: .None, min_scaled_jacobian: .None, max_aspect_ratio: .None }
+    if j.quality_gates is .Some(q) {
+        if q.min_elements is .Some(me) {
+            if me < 1u64 {
+                return .Err(anvil.common.validation_err("quality_gates.min_elements must be >= 1".clone(), "$.quality_gates.min_elements".clone(), "use a positive element count".clone()))
+            }
+            gates.min_elements = .Some(me)
+        }
+        if q.max_elements is .Some(me) {
+            if me < 1u64 {
+                return .Err(anvil.common.validation_err("quality_gates.max_elements must be >= 1".clone(), "$.quality_gates.max_elements".clone(), "use a positive element count".clone()))
+            }
+            gates.max_elements = .Some(me)
+        }
+        if gates.min_elements is .Some(_) && gates.max_elements is .Some(_) {
+            let mn = match gates.min_elements { .Some(v) => v, .None => 0u64 }
+            let mx = match gates.max_elements { .Some(v) => v, .None => 0u64 }
+            if mn > mx {
+                return .Err(anvil.common.validation_err("quality_gates.min_elements must be <= max_elements".clone(), "$.quality_gates.min_elements".clone(), "raise max_elements or lower min_elements".clone()))
+            }
+        }
+        if q.min_scaled_jacobian is .Some(sj) {
+            if !finite(sj.clone()) || sj <= 0.0_f64 || sj > 1.0_f64 {
+                return .Err(anvil.common.validation_err("quality_gates.min_scaled_jacobian must be in (0, 1]".clone(), "$.quality_gates.min_scaled_jacobian".clone(), "use a threshold such as 0.1".clone()))
+            }
+            gates.min_scaled_jacobian = .Some(sj)
+        }
+        if q.max_aspect_ratio is .Some(ar) {
+            if !finite(ar.clone()) || ar < 1.0_f64 {
+                return .Err(anvil.common.validation_err("quality_gates.max_aspect_ratio must be >= 1".clone(), "$.quality_gates.max_aspect_ratio".clone(), "use a threshold such as 10.0".clone()))
+            }
+            gates.max_aspect_ratio = .Some(ar)
+        }
+    }
+    let timeout_s = anvil.registry.DEFAULT_TIMEOUT_S
+    let timeout_declared = false
+    if j.resources is .Some(r) {
+        if r.timeout_s is .Some(t) {
+            if t < 1u64 || t > anvil.registry.MAX_TIMEOUT_S {
+                return .Err(anvil.common.validation_err("resources.timeout_s must be 1 to 86400".clone(), "$.resources.timeout_s".clone(), "use a timeout in seconds between 1 and 86400".clone()))
+            }
+            timeout_s = t
+            timeout_declared = true
+        }
+    }
+    let geometry_full = anvil.common.resolve_abs(j.geometry.clone(), spec_dir.clone())
+    let exists = anvil.common.fs_exists(geometry_full.clone())
+    if !exists {
+        return .Err(anvil.common.validation_err("geometry file not found: ${geometry_full}".clone(), "$.geometry".clone(), "check the path relative to the spec file".clone()))
+    }
+    let sizing = Sizing { kind: if has_size { .Size } else { .Elements }, element_size, target_elements, tolerance, min_size, max_size }
+    let spec = Spec {
+        schema: anvil.registry.SPEC_SCHEMA.clone(),
+        id: j.id.clone(),
+        geometry: j.geometry.clone(),
+        geometry_abs: geometry_full,
+        units: units_opt,
+        units_declared,
+        units_ack: ack_opt,
+        scale_to_si,
+        target: j.target.clone(),
+        dimension: j.dimension.to_u8(),
+        element_order: j.element_order.to_u8(),
+        output_format: j.output_format.clone(),
+        sizing,
+        groups,
+        gates,
+        resources: Resources { timeout_s, timeout_declared },
+    }
+    .Ok(spec)
+}
+
+fn parse_selector(sj: SelectorJson, gname: str, gi: u64) -> Result<Selector, anvil.common.CliError> {
+    let base = "groups[${gi}].selector".clone()
+    let kind = sj.kind
+    if kind == "entity_ids" {
+        let ids = match sj.ids { .Some(v) => v, .None => return .Err(anvil.common.validation_err("entity_ids selector requires ids".clone(), "${base}.ids".clone(), "give at least one positive entity id".clone())) }
+        if ids.len() == 0 {
+            return .Err(anvil.common.validation_err("entity_ids selector requires non-empty ids".clone(), "${base}.ids".clone(), "give at least one positive entity id".clone()))
+        }
+        let seen = Set.new<u64>()
+        let uniq = Vec.with_capacity<u64>(ids.len())
+        for i in 0..ids.len() {
+            if ids[i] < 1u64 {
+                return .Err(anvil.common.validation_err("entity id must be positive".clone(), "${base}.ids[${i}]".clone(), "use positive CAD entity ids from inspect".clone()))
+            }
+            if !seen.contains(ids[i]) { seen.insert(ids[i]); uniq.push(ids[i]) }
+        }
+        return .Ok(Selector { kind: .EntityIds, ids: uniq, axis: "".clone(), value: 0.0_f64, tol: 0.0_f64, min: [0.0_f64; 3], max: [0.0_f64; 3] })
+    }
+    if kind == "plane" {
+        let axis = match sj.axis { .Some(a) => a.clone(), .None => return .Err(anvil.common.validation_err("plane selector requires axis".clone(), "${base}.axis".clone(), "use x, y or z".clone())) }
+        if axis != "x" && axis != "y" && axis != "z" {
+            return .Err(anvil.common.validation_err("invalid plane axis '${axis}'; expected x, y or z".clone(), "${base}.axis".clone(), "use x, y or z".clone()))
+        }
+        let value = match sj.value { .Some(v) => v, .None => return .Err(anvil.common.validation_err("plane selector requires value".clone(), "${base}.value".clone(), "give the plane coordinate in spec units".clone())) }
+        if !finite(value.clone()) {
+            return .Err(anvil.common.validation_err("plane value must be finite".clone(), "${base}.value".clone(), "give a finite coordinate".clone()))
+        }
+        let tol = match sj.tol { .Some(t) => t, .None => 1.0e-4_f64 }
+        if !finite(tol.clone()) || tol <= 0.0_f64 {
+            return .Err(anvil.common.validation_err("plane tol must be finite and > 0".clone(), "${base}.tol".clone(), "use a positive tolerance".clone()))
+        }
+        return .Ok(Selector { kind: .Plane, ids: Vec.new<u64>(), axis, value, tol, min: [0.0_f64; 3], max: [0.0_f64; 3] })
+    }
+    if kind == "bbox" {
+        let mn = match sj.min { .Some(v) => v, .None => return .Err(anvil.common.validation_err("bbox selector requires min".clone(), "${base}.min".clone(), "give a 3 component minimum".clone())) }
+        let mx = match sj.max { .Some(v) => v, .None => return .Err(anvil.common.validation_err("bbox selector requires max".clone(), "${base}.max".clone(), "give a 3 component maximum".clone())) }
+        if mn.len() != 3u64 {
+            return .Err(anvil.common.validation_err("bbox min must have 3 components".clone(), "${base}.min".clone(), "give [x, y, z]".clone()))
+        }
+        if mx.len() != 3u64 {
+            return .Err(anvil.common.validation_err("bbox max must have 3 components".clone(), "${base}.max".clone(), "give [x, y, z]".clone()))
+        }
+        let tol = match sj.tol { .Some(t) => t, .None => 1.0e-4_f64 }
+        if !finite(tol.clone()) || tol <= 0.0_f64 {
+            return .Err(anvil.common.validation_err("bbox tol must be finite and > 0".clone(), "${base}.tol".clone(), "use a positive tolerance".clone()))
+        }
+        let amin: [f64; 3] = [mn[0], mn[1], mn[2]]
+        let amax: [f64; 3] = [mx[0], mx[1], mx[2]]
+        for d in 0..3u64 {
+            if !finite(amin[d]) || !finite(amax[d]) {
+                return .Err(anvil.common.validation_err("bbox bounds must be finite".clone(), "${base}".clone(), "give finite min and max".clone()))
+            }
+            if amin[d] > amax[d] {
+                return .Err(anvil.common.validation_err("bbox min must be <= max on every axis".clone(), "${base}".clone(), "fix the bounding box bounds".clone()))
+            }
+        }
+        return .Ok(Selector { kind: .Bbox, ids: Vec.new<u64>(), axis: "".clone(), value: 0.0_f64, tol, min: amin, max: amax })
+    }
+    if kind == "all" {
+        return .Ok(Selector { kind: .All, ids: Vec.new<u64>(), axis: "".clone(), value: 0.0_f64, tol: 0.0_f64, min: [0.0_f64; 3], max: [0.0_f64; 3] })
+    }
+    return .Err(anvil.common.validation_err("unknown selector kind '${kind}' in group ${gname}".clone(), "${base}.kind".clone(), "use entity_ids, plane, bbox or all".clone()))
+}
+
+// ---- canonical JSON ----------------------------------------------------------
+
+pub fn canonical_json(s: Spec) -> str {
+    let uu: Option<str> = match s.units { .Some(u) => .Some(units_text(u)), .None => .None }
+    let ackj: Option<CanonAck> = .None
+    if s.units_ack is .Some(a) {
+        ackj = .Some(CanonAck { accept: true, reason: a.reason.clone() })
+    }
+    let cg = Vec.with_capacity<CanonGroup>(s.groups.len())
+    for i in 0..s.groups.len() {
+        let g = s.groups[i]
+        let sel = g.selector
+        let mins = Vec.with_capacity<f64>(3)
+        let maxs = Vec.with_capacity<f64>(3)
+        for d in 0..3u64 { mins.push(sel.min[d]); maxs.push(sel.max[d]) }
+        cg.push(CanonGroup { name: g.name.clone(), dim: g.dim.to_u64(), selector: CanonSelector { kind: selector_kind_text(sel.kind), ids: sel.ids.clone(), axis: sel.axis.clone(), value: sel.value, tol: sel.tol, min: mins, max: maxs } })
+    }
+    let sz = s.sizing
+    let cs = CanonSpec {
+        schema: s.schema.clone(), id: s.id.clone(), geometry: s.geometry.clone(), units: uu,
+        units_acknowledgement: ackj, scale_to_si: s.scale_to_si, target: s.target.clone(),
+        dimension: s.dimension.to_u64(), element_order: s.element_order.to_u64(),
+        output_format: s.output_format.clone(), sizing_kind: sizing_kind_text(sz.kind),
+        element_size: if sz.kind is .Size { .Some(sz.element_size) } else { .None },
+        target_elements: if sz.kind is .Elements { .Some(sz.target_elements) } else { .None },
+        element_count_tolerance: if sz.kind is .Elements { .Some(sz.tolerance) } else { .None },
+        min_size: sz.min_size, max_size: sz.max_size, groups: cg,
+        quality_gates: CanonQuality { min_elements: s.gates.min_elements, max_elements: s.gates.max_elements, min_scaled_jacobian: s.gates.min_scaled_jacobian, max_aspect_ratio: s.gates.max_aspect_ratio },
+        resources: CanonResources { timeout_s: s.resources.timeout_s },
+    }
+    std.json.encode(cs)
+}
+
+pub fn spec_sha256(s: Spec) -> str {
+    contract.sha256_text(canonical_json(s))
+}
+
+test "spec_parse_valid_minimal" {
+    let raw = r#"{"schema":"anvil.mesh-spec.v2","id":"box","geometry":"box","units":"mm","target":"crucible","dimension":3,"element_order":2,"output_format":"msh41","element_size":0.01,"groups":[{"name":"face","dim":2,"selector":{"kind":"all"}},{"name":"body","dim":3,"selector":{"kind":"all"}}]}"#
+    // geometry existence is checked in parse_json only when using Fs; validate via a temp path is not available here
+    let lint = lint_spec_json(raw)
+    assert lint is .None
+    let j = std.json.decode<SpecJson>(raw)?
+    assert j.id == "box"
+    assert j.groups.len() == 2
+}
+
+test "spec_unknown_key_lint" {
+    match lint_spec_json(r#"{"schema":"anvil.mesh-spec.v2","bogus":1}"#) {
+        .Some((m, f)) => { assert f == "$.bogus"; assert m.contains("unknown key") }
+        .None => assert false,
+    }
+    match lint_spec_json(r#"{"schema":"anvil.mesh-spec.v2","groups":[{"name":"g","dim":2,"selector":{"kind":"all","extra":1}}]}"#) {
+        .Some((_, f)) => assert f == "$.groups[0].selector.extra",
+        .None => assert false,
+    }
+}
+
+test "spec_selector_and_id_checks" {
+    assert valid_id("bracket_fea")
+    assert !valid_id("Bracket")
+    assert valid_group_name("Fixed_Base")
+    assert !valid_group_name("bad-name")
+    let s = parse_selector(SelectorJson { kind: "plane".clone(), ids: .None, axis: .Some("x".clone()), value: .Some(0.0_f64), tol: .None, min: .None, max: .None }, "g".clone(), 0)
+    match s {
+        .Ok(v) => { assert v.kind is .Plane; assert v.tol == 1.0e-4_f64 }
+        .Err(_) => assert false,
+    }
+    let bad = parse_selector(SelectorJson { kind: "plane".clone(), ids: .None, axis: .Some("q".clone()), value: .Some(0.0_f64), tol: .None, min: .None, max: .None }, "g".clone(), 0)
+    assert bad.is_err()
+}
+
+test "spec_units_helpers" {
+    assert units_text(.Mm) == "mm"
+    assert parse_units("m") is .Some(.M)
+    assert parse_units("in") is .None
+    assert units_factor(.Mm) == 1.0e-3_f64
+}
+
+test "spec_parse_json_rejects_bad_fields" {
+    provide { std.sys.Host } {
+    let tmp = std.r#test.TempDir.with_prefix("anvil_spec_test")?
+    defer { try { tmp.close()? } catch { _ => {} } }
+    let geom = tmp.join("g.step")?
+    std.sys.Fs.write(geom.clone(), std.bytes.of_str("x"))?
+    let dir = tmp.path()
+    let good = r#"{"schema":"anvil.mesh-spec.v2","id":"box","geometry":"g.step","units":"mm","target":"crucible","dimension":3,"element_order":2,"output_format":"msh41","element_size":0.01,"groups":[{"name":"face","dim":2,"selector":{"kind":"all"}},{"name":"body","dim":3,"selector":{"kind":"all"}}]}"#
+    match parse_json(good.clone(), dir.clone()) {
+        .Ok(sp) => {
+            assert sp.id == "box"
+            assert sp.units is .Some(.Mm)
+            assert sp.sizing.kind is .Size
+            assert sp.resources.timeout_s == 600
+        }
+        .Err(e) => { dbg(e.message.clone()); assert false }
+    }
+    let bad_both = r#"{"schema":"anvil.mesh-spec.v2","id":"box","geometry":"g.step","units":"mm","target":"crucible","dimension":3,"element_order":2,"output_format":"msh41","element_size":0.01,"target_elements":100,"groups":[{"name":"face","dim":2,"selector":{"kind":"all"}},{"name":"body","dim":3,"selector":{"kind":"all"}}]}"#
+    assert parse_json(bad_both, dir.clone()).is_err()
+    let no_units = r#"{"schema":"anvil.mesh-spec.v2","id":"box","geometry":"g.step","target":"crucible","dimension":3,"element_order":2,"output_format":"msh41","element_size":0.01,"groups":[{"name":"face","dim":2,"selector":{"kind":"all"}},{"name":"body","dim":3,"selector":{"kind":"all"}}]}"#
+    match parse_json(no_units, dir.clone()) {
+        .Ok(sp) => assert !sp.units_declared,
+        .Err(_) => assert false,
+    }
+    }
+}

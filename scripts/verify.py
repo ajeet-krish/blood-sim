@@ -169,7 +169,124 @@ def main():
         assert p.returncode == 0, p.stdout + p.stderr
         assert json.loads(p.stdout.strip().splitlines()[-1])["valid"] is True
 
-        print(json.dumps({"verify": "pass", "checks": 17}))
+        # Phase 1: unknown keys rejected
+        unk = json.loads((ROOT / "examples/cases/plate_static.json").read_text())
+        unk["mesh"]["path"] = str(ROOT / "examples/meshes/plate.msh")
+        unk["bogus"] = 1
+        up = tmp / "unknown.json"; up.write_text(json.dumps(unk))
+        err = jrun(["run", str(up)], expect=2)
+        assert err["error"]["code"] == "schema_error", err
+        unk2 = json.loads((ROOT / "examples/cases/plate_static.json").read_text())
+        unk2["mesh"]["path"] = str(ROOT / "examples/meshes/plate.msh")
+        unk2["analysis"]["extra"] = True
+        up2 = tmp / "unknown2.json"; up2.write_text(json.dumps(unk2))
+        err = jrun(["check", str(up2)], expect=2)
+        assert err["error"]["code"] == "schema_error" and "analysis.extra" in str(err["error"].get("field")), err
+
+        # Phase 1: exit 3 singular and exit 8 verification failure
+        sing = json.loads((ROOT / "examples/cases/plate_static.json").read_text())
+        sing["name"] = "plate_unconstrained"; sing["mesh"]["path"] = str(ROOT / "examples/meshes/plate.msh")
+        del sing["constraints"]
+        sp = tmp / "singular.json"; sp.write_text(json.dumps(sing))
+        sout = tmp / "run_singular"
+        err = jrun(["run", str(sp), "--out", str(sout)], expect=3)
+        assert err["error"]["code"] == "singular_system", err
+        assert (sout / "failure.json").exists() and not (sout / "fields.vtu").exists()
+
+        tight = json.loads((ROOT / "examples/cases/plate_static.json").read_text())
+        tight["name"] = "plate_tight"; tight["mesh"]["path"] = str(ROOT / "examples/meshes/plate.msh")
+        tight["tolerances"] = {"linear_residual": 1e-30}
+        tp = tmp / "tight.json"; tp.write_text(json.dumps(tight))
+        tout = tmp / "run_tight"
+        err = jrun(["run", str(tp), "--out", str(tout)], expect=8)
+        assert err["error"]["code"] == "verification_failed", err
+        trf = json.loads((tout / "result.json").read_text())
+        assert trf["verdict"] == "failed" and "linear_residual" in trf["failed_checks"] and len(trf["artifacts"]) == 0
+        assert not (tout / "fields.vtu").exists() and not (tout / "plots").exists() and not (tout / "report.html").exists()
+
+        # Phase 1: mm_t_s end to end
+        out_mm = tmp / "mmts"
+        mm = jrun(["run", "examples/cases/plate_mmts.json", "--out", str(out_mm)])
+        assert mm["verdict"] == "verified" and mm["acceptance_outcome"] == "pass", mm
+        assert abs(mm["metrics"]["max_displacement_m"] - 1.0307764064044154e-4) < 1e-12
+        assert abs(mm["metrics"]["max_von_mises_pa"] - 1.0e8) < 1e-3
+
+        # Phase 1: Q8, H8 and T10 patch cases with boundary traction
+        for name, expected_disp in [("plate_q8", 0.10307764064044156), ("cube_h8", 0.1060660171779821), ("cube_t10", 0.10606601717797866)]:
+            out_p = tmp / name
+            r = jrun(["run", f"examples/cases/{name}.json", "--out", str(out_p)])
+            assert r["verdict"] == "verified" and r["acceptance_outcome"] == "pass", (name, r)
+            assert abs(r["metrics"]["max_von_mises_pa"] - 100.0) < 1e-5, (name, r["metrics"])
+            assert abs(r["metrics"]["max_displacement_m"] - expected_disp) < 1e-6, (name, r["metrics"])
+
+        # Phase 1: report regenerates plots byte-identically and flags drift
+        rep_out = tmp / "plate_regen"
+        r = jrun(["run", "examples/cases/plate_static.json", "--out", str(rep_out)])
+        res_doc = json.loads((rep_out / "result.json").read_text())
+        stored = {a["path"]: a["sha256"] for a in res_doc["artifacts"]}
+        shutil.rmtree(rep_out / "plots")
+        rep = jrun(["report", str(rep_out)])
+        assert rep["plots_regenerated"] is True and rep["stale"] is False, rep
+        import hashlib
+        for rel in ["plots/displacement.png", "plots/von_mises.png"]:
+            h = hashlib.sha256((rep_out / rel).read_bytes()).hexdigest()
+            assert h == stored[rel], (rel, h, stored[rel])
+        # drift test on a copied case and mesh
+        ddir = tmp / "drift"; ddir.mkdir()
+        shutil.copy(ROOT / "examples/meshes/plate.msh", ddir / "plate.msh")
+        dcase = json.loads((ROOT / "examples/cases/plate_static.json").read_text())
+        dcase["mesh"]["path"] = "plate.msh"
+        (ddir / "case.json").write_text(json.dumps(dcase))
+        dout = tmp / "drift_run"
+        jrun(["run", str(ddir / "case.json"), "--out", str(dout)])
+        r0 = jrun(["result", str(dout)])
+        assert r0["stale"] is False, r0
+        mtext = (ddir / "plate.msh").read_text().replace("0 0 0\n1 0 0\n1 1 0\n0 1 0", "0 0 0\n1.001 0 0\n1 1 0\n0 1 0")
+        (ddir / "plate.msh").write_text(mtext)
+        r1 = jrun(["result", str(dout)])
+        assert r1["stale"] is True and "mesh" in r1["drift"], r1
+        rep_d = jrun(["report", str(dout)])
+        assert rep_d["stale"] is True, rep_d
+
+        # Phase 1: v1 convert produces a valid runnable case
+        cdir = tmp / "conv"; (cdir / "meshes").mkdir(parents=True); (cdir / "jobs").mkdir(parents=True)
+        shutil.copy(ROOT / "examples/meshes/lug_bracket.msh", cdir / "meshes/lug_bracket.msh")
+        v1 = {
+            "schema_version": 1, "name": "lug_conv", "mesh": "../meshes/lug_bracket.msh", "units": "SI", "analysis": "static",
+            "material": {"E": 71700000000.0, "nu": 0.33, "rho": 2810.0},
+            "boundary_conditions": [
+                {"type": "constraint", "set": "fixed_base"},
+                {"type": "force", "set": "pin_bore", "components": [0.0, -81.52173913043478, 0.0]},
+            ],
+            "resources": {"profile": "balanced"}, "vtk": False,
+        }
+        v1p = cdir / "jobs/lug.json"; v1p.write_text(json.dumps(v1))
+        conv = jrun(["convert", str(v1p), "--out", str(cdir / "jobs/case.json")])
+        assert conv["schema"] == "crucible.convert.v2" and conv["analysis"] == "static_linear", conv
+        chk = jrun(["check", str(cdir / "jobs/case.json")])
+        assert chk["valid"] is True and chk["domain_elements"] == 1478, chk
+        crun = jrun(["run", str(cdir / "jobs/case.json"), "--out", str(tmp / "conv_run")])
+        assert crun["verdict"] == "verified" and abs(crun["metrics"]["max_von_mises_pa"] - 1.65555e8) < 1e7, crun
+
+        # Phase 1: case new scaffold compiles and checks
+        scaffold_dir = ROOT / "examples" / "_verify_scaffold"
+        if scaffold_dir.exists():
+            shutil.rmtree(scaffold_dir)
+        try:
+            cn = jrun(["case", "new", "examples/_verify_scaffold", "--mesh", "examples/meshes/q8_plate.msh"])
+            assert cn["schema"] == "crucible.case-new.v2", cn
+            p = subprocess.run(["blood", "run", "case_main.main", "--", "check"], text=True, capture_output=True, cwd=scaffold_dir, env=env)
+            assert p.returncode == 0, p.stdout + p.stderr
+            out_chk = json.loads(p.stdout.strip().splitlines()[-1])
+            assert out_chk["valid"] is True and out_chk["domain_elements"] == 1, out_chk
+        finally:
+            shutil.rmtree(scaffold_dir, ignore_errors=True)
+
+        # vv now includes Q4, Q8, H8, T10, H8 bending and thermal Q4
+        vv2 = jrun(["vv", "--run"])
+        assert vv2["passed"] == 6 and vv2["failed"] == 0, vv2
+
+        print(json.dumps({"verify": "pass", "checks": 28}))
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 

@@ -1,0 +1,222 @@
+namespace crucible.convert
+
+@derive(std.Json)
+struct V1Material {
+    pub E: Option<f64>
+    pub nu: Option<f64>
+    pub rho: Option<f64>
+    pub alpha: Option<f64>
+    pub k: Option<f64>
+    pub cp: Option<f64>
+    pub thickness: Option<f64>
+}
+
+@derive(std.Json)
+struct V1Bc {
+    pub type: str
+    pub set: Option<str>
+    pub nodes: Option<Vec<u64>>
+    pub all: Option<bool>
+    pub dofs: Option<Vec<str>>
+    pub value: Option<f64>
+    pub components: Option<Vec<f64>>
+    pub h: Option<f64>
+    pub T_inf: Option<f64>
+    pub exchange_file: Option<str>
+}
+
+@derive(std.Json)
+struct V1Resources { pub profile: Option<str>, pub threads: Option<u64>, pub memory_mb: Option<u64>, pub timeout_s: Option<u64> }
+
+@derive(std.Json)
+struct V1Limit { pub id: Option<str>, pub metric: str, pub op: str, pub value: f64 }
+
+@derive(std.Json)
+struct V1Acceptance { pub source: Option<str>, pub limits: Vec<V1Limit> }
+
+@derive(std.Json)
+struct V1Job {
+    pub schema_version: Option<u64>
+    pub name: str
+    pub mesh: str
+    pub units: Option<str>
+    pub analysis: str
+    pub material: Option<V1Material>
+    pub volume_materials: Option<Map<str, V1Material>>
+    pub boundary_conditions: Vec<V1Bc>
+    pub heat_source: Option<f64>
+    pub resources: Option<V1Resources>
+    pub vtk: Option<bool>
+    pub acceptance_criteria: Option<V1Acceptance>
+}
+
+fn cerr(move code: str, move msg: str, move field: str, move hint: str) -> crucible.cli.CliError {
+    crucible.cli.CliError { code, message: msg, field: .Some(field), hint: .Some(hint), exit_code: 2 }
+}
+
+fn mat_from(m: V1Material, id: str) -> Result<crucible.case.MaterialJson, crucible.cli.CliError> {
+    .Ok(crucible.case.MaterialJson { id: id.clone(), E: m.E, nu: m.nu, rho: m.rho, alpha: m.alpha, k: m.k, cp: m.cp })
+}
+
+fn domain_sets(m: mesh.Mesh, solid: bool) -> Vec<str> {
+    let out = Vec.new<str>()
+    for i in 0..m.sets.len() {
+        let s = m.sets[i]
+        if solid && s.dim == 3 && s.name != "" { out.push(s.name.clone()) }
+        if !solid && s.dim == 2 && s.name != "" {
+            // only include sets containing quad elements
+            let has_quad = false
+            for j in 0..s.elems.len() {
+                let el = m.elements[s.elems[j]]
+                if el.kind is .Quad4 || el.kind is .Quad8 { has_quad = true }
+            }
+            if has_quad { out.push(s.name.clone()) }
+        }
+    }
+    out
+}
+
+pub fn convert_job(text: str, m: mesh.Mesh) -> Result<crucible.case.CaseJson, crucible.cli.CliError> {
+    if crucible.case_strict.lint_case(text) is .Some(le) {
+        // v1 jobs contain different keys; strict case lint is not applicable; ignore result
+        let _ = le
+    }
+    let j = try { std.json.decode<V1Job>(text)? } catch { std.json.Bad { .. } => {
+        // fallback: tolerant decode needs a different approach; report schema error
+        return .Err(cerr("schema_error".clone(), "job-v1 file could not be decoded".clone(), "job".clone(), "check field names and types against the v1 job schema".clone()))
+    } }
+    let an = j.analysis
+    let is_static = an == "static"
+    let is_thermal = an == "thermal"
+    if !is_static && !is_thermal {
+        return .Err(cerr("not_supported".clone(), "analysis '${an}' is outside the first v2 slice".clone(), "analysis".clone(), "supported conversions: static, thermal".clone()))
+    }
+    let un = j.units ?? "SI".clone()
+    let us = if un == "SI" || un == "si" { "si".clone() } else if un == "mm-t-s" || un == "mm_t_s" { "mm_t_s".clone() } else {
+        return .Err(cerr("bad_units".clone(), "unsupported units '${un}'".clone(), "units".clone(), "use SI or mm-t-s".clone()))
+    }
+    if is_thermal && us != "si" {
+        return .Err(cerr("not_supported".clone(), "thermal conversion requires SI units".clone(), "units".clone(), "set units to SI".clone()))
+    }
+    let solid = m.kind_count(.Tet10) + m.kind_count(.Hex8) > 0
+    let doms = domain_sets(m, solid)
+    if doms.len() == 0 {
+        return .Err(cerr("bad_mesh".clone(), "no compatible domain set was found for conversion".clone(), "mesh".clone(), "use a T10/H8 mesh for solid analyses or a Q4/Q8 MSH for plane analyses".clone()))
+    }
+    let formulation = if solid { "solid_3d".clone() } else if is_static { "plane_stress".clone() } else { "plane".clone() }
+    // materials and assignments
+    let mats = Vec.new<crucible.case.MaterialJson>()
+    let assigns = Vec.new<crucible.case.AssignmentJson>()
+    if j.volume_materials is .Some(vmm) {
+        if !solid {
+            return .Err(cerr("not_supported".clone(), "volume_materials requires a 3D solid mesh".clone(), "volume_materials".clone(), "use a single material for plane jobs".clone()))
+        }
+        let keys = vmm.keys_view()
+        for k in 0..keys.len() {
+            let set_name = keys[k].clone()
+            match vmm.lookup(set_name.clone()) {
+                .None => return .Err(cerr("schema_error".clone(), "missing volume material".clone(), "volume_materials".clone(), "check volume_materials".clone())),
+                .Some(vm) => {
+                    let mj = match mat_from(vm, "${set_name}_mat".clone()) { .Ok(v) => v, .Err(e) => return .Err(e) }
+                    mats.push(mj)
+                    assigns.push(crucible.case.AssignmentJson { set: set_name.clone(), material: "${set_name}_mat".clone() })
+                }
+            }
+        }
+    } else {
+        let mm = j.material ?? return .Err(cerr("schema_error".clone(), "material is required when volume_materials is absent".clone(), "material".clone(), "add material".clone()))
+        let mj = match mat_from(mm, "default".clone()) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        mats.push(mj)
+        for i in 0..doms.len() {
+            assigns.push(crucible.case.AssignmentJson { set: doms[i].clone(), material: "default".clone() })
+        }
+    }
+    // thickness for 2D
+    let thick_opt: Option<f64> = if !solid { match j.material { .Some(mm) => mm.thickness, .None => .Some(1.0_f64) } } else { .None }
+    if !solid && thick_opt is .None { return .Err(cerr("validation_error".clone(), "2D conversion requires material.thickness".clone(), "material.thickness".clone(), "give the element thickness".clone())) }
+    let constraints = Vec.new<crucible.case.ConstraintJson>()
+    let loads = Vec.new<crucible.case.LoadJson>()
+    let thermal = Vec.new<crucible.case.ThermalJson>()
+    let heat_gen = Vec.new<crucible.case.HeatGenJson>()
+    let mut_warnings = Vec.new<str>()
+    for i in 0..j.boundary_conditions.len() {
+        let bc = j.boundary_conditions[i]
+        if bc.exchange_file is .Some(_) {
+            return .Err(cerr("not_supported".clone(), "exchange_file boundary conditions are outside the first v2 slice".clone(), "boundary_conditions[${i}]".clone(), "remove exchange_file or wait for the exchange round".clone()))
+        }
+        let ty = bc.type
+        if ty == "contact_pair" {
+            return .Err(cerr("not_supported".clone(), "contact_pair is outside the first v2 slice".clone(), "boundary_conditions[${i}]".clone(), "remove contact_pair".clone()))
+        }
+        if ty == "constraint" {
+            if !is_static { return .Err(cerr("validation_error".clone(), "constraint is not valid in a thermal job".clone(), "boundary_conditions[${i}]".clone(), "use thermal BCs".clone())) }
+            let dofs_v: Option<Vec<str>> = match bc.dofs.clone() { .Some(d) => .Some(d), .None => .Some(vec_all()) }
+            constraints.push(crucible.case.ConstraintJson { type: .Some("constraint".clone()), set: bc.set.clone(), nodes: bc.nodes.clone(), all: bc.all, dofs: dofs_v, value: bc.value })
+        } else if ty == "force" {
+            if !is_static { return .Err(cerr("validation_error".clone(), "force is not valid in a thermal job".clone(), "boundary_conditions[${i}]".clone(), "use thermal BCs".clone())) }
+            loads.push(crucible.case.LoadJson { type: "nodal_force".clone(), set: bc.set.clone(), nodes: bc.nodes.clone(), all: bc.all, value: .None, components: bc.components.clone(), vector: .None })
+        } else if ty == "pressure" {
+            loads.push(crucible.case.LoadJson { type: "pressure".clone(), set: bc.set.clone(), nodes: bc.nodes.clone(), all: bc.all, value: bc.value, components: .None, vector: .None })
+        } else if ty == "traction" {
+            loads.push(crucible.case.LoadJson { type: "traction".clone(), set: bc.set.clone(), nodes: bc.nodes.clone(), all: bc.all, value: .None, components: .None, vector: bc.components.clone() })
+        } else if ty == "temperature" {
+            thermal.push(crucible.case.ThermalJson { type: "temperature".clone(), set: bc.set.clone(), nodes: bc.nodes.clone(), all: bc.all, value: bc.value, h: .None, t_inf: .None, emissivity: .None, t_surround: .None })
+        } else if ty == "surface_flux" {
+            thermal.push(crucible.case.ThermalJson { type: "heat_flux".clone(), set: bc.set.clone(), nodes: bc.nodes.clone(), all: bc.all, value: bc.value, h: .None, t_inf: .None, emissivity: .None, t_surround: .None })
+        } else if ty == "convection" {
+            let tinf = bc.T_inf ?? return .Err(cerr("validation_error".clone(), "convection requires T_inf".clone(), "boundary_conditions[${i}].T_inf".clone(), "add T_inf".clone()))
+            thermal.push(crucible.case.ThermalJson { type: "convection".clone(), set: bc.set.clone(), nodes: bc.nodes.clone(), all: bc.all, value: .None, h: bc.h, t_inf: .Some(tinf), emissivity: .None, t_surround: .None })
+        } else if ty == "heat_flux" {
+            return .Err(cerr("not_supported".clone(), "v1 2D nodal heat_flux (W) cannot be converted directly".clone(), "boundary_conditions[${i}]".clone(), "replace it with a boundary heat_flux in W/m2".clone()))
+        } else {
+            return .Err(cerr("not_supported".clone(), "boundary condition type '${ty}' is outside the first v2 slice".clone(), "boundary_conditions[${i}]".clone(), "supported: constraint, force, pressure, traction, temperature, surface_flux, convection".clone()))
+        }
+    }
+    if j.heat_source is .Some(qs) {
+        if !is_thermal { return .Err(cerr("not_supported".clone(), "heat_source is only valid for thermal jobs".clone(), "heat_source".clone(), "remove heat_source".clone())) }
+        for i in 0..doms.len() { heat_gen.push(crucible.case.HeatGenJson { set: doms[i].clone(), value: qs }) }
+    }
+    // acceptance
+    let acc_opt: Option<Vec<crucible.case.AcceptanceJson>> = match j.acceptance_criteria {
+        .None => .None,
+        .Some(ac) => {
+            let list = Vec.with_capacity<crucible.case.AcceptanceJson>(ac.limits.len())
+            let src = ac.source.clone() ?? "v1 acceptance_criteria source not recorded".clone()
+            for i in 0..ac.limits.len() {
+                let lim = ac.limits[i]
+                let op = if lim.op == "<=" || lim.op == "<" { "le".clone() } else if lim.op == ">=" || lim.op == ">" { "ge".clone() } else {
+                    return .Err(cerr("schema_error".clone(), "unknown v1 acceptance op '${lim.op}'".clone(), "acceptance_criteria.limits[${i}].op".clone(), "use <= or >=".clone()))
+                }
+                list.push(crucible.case.AcceptanceJson { metric: lim.metric.clone(), op, limit: .Some(lim.value), low: .None, high: .None, source: .Some(src.clone()) })
+            }
+            .Some(list)
+        }
+    }
+    let threads: Option<u64> = match j.resources { .Some(r) => r.threads, .None => .None }
+    let mem: Option<u64> = match j.resources { .Some(r) => r.memory_mb, .None => .None }
+    let tmo: Option<u64> = match j.resources { .Some(r) => r.timeout_s, .None => .None }
+    let vtu = j.vtk ?? true
+    let mut_has_thermal = thermal.len() > 0 || heat_gen.len() > 0
+    let case = crucible.case.CaseJson {
+        schema: .Some("crucible.case.v2".clone()), name: j.name.clone(),
+        mesh: crucible.case.MeshJson { path: j.mesh.clone(), format: .Some("msh41".clone()), quality_acknowledgement: .None },
+        units: .Some(crucible.case.UnitsJson { system: .Some(us), display: .None }),
+        analysis: crucible.case.AnalysisJson { type: if is_static { "static_linear".clone() } else { "steady_thermal".clone() }, formulation: .Some(formulation), thickness: thick_opt, allow_zero_load: .None },
+        materials: mats, assignments: assigns,
+        constraints: if is_static { .Some(constraints) } else { .None },
+        loads: if is_static { .Some(loads) } else { .None },
+        thermal: if mut_has_thermal { .Some(thermal) } else { .None },
+        heat_generation: if heat_gen.len() > 0 { .Some(heat_gen) } else { .None },
+        acceptance: acc_opt, tolerances: .None,
+        outputs: .Some(crucible.case.OutputsJson { vtu: .Some(vtu), report: .Some(true), plots: .Some(true), display_units: .None }),
+        resources: .Some(crucible.case.ResourcesJson { profile: .Some("balanced".clone()), threads, memory_mb: mem, timeout_s: tmo }),
+    }
+    let _ = mut_warnings
+    .Ok(case)
+}
+
+fn vec_all() -> Vec<str> {
+    let v = Vec.with_capacity<str>(1)
+    v.push("all".clone())
+    v
+}

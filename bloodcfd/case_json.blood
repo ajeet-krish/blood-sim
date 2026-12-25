@@ -1,0 +1,1058 @@
+namespace bloodcfd.case_json
+
+
+@derive(std.Json)
+pub struct UnitsJson {
+    pub system: str
+    pub display: Option<str>
+}
+
+@derive(std.Json)
+pub struct AnalysisJson {
+    pub type: str
+    pub flow: str
+    pub convection: Option<str>
+}
+
+@derive(std.Json)
+pub struct BoundsJson {
+    pub x: Vec<f64>
+    pub y: Vec<f64>
+    pub z: Option<Vec<f64>>
+}
+
+@derive(std.Json)
+pub struct BoxJson {
+    pub min: Vec<f64>
+    pub max: Vec<f64>
+}
+
+@derive(std.Json)
+pub struct RegionJson {
+    pub id: str
+    pub kind: str
+    pub material: Option<str>
+    pub boxes: Option<Vec<BoxJson>>
+}
+
+@derive(std.Json)
+pub struct GradingJson {
+    pub kind: str
+    pub ratio: Option<f64>
+    pub cluster: Option<str>
+}
+
+@derive(std.Json)
+pub struct GridJson {
+    pub schema: str
+    pub dimension: u64
+    pub cells: Vec<u64>
+    pub bounds: BoundsJson
+    pub grading: Option<Map<str, GradingJson>>
+    pub regions: Vec<RegionJson>
+}
+
+@derive(std.Json)
+pub struct FluidJson {
+    pub rho: f64
+    pub mu: f64
+    pub k: f64
+    pub cp: f64
+}
+
+@derive(std.Json)
+pub struct MaterialJson {
+    pub id: str
+    pub k: f64
+}
+
+@derive(std.Json)
+pub struct InterfaceJson {
+    pub region_a: str
+    pub region_b: str
+    pub conductance_w_m2k: f64
+}
+
+@derive(std.Json)
+pub struct FlowBcJson {
+    pub type: str
+    pub patch: str
+    pub velocity: Option<Vec<f64>>
+    pub mass_flow_kg_s: Option<f64>
+    pub pressure_pa: Option<f64>
+}
+
+@derive(std.Json)
+pub struct ThermalBcJson {
+    pub type: str
+    pub patch: str
+    pub r#region: Option<str>
+    pub temperature_k: Option<f64>
+    pub heat_flux_w_m2: Option<f64>
+    pub h: Option<f64>
+    pub t_inf: Option<f64>
+}
+
+@derive(std.Json)
+pub struct HeatGenJson {
+    pub r#region: str
+    pub value: f64
+}
+
+@derive(std.Json)
+pub struct TurbulenceJson {
+    pub intensity: f64
+    pub length_scale_m: f64
+}
+
+@derive(std.Json)
+pub struct AcceptanceJson {
+    pub metric: str
+    pub op: str
+    pub limit: Option<f64>
+    pub low: Option<f64>
+    pub high: Option<f64>
+    pub source: str
+}
+
+@derive(std.Json)
+pub struct OutputsJson {
+    pub vtu: Option<bool>
+    pub report: Option<bool>
+    pub plots: Option<bool>
+    pub display_units: Option<str>
+}
+
+@derive(std.Json)
+pub struct ResourcesJson {
+    pub profile: Option<str>
+    pub threads: Option<u64>
+    pub memory_mb: Option<u64>
+    pub timeout_s: Option<u64>
+}
+
+@derive(std.Json)
+pub struct CaseJson {
+    pub schema: str
+    pub name: str
+    pub units: Option<UnitsJson>
+    pub analysis: AnalysisJson
+    pub grid: GridJson
+    pub fluid: FluidJson
+    pub materials: Option<Vec<MaterialJson>>
+    pub interfaces: Option<Vec<InterfaceJson>>
+    pub flow_bcs: Vec<FlowBcJson>
+    pub thermal_bcs: Option<Vec<ThermalBcJson>>
+    pub heat_generation: Option<Vec<HeatGenJson>>
+    pub turbulence: Option<TurbulenceJson>
+    pub acceptance: Option<Vec<AcceptanceJson>>
+    pub tolerances: Option<Map<str, f64>>
+    pub outputs: Option<OutputsJson>
+    pub resources: Option<ResourcesJson>
+}
+
+// ---- strict JSON value validation -----------------------------------------------
+
+fn token_in(csv: str, tok: str) -> bool {
+    for part in csv.split(",") {
+        if part == tok { return true }
+    }
+    false
+}
+
+fn child_path(path: str, key: str) -> str {
+    if path.len() == 0 { key.clone() } else { "${path}.${key}" }
+}
+
+fn index_path(path: str, i: u64) -> str {
+    "${path}[${i}]"
+}
+
+fn check_keys(keys: buf<str>, values: buf<std.json.Value>, path: str, allowed: str, required: str) -> Result<(), bloodcfd.case.CaseError> {
+    for i in 0..keys.len() {
+        let k = keys[i]
+        if !token_in(allowed, k) {
+            return .Err(bloodcfd.case.schema_error("unknown field '${k}'", child_path(path, k), "remove the field; see schema/bloodcfd-case-v2.schema.json"))
+        }
+        if values[i] is .Null {
+            return .Err(bloodcfd.case.schema_error("field '${k}' must not be null", child_path(path, k), "omit optional fields or provide a value"))
+        }
+    }
+    for req in required.split(",") {
+        if req.len() == 0 { continue }
+        let found = false
+        for i in 0..keys.len() {
+            if keys[i] == req { found = true }
+        }
+        if !found {
+            return .Err(bloodcfd.case.schema_error("missing required field '${req}'", child_path(path, req), "add the required field"))
+        }
+    }
+    .Ok(())
+}
+
+fn check_leaf_object(v: std.json.Value, path: str, allowed: str, required: str) -> Result<(), bloodcfd.case.CaseError> {
+    match v {
+        .Object { keys, values } => check_keys(keys.clone(), values.clone(), path, allowed, required),
+        _ => .Err(bloodcfd.case.schema_error("expected a JSON object", path.clone(), "use an object with the documented fields")),
+    }
+}
+
+fn strict_units(v: std.json.Value, path: str) -> Result<(), bloodcfd.case.CaseError> {
+    check_leaf_object(v, path, "system,display", "system")
+}
+
+fn strict_analysis(v: std.json.Value, path: str) -> Result<(), bloodcfd.case.CaseError> {
+    check_leaf_object(v, path, "type,flow,convection", "type,flow")
+}
+
+fn strict_bounds(v: std.json.Value, path: str) -> Result<(), bloodcfd.case.CaseError> {
+    check_leaf_object(v, path, "x,y,z", "x,y")
+}
+
+fn strict_grading(v: std.json.Value, path: str) -> Result<(), bloodcfd.case.CaseError> {
+    match v {
+        .Object { keys, values } => {
+            check_keys(keys.clone(), values.clone(), path, "x,y,z", "")?
+            for i in 0..keys.len() {
+                let k = keys[i]
+                let gp = child_path(path, k)
+                let gv = values[i]
+                match gv {
+                    .Object { keys: gk, values: gvals } => check_keys(gk.clone(), gvals.clone(), gp, "kind,ratio,cluster", "kind")?,
+                    _ => return .Err(bloodcfd.case.schema_error("grading entry must be an object", gp, "use { kind: uniform } or { kind: geometric, ratio: r, cluster: min|max|both }")),
+                }
+            }
+            .Ok(())
+        }
+        _ => .Err(bloodcfd.case.schema_error("expected a JSON object", path.clone(), "use an object keyed by x, y or z")),
+    }
+}
+
+fn strict_boxes(v: std.json.Value, path: str) -> Result<(), bloodcfd.case.CaseError> {
+    match v {
+        .List { items } => {
+            for i in 0..items.len() {
+                check_leaf_object(items[i].clone(), index_path(path, i), "min,max", "min,max")?
+            }
+            .Ok(())
+        }
+        _ => .Err(bloodcfd.case.schema_error("expected a JSON array", path.clone(), "give an array of boxes")),
+    }
+}
+
+fn strict_regions(v: std.json.Value, path: str) -> Result<(), bloodcfd.case.CaseError> {
+    match v {
+        .List { items } => {
+            for i in 0..items.len() {
+                let ip = index_path(path, i)
+                let item = items[i].clone()
+                match item {
+                    .Object { keys, values } => {
+                        check_keys(keys.clone(), values.clone(), ip.clone(), "id,kind,material,boxes", "id,kind")?
+                        for j in 0..keys.len() {
+                            if keys[j] == "boxes" {
+                                strict_boxes(values[j].clone(), child_path(ip.clone(), "boxes"))?
+                            }
+                        }
+                    }
+                    _ => return .Err(bloodcfd.case.schema_error("region entry must be an object", ip, "use { id, kind, material, boxes }")),
+                }
+            }
+            .Ok(())
+        }
+        _ => .Err(bloodcfd.case.schema_error("expected a JSON array", path.clone(), "give an array of regions")),
+    }
+}
+
+fn strict_grid(v: std.json.Value, path: str) -> Result<(), bloodcfd.case.CaseError> {
+    match v {
+        .Object { keys, values } => {
+            check_keys(keys.clone(), values.clone(), path, "schema,dimension,cells,bounds,grading,regions", "schema,dimension,cells,bounds,regions")?
+            for i in 0..keys.len() {
+                let k = keys[i]
+                let fp = child_path(path, k)
+                if k == "bounds" { strict_bounds(values[i].clone(), fp.clone())? }
+                else if k == "grading" { strict_grading(values[i].clone(), fp.clone())? }
+                else if k == "regions" { strict_regions(values[i].clone(), fp.clone())? }
+            }
+            .Ok(())
+        }
+        _ => .Err(bloodcfd.case.schema_error("expected a JSON object", path.clone(), "give a grid object")),
+    }
+}
+
+fn strict_fluid(v: std.json.Value, path: str) -> Result<(), bloodcfd.case.CaseError> {
+    check_leaf_object(v, path, "rho,mu,k,cp", "rho,mu,k,cp")
+}
+
+fn strict_material(v: std.json.Value, path: str) -> Result<(), bloodcfd.case.CaseError> {
+    check_leaf_object(v, path, "id,k", "id,k")
+}
+
+fn strict_interface(v: std.json.Value, path: str) -> Result<(), bloodcfd.case.CaseError> {
+    check_leaf_object(v, path, "region_a,region_b,conductance_w_m2k", "region_a,region_b,conductance_w_m2k")
+}
+
+fn strict_flow_bc(v: std.json.Value, path: str) -> Result<(), bloodcfd.case.CaseError> {
+    check_leaf_object(v, path, "type,patch,velocity,mass_flow_kg_s,pressure_pa", "type,patch")
+}
+
+fn strict_thermal_bc(v: std.json.Value, path: str) -> Result<(), bloodcfd.case.CaseError> {
+    check_leaf_object(v, path, "type,patch,region,temperature_k,heat_flux_w_m2,h,t_inf", "type,patch")
+}
+
+fn strict_heat_gen(v: std.json.Value, path: str) -> Result<(), bloodcfd.case.CaseError> {
+    check_leaf_object(v, path, "region,value", "region,value")
+}
+
+fn strict_turbulence(v: std.json.Value, path: str) -> Result<(), bloodcfd.case.CaseError> {
+    check_leaf_object(v, path, "intensity,length_scale_m", "intensity,length_scale_m")
+}
+
+fn strict_acceptance(v: std.json.Value, path: str) -> Result<(), bloodcfd.case.CaseError> {
+    check_leaf_object(v, path, "metric,op,limit,low,high,source", "metric,op,source")
+}
+
+fn strict_outputs(v: std.json.Value, path: str) -> Result<(), bloodcfd.case.CaseError> {
+    check_leaf_object(v, path, "vtu,report,plots,display_units", "")
+}
+
+fn strict_resources(v: std.json.Value, path: str) -> Result<(), bloodcfd.case.CaseError> {
+    check_leaf_object(v, path, "profile,threads,memory_mb,timeout_s", "")
+}
+
+fn strict_item_array(v: std.json.Value, path: str, kind: u64) -> Result<(), bloodcfd.case.CaseError> {
+    match v {
+        .List { items } => {
+            for i in 0..items.len() {
+                let ip = index_path(path, i)
+                let it = items[i].clone()
+                if kind == 1 { strict_material(it, ip)? }
+                else if kind == 2 { strict_interface(it, ip)? }
+                else if kind == 3 { strict_flow_bc(it, ip)? }
+                else if kind == 4 { strict_thermal_bc(it, ip)? }
+                else if kind == 5 { strict_heat_gen(it, ip)? }
+                else if kind == 6 { strict_acceptance(it, ip)? }
+            }
+            .Ok(())
+        }
+        _ => .Err(bloodcfd.case.schema_error("expected a JSON array", path.clone(), "provide an array")),
+    }
+}
+
+fn strict_row(v: std.json.Value) -> Result<(), bloodcfd.case.CaseError> {
+    match v {
+        .Object { keys, values } => {
+            check_keys(keys.clone(), values.clone(), "", "schema,name,units,analysis,grid,fluid,materials,interfaces,flow_bcs,thermal_bcs,heat_generation,turbulence,acceptance,tolerances,outputs,resources", "schema,name,analysis,grid,fluid,flow_bcs")?
+            for i in 0..keys.len() {
+                let k = keys[i]
+                let vv = values[i].clone()
+                if k == "units" { strict_units(vv, "units".clone())? }
+                else if k == "analysis" { strict_analysis(vv, "analysis".clone())? }
+                else if k == "grid" { strict_grid(vv, "grid".clone())? }
+                else if k == "fluid" { strict_fluid(vv, "fluid".clone())? }
+                else if k == "materials" { strict_item_array(vv, "materials".clone(), 1)? }
+                else if k == "interfaces" { strict_item_array(vv, "interfaces".clone(), 2)? }
+                else if k == "flow_bcs" { strict_item_array(vv, "flow_bcs".clone(), 3)? }
+                else if k == "thermal_bcs" { strict_item_array(vv, "thermal_bcs".clone(), 4)? }
+                else if k == "heat_generation" { strict_item_array(vv, "heat_generation".clone(), 5)? }
+                else if k == "acceptance" { strict_item_array(vv, "acceptance".clone(), 6)? }
+                else if k == "turbulence" { strict_turbulence(vv, "turbulence".clone())? }
+                else if k == "outputs" { strict_outputs(vv, "outputs".clone())? }
+                else if k == "resources" { strict_resources(vv, "resources".clone())? }
+                else if k == "tolerances" {
+                    match vv {
+                        .Object { .. } => {}
+                        _ => return .Err(bloodcfd.case.schema_error("expected a JSON object", "tolerances".clone(), "map check ids to numeric limits")),
+                    }
+                }
+            }
+            .Ok(())
+        }
+        _ => .Err(bloodcfd.case.schema_error("case JSON must be an object", "$".clone(), "see schema/bloodcfd-case-v2.schema.json")),
+    }
+}
+
+pub fn strict_validate(text: str) -> Result<(), bloodcfd.case.CaseError> {
+    let bytes = std.bytes.of_str(text)
+    let v = try { std.json.decode_value_bytes(bytes, 64)? } catch { std.json.Bad { .. } => return .Err(bloodcfd.case.schema_error("JSON could not be decoded", "$".clone(), "check JSON syntax")) }
+    strict_row(v)
+}
+
+// ---- conversion helpers ---------------------------------------------------------
+
+fn bad_units(msg: str, field: str) -> bloodcfd.case.CaseError {
+    bloodcfd.case.val_error("not_supported", msg.clone(), field.clone(), "this release supports SI only")
+}
+
+fn parse_grading(gj: Option<GradingJson>, axis: str, field: str) -> Result<bloodcfd.case.Grading, bloodcfd.case.CaseError> {
+    match gj {
+        .None => .Ok(bloodcfd.case.uniform_grading()),
+        .Some(g) => {
+            if g.kind == "uniform" {
+                if g.ratio is .Some(_) || g.cluster is .Some(_) {
+                    return .Err(bloodcfd.case.val_error("validation_error", "uniform grading must not set ratio or cluster", field.clone(), "remove ratio and cluster or use kind geometric"))
+                }
+                .Ok(bloodcfd.case.uniform_grading())
+            } else if g.kind == "geometric" {
+                let r = g.ratio ?? -1.0_f64
+                if !r.is_finite() || !(r > 1.0_f64) {
+                    return .Err(bloodcfd.case.val_error("validation_error", "geometric grading ratio must be finite and greater than 1", "${field}.ratio", "give ratio > 1 or use kind uniform"))
+                }
+                let cs = g.cluster ?? "".clone()
+                let cl = if cs == "min" { bloodcfd.case.Cluster.Min } else if cs == "max" { bloodcfd.case.Cluster.Max } else if cs == "both" { bloodcfd.case.Cluster.Both } else {
+                    return .Err(bloodcfd.case.val_error("validation_error", "geometric grading cluster must be min, max or both", "${field}.cluster", "use min, max or both"))
+                }
+                .Ok(bloodcfd.case.Grading { kind: .Geometric, ratio: r, cluster: cl })
+            } else {
+                .Err(bloodcfd.case.val_error("validation_error", "grading kind must be uniform or geometric", "${field}.kind", "use uniform or geometric"))
+            }
+        }
+    }
+}
+
+fn push_audit(mut a: Vec<bloodcfd.case.AuditEntry>, field: str, unit: str, value: f64) {
+    a.push(bloodcfd.case.AuditEntry { field: field.clone(), declared_unit: unit.clone(), factor_to_si: 1.0_f64, si_value: value })
+}
+
+fn parse_dim_grading(gmap: Option<Map<str, GradingJson>>, axis: str, dim: u64, field: str) -> Result<bloodcfd.case.Grading, bloodcfd.case.CaseError> {
+    let ax: u64 = if axis == "x" { 0 } else if axis == "y" { 1 } else { 2 }
+    if ax >= dim { return .Ok(bloodcfd.case.uniform_grading()) }
+    match gmap {
+        .None => .Ok(bloodcfd.case.uniform_grading()),
+        .Some(m) => {
+            if m.lookup(axis.clone()) is .Some(gc) {
+                parse_grading(.Some(gc), axis.clone(), "${field}.${axis}".clone())
+            } else {
+                .Ok(bloodcfd.case.uniform_grading())
+            }
+        }
+    }
+}
+
+fn check_axis_grading_keys(m: Map<str, GradingJson>, dim: u64) -> Result<(), bloodcfd.case.CaseError> {
+    for k in m.keys_view() {
+        let ax: u64 = if k == "x" { 0 } else if k == "y" { 1 } else if k == "z" { 2 } else {
+            return .Err(bloodcfd.case.schema_error("unknown grading axis '${k}'", "grid.grading.${k}", "use x, y or z"))
+        }
+        if ax >= dim {
+            return .Err(bloodcfd.case.val_error("validation_error", "grading axis '${k}' is not present in this dimension", "grid.grading.${k}", "remove the grading entry for an absent dimension"))
+        }
+    }
+    .Ok(())
+}
+
+fn vec3_from(v: Vec<f64>, dim: u64, field: str) -> Result<[f64; 3], bloodcfd.case.CaseError> {
+    if v.len() != dim {
+        return .Err(bloodcfd.case.schema_error("vector must have one value per dimension", field.clone(), "give length equal to grid.dimension"))
+    }
+    let out: [f64; 3] = [0.0_f64; 3]
+    for i in 0..v.len() {
+        if !v[i].is_finite() { return .Err(bloodcfd.case.val_error("validation_error", "vector component must be finite", "${field}[${i}]", "give a finite number")) }
+        out[i] = v[i]
+    }
+    .Ok(out)
+}
+
+fn box3_from(b: BoxJson, dim: u64, field: str) -> Result<bloodcfd.case.GridBox, bloodcfd.case.CaseError> {
+    if b.min.len() != dim || b.max.len() != dim {
+        return .Err(bloodcfd.case.schema_error("box min and max must have one coordinate per dimension", field.clone(), "give min and max arrays of length grid.dimension"))
+    }
+    let mn: [f64; 3] = [0.0_f64; 3]
+    let mx: [f64; 3] = [0.0_f64; 3]
+    for d in 0..dim {
+        let a = b.min[d]
+        let z = b.max[d]
+        if !a.is_finite() || !z.is_finite() {
+            return .Err(bloodcfd.case.val_error("validation_error", "box coordinates must be finite", field.clone(), "give finite coordinates"))
+        }
+        if !(z > a) {
+            return .Err(bloodcfd.case.val_error("validation_error", "box max must be greater than box min on every axis", "${field}.max", "fix box bounds"))
+        }
+        mn[d] = a; mx[d] = z
+    }
+    .Ok(bloodcfd.case.GridBox { min: mn, max: mx })
+}
+
+fn parse_flow_bc(fj: FlowBcJson, dim: u64, index: u64) -> Result<bloodcfd.case.FlowBc, bloodcfd.case.CaseError> {
+    let field = "flow_bcs[${index}]"
+    let patch = match bloodcfd.case.Patch.from_name(fj.patch.clone()) {
+        .Some(p) => p,
+        .None => return .Err(bloodcfd.case.val_error("validation_error", "unknown patch '${fj.patch}'", "${field}.patch", "use x_min, x_max, y_min, y_max and z_min, z_max in 3D")),
+    }
+    if bloodcfd.case.Patch.axis(patch) >= dim {
+        return .Err(bloodcfd.case.val_error("validation_error", "patch '${fj.patch}' is not present in this dimension", "${field}.patch", "remove the patch or use 3D"))
+    }
+    let kind_str = fj.type
+    if kind_str == "velocity_inlet" {
+        let vv = match fj.velocity {
+            .Some(v) => vec3_from(v, dim, "${field}.velocity".clone())?,
+            .None => return .Err(bloodcfd.case.schema_error("velocity_inlet requires velocity", "${field}.velocity", "give a vector with one component per dimension")),
+        }
+        if fj.mass_flow_kg_s is .Some(_) || fj.pressure_pa is .Some(_) {
+            return .Err(bloodcfd.case.val_error("validation_error", "velocity_inlet does not accept mass_flow_kg_s or pressure_pa", field.clone(), "remove unrelated fields"))
+        }
+        .Ok(bloodcfd.case.FlowBc { kind: .VelocityInlet, patch, velocity: vv, mass_flow_kg_s: 0.0_f64, pressure_pa: 0.0_f64 })
+    } else if kind_str == "mass_flow_inlet" {
+        let mf = match fj.mass_flow_kg_s {
+            .Some(m) => m,
+            .None => return .Err(bloodcfd.case.schema_error("mass_flow_inlet requires mass_flow_kg_s", "${field}.mass_flow_kg_s", "give a positive mass flow")),
+        }
+        if !mf.is_finite() || !(mf > 0.0_f64) {
+            return .Err(bloodcfd.case.val_error("validation_error", "mass_flow_kg_s must be finite and positive", "${field}.mass_flow_kg_s", "give a positive mass flow"))
+        }
+        if fj.velocity is .Some(_) || fj.pressure_pa is .Some(_) {
+            return .Err(bloodcfd.case.val_error("validation_error", "mass_flow_inlet does not accept velocity or pressure_pa", field.clone(), "remove unrelated fields"))
+        }
+        .Ok(bloodcfd.case.FlowBc { kind: .MassFlowInlet, patch, velocity: [0.0_f64; 3], mass_flow_kg_s: mf, pressure_pa: 0.0_f64 })
+    } else if kind_str == "pressure_outlet" {
+        let p = match fj.pressure_pa {
+            .Some(x) => x,
+            .None => return .Err(bloodcfd.case.schema_error("pressure_outlet requires pressure_pa", "${field}.pressure_pa", "give the outlet pressure in Pa")),
+        }
+        if !p.is_finite() {
+            return .Err(bloodcfd.case.val_error("validation_error", "pressure_pa must be finite", "${field}.pressure_pa", "give a finite pressure"))
+        }
+        if fj.velocity is .Some(_) || fj.mass_flow_kg_s is .Some(_) {
+            return .Err(bloodcfd.case.val_error("validation_error", "pressure_outlet does not accept velocity or mass_flow_kg_s", field.clone(), "remove unrelated fields"))
+        }
+        .Ok(bloodcfd.case.FlowBc { kind: .PressureOutlet, patch, velocity: [0.0_f64; 3], mass_flow_kg_s: 0.0_f64, pressure_pa: p })
+    } else if kind_str == "wall" {
+        let vv: [f64; 3] = [0.0_f64; 3]
+        if fj.velocity is .Some(vraw) {
+            let v = vraw.clone()
+            vv = vec3_from(v, dim, "${field}.velocity".clone())?
+        }
+        if fj.mass_flow_kg_s is .Some(_) || fj.pressure_pa is .Some(_) {
+            return .Err(bloodcfd.case.val_error("validation_error", "wall does not accept mass_flow_kg_s or pressure_pa", field.clone(), "remove unrelated fields"))
+        }
+        .Ok(bloodcfd.case.FlowBc { kind: .Wall, patch, velocity: vv, mass_flow_kg_s: 0.0_f64, pressure_pa: 0.0_f64 })
+    } else if kind_str == "symmetry" {
+        if fj.velocity is .Some(_) || fj.mass_flow_kg_s is .Some(_) || fj.pressure_pa is .Some(_) {
+            return .Err(bloodcfd.case.val_error("validation_error", "symmetry does not accept velocity, mass_flow_kg_s or pressure_pa", field.clone(), "remove unrelated fields"))
+        }
+        .Ok(bloodcfd.case.FlowBc { kind: .Symmetry, patch, velocity: [0.0_f64; 3], mass_flow_kg_s: 0.0_f64, pressure_pa: 0.0_f64 })
+    } else {
+        .Err(bloodcfd.case.val_error("validation_error", "unknown flow boundary type '${kind_str}'", "${field}.type", "use velocity_inlet, mass_flow_inlet, pressure_outlet, wall or symmetry"))
+    }
+}
+
+fn parse_thermal_bc(tj: ThermalBcJson, dim: u64, index: u64) -> Result<bloodcfd.case.ThermalBc, bloodcfd.case.CaseError> {
+    let field = "thermal_bcs[${index}]"
+    let patch = match bloodcfd.case.Patch.from_name(tj.patch.clone()) {
+        .Some(p) => p,
+        .None => return .Err(bloodcfd.case.val_error("validation_error", "unknown patch '${tj.patch}'", "${field}.patch", "use a boundary patch name")),
+    }
+    if bloodcfd.case.Patch.axis(patch) >= dim {
+        return .Err(bloodcfd.case.val_error("validation_error", "patch '${tj.patch}' is not present in this dimension", "${field}.patch", "remove the patch or use 3D"))
+    }
+    let has_region = tj.r#region is .Some(_)
+    let rname = match tj.r#region { .Some(r) => r.clone(), .None => "".clone() }
+    if has_region && rname.len() == 0 {
+        return .Err(bloodcfd.case.val_error("validation_error", "thermal BC region must not be empty", "${field}.region", "omit region or name a grid region"))
+    }
+    let k = tj.type
+    if k == "radiation" {
+        return .Err(bloodcfd.case.val_error("not_supported", "radiation thermal boundary is planned but not supported in this release", "${field}.type", "use temperature, heat_flux, convection or adiabatic"))
+    }
+    if k == "temperature" {
+        let t = tj.temperature_k ?? -1.0_f64
+        if !t.is_finite() || !(t > 0.0_f64) {
+            return .Err(bloodcfd.case.schema_error("temperature requires a positive temperature_k", "${field}.temperature_k", "give absolute temperature in K"))
+        }
+        if tj.heat_flux_w_m2 is .Some(_) || tj.h is .Some(_) || tj.t_inf is .Some(_) {
+            return .Err(bloodcfd.case.val_error("validation_error", "temperature BC does not accept heat_flux_w_m2, h or t_inf", field.clone(), "remove unrelated fields"))
+        }
+        .Ok(bloodcfd.case.ThermalBc { kind: .Temperature, patch, region_id: rname, has_region, temperature_k: t, heat_flux_w_m2: 0.0_f64, h: 0.0_f64, t_inf: 0.0_f64 })
+    } else if k == "heat_flux" {
+        let q = match tj.heat_flux_w_m2 {
+            .Some(x) => x,
+            .None => return .Err(bloodcfd.case.schema_error("heat_flux requires heat_flux_w_m2", "${field}.heat_flux_w_m2", "give heat flux in W/m2")),
+        }
+        if !q.is_finite() {
+            return .Err(bloodcfd.case.val_error("validation_error", "heat_flux_w_m2 must be finite", "${field}.heat_flux_w_m2", "give a finite heat flux"))
+        }
+        if tj.temperature_k is .Some(_) || tj.h is .Some(_) || tj.t_inf is .Some(_) {
+            return .Err(bloodcfd.case.val_error("validation_error", "heat_flux BC does not accept temperature_k, h or t_inf", field.clone(), "remove unrelated fields"))
+        }
+        .Ok(bloodcfd.case.ThermalBc { kind: .HeatFlux, patch, region_id: rname, has_region, temperature_k: 0.0_f64, heat_flux_w_m2: q, h: 0.0_f64, t_inf: 0.0_f64 })
+    } else if k == "convection" {
+        let h = tj.h ?? -1.0_f64
+        let tinf = tj.t_inf ?? -1.0_f64
+        if !h.is_finite() || !(h > 0.0_f64) {
+            return .Err(bloodcfd.case.schema_error("convection requires h > 0", "${field}.h", "give h in W/(m2 K)"))
+        }
+        if !tinf.is_finite() || !(tinf > 0.0_f64) {
+            return .Err(bloodcfd.case.schema_error("convection requires t_inf > 0 K", "${field}.t_inf", "give an absolute temperature"))
+        }
+        if tj.temperature_k is .Some(_) || tj.heat_flux_w_m2 is .Some(_) {
+            return .Err(bloodcfd.case.val_error("validation_error", "convection BC does not accept temperature_k or heat_flux_w_m2", field.clone(), "remove unrelated fields"))
+        }
+        .Ok(bloodcfd.case.ThermalBc { kind: .Convection, patch, region_id: rname, has_region, temperature_k: 0.0_f64, heat_flux_w_m2: 0.0_f64, h, t_inf: tinf })
+    } else if k == "adiabatic" {
+        if tj.temperature_k is .Some(_) || tj.heat_flux_w_m2 is .Some(_) || tj.h is .Some(_) || tj.t_inf is .Some(_) {
+            return .Err(bloodcfd.case.val_error("validation_error", "adiabatic BC does not accept temperature_k, heat_flux_w_m2, h or t_inf", field.clone(), "remove unrelated fields"))
+        }
+        .Ok(bloodcfd.case.ThermalBc { kind: .Adiabatic, patch, region_id: rname, has_region, temperature_k: 0.0_f64, heat_flux_w_m2: 0.0_f64, h: 0.0_f64, t_inf: 0.0_f64 })
+    } else {
+        .Err(bloodcfd.case.val_error("validation_error", "unknown thermal boundary type '${k}'", "${field}.type", "use temperature, heat_flux, convection or adiabatic"))
+    }
+}
+
+fn patch_list_for(dim: u64) -> Vec<bloodcfd.case.Patch> {
+    let v = Vec.with_capacity<bloodcfd.case.Patch>(6)
+    v.push(.XMin); v.push(.XMax); v.push(.YMin); v.push(.YMax)
+    if dim == 3 { v.push(.ZMin); v.push(.ZMax) }
+    v
+}
+
+fn sort_tolerances(mut tols: Vec<bloodcfd.case.Tolerance>) -> Vec<bloodcfd.case.Tolerance> {
+    tols.sort_by { (a: bloodcfd.case.Tolerance, b: bloodcfd.case.Tolerance) -> std.Ordering =>
+        if a.check < b.check { .Less } else if a.check > b.check { .Greater } else { .Equal }
+    }
+    tols.clone()
+}
+
+pub fn parse_case(text: str) -> Result<bloodcfd.case.Case, bloodcfd.case.CaseError> {
+    strict_validate(text)?
+    let cj = try { std.json.decode<CaseJson>(text)? } catch { std.json.Bad { .. } => return .Err(bloodcfd.case.schema_error("case JSON could not be decoded", "$".clone(), "check JSON field types against schema/bloodcfd-case-v2.schema.json")) }
+    if cj.schema != bloodcfd.registry.CASE_SCHEMA {
+        return .Err(bloodcfd.case.schema_error("schema must be ${bloodcfd.registry.CASE_SCHEMA}", "schema".clone(), "set schema to ${bloodcfd.registry.CASE_SCHEMA}"))
+    }
+    // name
+    if cj.name.len() == 0 || cj.name.len() > 64 {
+        return .Err(bloodcfd.case.val_error("validation_error", "case name must be 1 to 64 characters", "name".clone(), "use lowercase letters, digits and underscore"))
+    }
+    for ch in cj.name.chars() {
+        let ok = (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '_'
+        if !ok { return .Err(bloodcfd.case.val_error("validation_error", "case name contains an invalid character", "name".clone(), "use only a-z, 0-9 and underscore")) }
+    }
+    // units
+    let units_declared = cj.units is .Some(_)
+    if cj.units is .Some(uj) {
+        let u = uj
+        if u.system != "si" {
+            if u.system == "mm_t_s" { return .Err(bad_units("units.system mm_t_s is not supported in this release", "units.system".clone())) }
+            return .Err(bloodcfd.case.val_error("validation_error", "unknown units system '${u.system}'", "units.system".clone(), "use si"))
+        }
+        if u.display is .Some(du) {
+            if du != "si" { return .Err(bad_units("units.display must be si in this release", "units.display".clone())) }
+        }
+    }
+    // analysis
+    let kind_str = cj.analysis.type
+    let analysis = if kind_str == "steady_flow" { bloodcfd.case.AnalysisKind.SteadyFlow } else if kind_str == "steady_cht" { bloodcfd.case.AnalysisKind.SteadyCht } else {
+        return .Err(bloodcfd.case.val_error("not_supported", "analysis type '${kind_str}' is not supported in this release", "analysis.type".clone(), "supported: steady_flow, steady_cht"))
+    }
+    let flow_str = cj.analysis.flow
+    let flow = if flow_str == "laminar" { bloodcfd.case.FlowModel.Laminar } else if flow_str == "rans_sa" { bloodcfd.case.FlowModel.RansSa } else if flow_str == "rans_sst" { bloodcfd.case.FlowModel.RansSst } else {
+        return .Err(bloodcfd.case.val_error("validation_error", "analysis.flow must be laminar, rans_sa or rans_sst", "analysis.flow".clone(), "use laminar, rans_sa or rans_sst"))
+    }
+    let mut_assumptions = Vec.with_capacity<str>(8)
+    let convection = match cj.analysis.convection {
+        .None => {
+            mut_assumptions.push("convection_defaulted_upwind".clone())
+            bloodcfd.case.ConvectionScheme.Upwind
+        }
+        .Some(cs) => if cs == "upwind" { bloodcfd.case.ConvectionScheme.Upwind } else if cs == "second_order" { bloodcfd.case.ConvectionScheme.SecondOrder } else {
+            return .Err(bloodcfd.case.val_error("validation_error", "analysis.convection must be upwind or second_order", "analysis.convection".clone(), "use upwind or second_order"))
+        }
+    }
+    if units_declared { mut_assumptions.push("units declared explicitly as si".clone()) } else { mut_assumptions.push("units not declared; SI assumed".clone()) }
+    let confirmations = Vec.with_capacity<bloodcfd.case.Confirmation>(2)
+    if !units_declared {
+        confirmations.push(bloodcfd.case.Confirmation {
+            id: "units_defaulted".clone(), severity: "blocking".clone(), field: "units".clone(),
+            message: "units.system was not declared; SI was assumed".clone(),
+            resolution: "declare units.system explicitly as si".clone(),
+        })
+    }
+    // grid
+    let gj = cj.grid
+    if gj.schema != bloodcfd.registry.GRID_SCHEMA {
+        return .Err(bloodcfd.case.schema_error("grid.schema must be ${bloodcfd.registry.GRID_SCHEMA}", "grid.schema".clone(), "set grid.schema to ${bloodcfd.registry.GRID_SCHEMA}"))
+    }
+    let dim = gj.dimension
+    if dim != 2 && dim != 3 {
+        return .Err(bloodcfd.case.val_error("validation_error", "grid.dimension must be 2 or 3", "grid.dimension".clone(), "use 2 or 3"))
+    }
+    if gj.cells.len() != dim {
+        return .Err(bloodcfd.case.schema_error("grid.cells must have one count per dimension", "grid.cells".clone(), "give 2 counts for 2D or 3 counts for 3D"))
+    }
+    for i in 0..gj.cells.len() {
+        if gj.cells[i] < 1 { return .Err(bloodcfd.case.val_error("validation_error", "grid cell count must be at least 1", "grid.cells[${i}]".clone(), "give a positive cell count")) }
+    }
+    let nx = gj.cells[0]
+    let ny = gj.cells[1]
+    let nz = if dim == 3 { gj.cells[2] } else { 1u64 }
+    let bx = gj.bounds.x
+    let by = gj.bounds.y
+    if bx.len() != 2 || by.len() != 2 {
+        return .Err(bloodcfd.case.schema_error("bounds x and y must each have [min, max]", "grid.bounds".clone(), "give two values per present axis"))
+    }
+    let bx0 = bx[0]; let bx1 = bx[1]; let by0 = by[0]; let by1 = by[1]
+    if !bx0.is_finite() || !bx1.is_finite() || !by0.is_finite() || !by1.is_finite() || !(bx1 > bx0) || !(by1 > by0) {
+        return .Err(bloodcfd.case.val_error("validation_error", "grid bounds must be finite and max greater than min", "grid.bounds".clone(), "fix grid bounds"))
+    }
+    let bz0 = 0.0_f64
+    let bz1 = 1.0_f64
+    if dim == 2 {
+        if gj.bounds.z is .Some(_) { return .Err(bloodcfd.case.val_error("validation_error", "2D grid must not define z bounds", "grid.bounds.z".clone(), "remove z bounds")) }
+    } else {
+        match gj.bounds.z {
+            .Some(bzv) => {
+                if bzv.len() != 2 { return .Err(bloodcfd.case.schema_error("bounds z must have [min, max]", "grid.bounds.z".clone(), "give two values")) }
+                if !bzv[0].is_finite() || !bzv[1].is_finite() || !(bzv[1] > bzv[0]) {
+                    return .Err(bloodcfd.case.val_error("validation_error", "z bounds must be finite and max greater than min", "grid.bounds.z".clone(), "fix z bounds"))
+                }
+                bz0 = bzv[0]; bz1 = bzv[1]
+            }
+            .None => return .Err(bloodcfd.case.schema_error("3D grid requires bounds.z", "grid.bounds.z".clone(), "give [min, max] for z")),
+        }
+    }
+    if gj.grading is .Some(gm) { check_axis_grading_keys(gm, dim)? }
+    let gx = parse_dim_grading(gj.grading.clone(), "x".clone(), dim, "grid.grading".clone())?
+    let gy = parse_dim_grading(gj.grading.clone(), "y".clone(), dim, "grid.grading".clone())?
+    let gz = parse_dim_grading(gj.grading, "z".clone(), dim, "grid.grading".clone())?
+    // regions
+    let regions = Vec.with_capacity<bloodcfd.case.Region>(gj.regions.len())
+    let mut_fluid_count: u64 = 0
+    for i in 0..gj.regions.len() {
+        let rj = gj.regions[i]
+        if rj.id.len() == 0 {
+            return .Err(bloodcfd.case.val_error("validation_error", "region id must not be empty", "grid.regions[${i}].id".clone(), "give a region id"))
+        }
+        for ch in rj.id.chars() {
+            let ok = (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '_'
+            if !ok { return .Err(bloodcfd.case.val_error("validation_error", "region id contains an invalid character", "grid.regions[${i}].id".clone(), "use a-z, 0-9 and underscore")) }
+        }
+        for j in 0..regions.len() { if regions[j].id == rj.id { return .Err(bloodcfd.case.val_error("validation_error", "duplicate region id '${rj.id}'", "grid.regions[${i}].id".clone(), "use unique region ids")) } }
+        if rj.kind == "fluid" {
+            mut_fluid_count += 1
+            if rj.material is .Some(_) { return .Err(bloodcfd.case.val_error("validation_error", "fluid region must not declare a material", "grid.regions[${i}].material".clone(), "remove material")) }
+            if rj.boxes is .Some(_) { return .Err(bloodcfd.case.val_error("validation_error", "fluid region must not declare boxes", "grid.regions[${i}].boxes".clone(), "solid boxes belong to solid regions")) }
+            regions.push(bloodcfd.case.Region { id: rj.id, kind: .Fluid, material: "".clone(), has_material: false, boxes: Vec.new<bloodcfd.case.GridBox>() })
+        } else if rj.kind == "solid" {
+            let mat = match rj.material {
+                .Some(m) => m.clone(),
+                .None => return .Err(bloodcfd.case.schema_error("solid region requires material", "grid.regions[${i}].material".clone(), "name a declared solid material")),
+            }
+            if mat.len() == 0 { return .Err(bloodcfd.case.val_error("validation_error", "solid region material must not be empty", "grid.regions[${i}].material".clone(), "name a declared solid material")) }
+            let bxs = match rj.boxes {
+                .Some(bv) => {
+                    if bv.len() == 0 { return .Err(bloodcfd.case.val_error("validation_error", "solid region requires at least one box", "grid.regions[${i}].boxes".clone(), "add an axis-aligned box")) }
+                    let out = Vec.with_capacity<bloodcfd.case.GridBox>(bv.len())
+                    for k in 0..bv.len() {
+                        let b = box3_from(bv[k], dim, "grid.regions[${i}].boxes[${k}]".clone())?
+                        // box must lie inside grid bounds
+                        let bmn = [bx0, by0, if dim == 3 { bz0 } else { 0.0_f64 }]
+                        let bmx = [bx1, by1, if dim == 3 { bz1 } else { 1.0_f64 }]
+                        for d in 0..dim {
+                            if b.min[d] < bmn[d] || b.max[d] > bmx[d] {
+                                return .Err(bloodcfd.case.val_error("validation_error", "solid box lies outside grid bounds", "grid.regions[${i}].boxes[${k}]".clone(), "keep boxes inside grid bounds"))
+                            }
+                        }
+                        out.push(b)
+                    }
+                    out
+                }
+                .None => return .Err(bloodcfd.case.schema_error("solid region requires boxes", "grid.regions[${i}].boxes".clone(), "add at least one box")),
+            }
+            regions.push(bloodcfd.case.Region { id: rj.id.clone(), kind: .Solid, material: mat, has_material: true, boxes: bxs })
+        } else {
+            return .Err(bloodcfd.case.val_error("validation_error", "region kind must be fluid or solid", "grid.regions[${i}].kind".clone(), "use fluid or solid"))
+        }
+    }
+    if mut_fluid_count != 1 {
+        return .Err(bloodcfd.case.val_error("validation_error", "grid must declare exactly one fluid region", "grid.regions".clone(), "declare exactly one fluid region and zero or more solid regions"))
+    }
+    // materials
+    let materials = Vec.with_capacity<bloodcfd.case.Material>(4)
+    if cj.materials is .Some(ms) {
+        let ms0 = cj.materials ?? Vec.new<MaterialJson>()
+        for i in 0..ms0.len() {
+            let mj = ms0[i]
+            if mj.id.len() == 0 { return .Err(bloodcfd.case.val_error("validation_error", "material id must not be empty", "materials[${i}].id".clone(), "give a material id")) }
+            for j in 0..materials.len() { if materials[j].id == mj.id { return .Err(bloodcfd.case.val_error("validation_error", "duplicate material id '${mj.id}'", "materials[${i}].id".clone(), "use unique material ids")) } }
+            if !mj.k.is_finite() || !(mj.k > 0.0_f64) {
+                return .Err(bloodcfd.case.val_error("validation_error", "material k must be finite and positive", "materials[${i}].k".clone(), "give conductivity in W/(m K)"))
+            }
+            materials.push(bloodcfd.case.Material { id: mj.id, k: mj.k })
+        }
+    }
+    for i in 0..regions.len() {
+        if regions[i].kind is .Solid {
+            let found = false
+            for j in 0..materials.len() { if materials[j].id == regions[i].material { found = true } }
+            if !found {
+                return .Err(bloodcfd.case.val_error("validation_error", "solid region '${regions[i].id}' references unknown material '${regions[i].material}'", "grid.regions.material".clone(), "declare the material in materials"))
+            }
+        }
+    }
+    let _ = cj.materials
+    // fluid
+    let fj = cj.fluid
+    if !fj.rho.is_finite() || !(fj.rho > 0.0_f64) { return .Err(bloodcfd.case.val_error("validation_error", "fluid rho must be finite and positive", "fluid.rho".clone(), "give density in kg/m3")) }
+    if !fj.mu.is_finite() || !(fj.mu > 0.0_f64) { return .Err(bloodcfd.case.val_error("validation_error", "fluid mu must be finite and positive", "fluid.mu".clone(), "give dynamic viscosity in Pa s")) }
+    if !fj.k.is_finite() || !(fj.k > 0.0_f64) { return .Err(bloodcfd.case.val_error("validation_error", "fluid k must be finite and positive", "fluid.k".clone(), "give conductivity in W/(m K)")) }
+    if !fj.cp.is_finite() || !(fj.cp > 0.0_f64) { return .Err(bloodcfd.case.val_error("validation_error", "fluid cp must be finite and positive", "fluid.cp".clone(), "give specific heat in J/(kg K)")) }
+    let fluid = bloodcfd.case.Fluid { rho: fj.rho, mu: fj.mu, k: fj.k, cp: fj.cp }
+    // interfaces
+    let interfaces = Vec.with_capacity<bloodcfd.case.Interface>(4)
+    if cj.interfaces is .Some(ifs) {
+        if analysis is .SteadyFlow && ifs.len() > 0 {
+            return .Err(bloodcfd.case.val_error("validation_error", "interfaces are only valid for steady_cht", "interfaces".clone(), "remove interfaces for steady_flow"))
+        }
+        for i in 0..ifs.len() {
+            let it = ifs[i]
+            if it.region_a == it.region_b { return .Err(bloodcfd.case.val_error("validation_error", "interface regions must be distinct", "interfaces[${i}]".clone(), "name two different regions")) }
+            let fa = find_region(regions.clone(), it.region_a.clone())
+            let fb = find_region(regions.clone(), it.region_b.clone())
+            if !fa || !fb {
+                return .Err(bloodcfd.case.val_error("validation_error", "interface references an unknown region", "interfaces[${i}]".clone(), "use declared region ids"))
+            }
+            if !it.conductance_w_m2k.is_finite() || !(it.conductance_w_m2k > 0.0_f64) {
+                return .Err(bloodcfd.case.val_error("validation_error", "interface conductance_w_m2k must be finite and positive", "interfaces[${i}].conductance_w_m2k".clone(), "give conductance in W/(m2 K)"))
+            }
+            for j in 0..interfaces.len() {
+                let a_same = (interfaces[j].region_a == it.region_a && interfaces[j].region_b == it.region_b) || (interfaces[j].region_a == it.region_b && interfaces[j].region_b == it.region_a)
+                if a_same { return .Err(bloodcfd.case.val_error("validation_error", "duplicate interface region pair", "interfaces[${i}]".clone(), "keep one conductance per region pair")) }
+            }
+            interfaces.push(bloodcfd.case.Interface { region_a: it.region_a, region_b: it.region_b, conductance_w_m2k: it.conductance_w_m2k })
+        }
+    }
+    // flow bcs
+    let flow_bcs = Vec.with_capacity<bloodcfd.case.FlowBc>(6)
+    let plist = patch_list_for(dim)
+    for i in 0..cj.flow_bcs.len() {
+        let fb = parse_flow_bc(cj.flow_bcs[i], dim, i)?
+        for j in 0..flow_bcs.len() {
+            if flow_bcs[j].patch == fb.patch { return .Err(bloodcfd.case.val_error("validation_error", "duplicate flow boundary for patch '${bloodcfd.case.Patch.name(fb.patch)}'", "flow_bcs[${i}].patch".clone(), "give exactly one flow BC per patch")) }
+        }
+        flow_bcs.push(fb)
+    }
+    for i in 0..plist.len() {
+        let p = plist[i]
+        let found = false
+        for j in 0..flow_bcs.len() { if flow_bcs[j].patch == p { found = true } }
+        if !found {
+            return .Err(bloodcfd.case.val_error("validation_error", "boundary patch '${bloodcfd.case.Patch.name(p)}' has no flow boundary condition", "flow_bcs".clone(), "add exactly one flow BC for every boundary patch"))
+        }
+    }
+    // thermal bcs
+    let thermal_bcs = Vec.with_capacity<bloodcfd.case.ThermalBc>(8)
+    if cj.thermal_bcs is .Some(ts) {
+        if analysis is .SteadyFlow {
+            return .Err(bloodcfd.case.val_error("validation_error", "thermal_bcs are not valid for steady_flow", "thermal_bcs".clone(), "remove thermal_bcs or use steady_cht"))
+        }
+        for i in 0..ts.len() {
+            let tb = parse_thermal_bc(ts[i], dim, i)?
+            if tb.has_region {
+                if !find_region(regions.clone(), tb.region_id.clone()) {
+                    return .Err(bloodcfd.case.val_error("validation_error", "thermal BC references unknown region '${tb.region_id}'", "thermal_bcs[${i}].region_id".clone(), "use a declared region id or omit region"))
+                }
+            }
+            for j in 0..thermal_bcs.len() {
+                let other = thermal_bcs[j]
+                if other.patch == tb.patch {
+                    if !other.has_region && !tb.has_region {
+                        return .Err(bloodcfd.case.val_error("validation_error", "overlapping thermal boundary conditions on patch '${bloodcfd.case.Patch.name(tb.patch)}'", "thermal_bcs[${i}]".clone(), "give one thermal BC per patch or restrict by region"))
+                    }
+                    if other.has_region && tb.has_region && other.region_id == tb.region_id {
+                        return .Err(bloodcfd.case.val_error("validation_error", "duplicate thermal boundary for patch '${bloodcfd.case.Patch.name(tb.patch)}' region '${tb.region_id}'", "thermal_bcs[${i}]".clone(), "give one thermal BC per patch and region"))
+                    }
+                }
+            }
+            thermal_bcs.push(tb)
+        }
+    }
+    // heat generation
+    let heat_generation = Vec.with_capacity<bloodcfd.case.HeatGen>(4)
+    if cj.heat_generation is .Some(hgs) {
+        if analysis is .SteadyFlow && hgs.len() > 0 {
+            return .Err(bloodcfd.case.val_error("validation_error", "heat_generation is only valid for steady_cht", "heat_generation".clone(), "remove heat_generation or use steady_cht"))
+        }
+        for i in 0..hgs.len() {
+            let hg = hgs[i]
+            if !find_region(regions.clone(), hg.r#region.clone()) {
+                return .Err(bloodcfd.case.val_error("validation_error", "heat_generation references unknown region '${hg.r#region}'", "heat_generation[${i}].region_id".clone(), "use a declared region id"))
+            }
+            if !hg.value.is_finite() {
+                return .Err(bloodcfd.case.val_error("validation_error", "heat_generation value must be finite", "heat_generation[${i}].value".clone(), "give W/m3"))
+            }
+            for j in 0..heat_generation.len() {
+                if heat_generation[j].region_id == hg.r#region {
+                    return .Err(bloodcfd.case.val_error("validation_error", "duplicate heat_generation for region '${hg.r#region}'", "heat_generation[${i}].region_id".clone(), "keep one entry per region"))
+                }
+            }
+            heat_generation.push(bloodcfd.case.HeatGen { region_id: hg.r#region, value: hg.value })
+        }
+    }
+    // turbulence
+    let has_turbulence = cj.turbulence is .Some(_)
+    let mut_turb = bloodcfd.case.Turbulence { intensity: 0.0_f64, length_scale_m: 0.0_f64 }
+    if flow.is_rans() {
+        match cj.turbulence {
+            .None => return .Err(bloodcfd.case.schema_error("turbulence configuration is required for rans_sa and rans_sst", "turbulence".clone(), "add intensity and length_scale_m")),
+            .Some(t) => {
+                if !t.intensity.is_finite() || !(t.intensity > 0.0_f64 && t.intensity < 1.0_f64) {
+                    return .Err(bloodcfd.case.val_error("validation_error", "turbulence intensity must be in (0, 1)", "turbulence.intensity".clone(), "give a fraction between 0 and 1"))
+                }
+                if !t.length_scale_m.is_finite() || !(t.length_scale_m > 0.0_f64) {
+                    return .Err(bloodcfd.case.val_error("validation_error", "turbulence length_scale_m must be finite and positive", "turbulence.length_scale_m".clone(), "give length scale in metres"))
+                }
+                mut_turb = bloodcfd.case.Turbulence { intensity: t.intensity, length_scale_m: t.length_scale_m }
+            }
+        }
+    } else if has_turbulence {
+        return .Err(bloodcfd.case.val_error("validation_error", "turbulence configuration is only valid for rans_sa or rans_sst", "turbulence".clone(), "remove turbulence or select a RANS flow model"))
+    }
+    // acceptance
+    let acceptance = Vec.with_capacity<bloodcfd.case.Criterion>(4)
+    let analysis_text = bloodcfd.case.AnalysisKind.text(analysis)
+    if cj.acceptance is .Some(acs) {
+        for i in 0..acs.len() {
+            let ac = acs[i]
+            if !bloodcfd.registry.metric_allowed(analysis_text.clone(), ac.metric.clone()) {
+                return .Err(bloodcfd.case.val_error("validation_error", "metric '${ac.metric}' is not available for this analysis", "acceptance[${i}].metric".clone(), "see capabilities metrics"))
+            }
+            if ac.source.len() == 0 {
+                return .Err(bloodcfd.case.schema_error("acceptance criterion requires a non-empty source", "acceptance[${i}].source".clone(), "name the requirement basis"))
+            }
+            if ac.op == "le" || ac.op == "ge" {
+                let lim = match ac.limit {
+                    .Some(x) => x,
+                    .None => return .Err(bloodcfd.case.schema_error("acceptance op '${ac.op}' requires limit", "acceptance[${i}].limit".clone(), "give limit")),
+                }
+                if !lim.is_finite() { return .Err(bloodcfd.case.val_error("validation_error", "acceptance limit must be finite", "acceptance[${i}].limit".clone(), "give a finite number")) }
+                if ac.low is .Some(_) || ac.high is .Some(_) {
+                    return .Err(bloodcfd.case.val_error("validation_error", "le/ge acceptance criterion must not set low or high", "acceptance[${i}]".clone(), "remove low and high"))
+                }
+                let op = if ac.op == "le" { bloodcfd.case.CritOp.Le } else { bloodcfd.case.CritOp.Ge }
+                // avoid unused warning
+                let _op2 = bloodcfd.case.CritOpCopy.Le
+                acceptance.push(bloodcfd.case.Criterion { metric: ac.metric, op, limit: lim, low: 0.0_f64, high: 0.0_f64, source: ac.source })
+            } else if ac.op == "between" {
+                let lo = match ac.low { .Some(x) => x, .None => return .Err(bloodcfd.case.schema_error("between requires low", "acceptance[${i}].low".clone(), "give low bound")) }
+                let hi = match ac.high { .Some(x) => x, .None => return .Err(bloodcfd.case.schema_error("between requires high", "acceptance[${i}].high".clone(), "give high bound")) }
+                if !lo.is_finite() || !hi.is_finite() || hi < lo {
+                    return .Err(bloodcfd.case.val_error("validation_error", "between bounds must be finite with low <= high", "acceptance[${i}]".clone(), "fix low and high"))
+                }
+                if ac.limit is .Some(_) {
+                    return .Err(bloodcfd.case.val_error("validation_error", "between acceptance criterion must not set limit", "acceptance[${i}].limit".clone(), "remove limit"))
+                }
+                acceptance.push(bloodcfd.case.Criterion { metric: ac.metric, op: .Between, limit: 0.0_f64, low: lo, high: hi, source: ac.source })
+            } else {
+                return .Err(bloodcfd.case.schema_error("acceptance op must be le, ge or between", "acceptance[${i}].op".clone(), "use le, ge or between"))
+            }
+        }
+    }
+    // tolerances
+    let tolerances = Vec.with_capacity<bloodcfd.case.Tolerance>(4)
+    if cj.tolerances is .Some(tmap) {
+        for k in tmap.keys_view() {
+            let check_name = k.clone()
+            let lim = tmap.lookup(check_name.clone()) ?? 0.0_f64
+            if !bloodcfd.registry.check_overridable(analysis_text.clone(), check_name.clone()) {
+                return .Err(bloodcfd.case.val_error("validation_error", "tolerance key '${check_name}' is not an overridable check for this analysis", "tolerances.${check_name}".clone(), "see capabilities checks and overridable limits"))
+            }
+            let dflt = bloodcfd.registry.check_default(check_name.clone())
+            if !lim.is_finite() || !(lim > 0.0_f64) {
+                return .Err(bloodcfd.case.val_error("validation_error", "tolerance limit must be positive and finite", "tolerances.${check_name}".clone(), "give a positive tightening limit"))
+            }
+            if lim > dflt {
+                return .Err(bloodcfd.case.val_error("validation_error", "tolerance for '${check_name}' is looser than the solver-owned limit ${dflt}", "tolerances.${check_name}".clone(), "cases may only tighten thresholds"))
+            }
+            tolerances.push(bloodcfd.case.Tolerance { check: check_name, limit: lim })
+        }
+        tolerances = sort_tolerances(mut tolerances)
+    }
+    // outputs
+    let mut_out_vtu = true
+    let mut_out_report = true
+    let mut_out_plots = true
+    if cj.outputs is .Some(o) {
+        if o.display_units is .Some(du) {
+            if du != "si" { return .Err(bad_units("outputs.display_units must be si in this release", "outputs.display_units".clone())) }
+        }
+        mut_out_vtu = o.vtu ?? true
+        mut_out_report = o.report ?? true
+        mut_out_plots = o.plots ?? true
+    }
+    // resources
+    let mut_profile = "balanced".clone()
+    let mut_threads = bloodcfd.registry.DEFAULT_THREADS
+    let mut_memory = bloodcfd.registry.DEFAULT_MEMORY_MB
+    let mut_timeout = bloodcfd.registry.DEFAULT_TIMEOUT_S
+    let mut_threads_declared = false
+    if cj.resources is .Some(r) {
+        if r.profile is .Some(p) {
+            if p != "balanced" {
+                return .Err(bloodcfd.case.val_error("not_supported", "resource profile '${p}' is not supported", "resources.profile".clone(), "use balanced"))
+            }
+            mut_profile = p
+        }
+        if r.threads is .Some(th) {
+            if th < 1 || th > 4096 { return .Err(bloodcfd.case.val_error("validation_error", "threads must be 1 to 4096", "resources.threads".clone(), "use a positive thread count")) }
+            mut_threads = th
+            mut_threads_declared = true
+        }
+        if r.memory_mb is .Some(mm) {
+            if mm < 64 { return .Err(bloodcfd.case.val_error("validation_error", "memory_mb must be at least 64", "resources.memory_mb".clone(), "raise memory_mb")) }
+            mut_memory = mm
+        }
+        if r.timeout_s is .Some(ts) {
+            if ts < 1 { return .Err(bloodcfd.case.val_error("validation_error", "timeout_s must be positive", "resources.timeout_s".clone(), "raise timeout_s")) }
+            mut_timeout = ts
+        }
+    }
+    // closed-domain pressure datum caveat
+    let base_caveats = Vec.with_capacity<str>(2)
+    let mut_has_outlet = false
+    for i in 0..flow_bcs.len() { if flow_bcs[i].kind is .PressureOutlet { mut_has_outlet = true } }
+    if !mut_has_outlet {
+        base_caveats.push("pressure_datum_cell_0".clone())
+        mut_assumptions.push("pressure datum fixed at fluid cell 0 (closed domain)".clone())
+    }
+    // heat_generation only for steady_cht check when Some empty? already.
+    let audit = Vec.new<bloodcfd.case.AuditEntry>()
+    let c = bloodcfd.case.Case {
+        name: cj.name,
+        units: .Si,
+        units_declared,
+        analysis,
+        flow,
+        convection,
+        grid: bloodcfd.case.GridSpec {
+            dimension: dim, nx, ny, nz,
+            bx0, bx1, by0, by1, bz0, bz1,
+            gx, gy, gz,
+            regions,
+        },
+        fluid,
+        materials,
+        interfaces,
+        flow_bcs,
+        thermal_bcs,
+        heat_generation,
+        has_turbulence,
+        turbulence: mut_turb,
+        acceptance,
+        tolerances,
+        outputs: bloodcfd.case.Outputs { vtu: mut_out_vtu, report: mut_out_report, plots: mut_out_plots },
+        resources: bloodcfd.case.Resources { profile: mut_profile, threads: mut_threads, memory_mb: mut_memory, timeout_s: mut_timeout, threads_declared: mut_threads_declared },
+        audit,
+        assumptions: mut_assumptions,
+        confirmations,
+        base_caveats,
+    }
+    .Ok(c)
+}
+
+fn find_region(regions: Vec<bloodcfd.case.Region>, id: str) -> bool {
+    for i in 0..regions.len() {
+        if regions[i].id == id { return true }
+    }
+    false
+}

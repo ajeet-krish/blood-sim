@@ -1,0 +1,263 @@
+namespace bloodcfd.registry
+
+// Single source of truth for capability declarations and solver-owned defaults.
+
+@derive(std.Json, Show)
+pub struct AnalysisCap {
+    pub id: str
+    pub maturity: str
+    pub callable: bool
+    pub flow_models: Vec<str>
+    pub checks: Vec<str>
+    pub metrics: Vec<str>
+    pub vv_pack: str
+}
+
+@derive(std.Json, Show)
+pub struct CheckDef {
+    pub id: str
+    pub comparison: str
+    pub default_limit: f64
+    pub unit: str
+    pub overridable: bool
+    pub analyses: Vec<str>
+}
+
+@derive(std.Json, Show)
+pub struct MetricDef {
+    pub id: str
+    pub unit: str
+    pub analyses: Vec<str>
+}
+
+pub const PRODUCT: str = "bloodcfd"
+pub const VERSION: str = "0.1.0"
+pub const CONTRACT: str = "bloodcfd-contract-v2"
+pub const CASE_SCHEMA: str = "bloodcfd.case.v2"
+pub const GRID_SCHEMA: str = "bloodcfd.grid.v1"
+pub const RESULT_SCHEMA: str = "bloodcfd.result.v2"
+pub const PLAN_SCHEMA: str = "bloodcfd.plan.v2"
+pub const SIGNOFF_SCHEMA: str = "bloodcfd.signoff.v2"
+pub const ERROR_SCHEMA: str = "bloodcfd.error.v2"
+pub const VV_MANIFEST_SCHEMA: str = "bloodcfd.vv-manifest.v2"
+pub const FAILURE_SCHEMA: str = "bloodcfd.failure.v2"
+pub const EXCHANGE_CONTRACT: str = "fsi-cht-exchange-v1"
+
+pub const DEFAULT_THREADS: u64 = 4
+pub const DEFAULT_MEMORY_MB: u64 = 4096
+pub const DEFAULT_TIMEOUT_S: u64 = 600
+pub const DEFAULT_MAX_OUTER_ITER: u64 = 3000
+pub const DEFAULT_MAX_LINEAR_ITER: u64 = 4000
+pub const DEFAULT_ALPHA_U: f64 = 0.7_f64
+pub const DEFAULT_ALPHA_P: f64 = 0.3_f64
+pub const DEFAULT_ALPHA_TURB: f64 = 0.5_f64
+pub const PRANDTL_TURBULENT: f64 = 0.85_f64
+
+pub const SOLVER_POLICY: str = "pure_blood|fvm-simple-rhie-chow|upwind-or-deferred-second-order|bicgstab-ilu0-jacobi|pcg-ic0-jacobi|single_thread"
+
+pub fn flow_models() -> Vec<str> {
+    let v = Vec.with_capacity<str>(3)
+    v.push("laminar".clone()); v.push("rans_sa".clone()); v.push("rans_sst".clone())
+    v
+}
+
+pub fn flow_checks() -> Vec<str> {
+    let v = Vec.with_capacity<str>(9)
+    v.push("grid_validity".clone())
+    v.push("boundary_resolution".clone())
+    v.push("region_assignment".clone())
+    v.push("finite_values".clone())
+    v.push("linear_residual".clone())
+    v.push("solver_convergence".clone())
+    v.push("mass_balance".clone())
+    v.push("velocity_sanity".clone())
+    v.push("turbulence_sanity".clone())
+    v
+}
+
+pub fn cht_checks() -> Vec<str> {
+    let v = Vec.with_capacity<str>(11)
+    v.push("grid_validity".clone())
+    v.push("boundary_resolution".clone())
+    v.push("region_assignment".clone())
+    v.push("finite_values".clone())
+    v.push("linear_residual".clone())
+    v.push("solver_convergence".clone())
+    v.push("mass_balance".clone())
+    v.push("velocity_sanity".clone())
+    v.push("turbulence_sanity".clone())
+    v.push("energy_balance".clone())
+    v.push("temperature_sanity".clone())
+    v
+}
+
+pub fn flow_metrics() -> Vec<str> {
+    let v = Vec.with_capacity<str>(12)
+    v.push("max_velocity_m_s".clone())
+    v.push("mass_flow_in_kg_s".clone())
+    v.push("mass_flow_out_kg_s".clone())
+    v.push("mass_balance_rel".clone())
+    v.push("pressure_drop_pa".clone())
+    v.push("max_pressure_pa".clone())
+    v.push("min_pressure_pa".clone())
+    v.push("max_wall_shear_pa".clone())
+    v.push("final_residual".clone())
+    v.push("max_eddy_viscosity_ratio".clone())
+    v.push("max_y_plus".clone())
+    v.push("max_turbulence_production".clone())
+    v
+}
+
+pub fn cht_metrics() -> Vec<str> {
+    let v = Vec.with_capacity<str>(20)
+    v.push("max_velocity_m_s".clone())
+    v.push("mass_flow_in_kg_s".clone())
+    v.push("mass_flow_out_kg_s".clone())
+    v.push("mass_balance_rel".clone())
+    v.push("pressure_drop_pa".clone())
+    v.push("max_pressure_pa".clone())
+    v.push("min_pressure_pa".clone())
+    v.push("max_wall_shear_pa".clone())
+    v.push("final_residual".clone())
+    v.push("max_eddy_viscosity_ratio".clone())
+    v.push("max_y_plus".clone())
+    v.push("max_turbulence_production".clone())
+    v.push("min_temperature_k".clone())
+    v.push("max_temperature_k".clone())
+    v.push("max_solid_temperature_k".clone())
+    v.push("max_fluid_temperature_k".clone())
+    v.push("total_heat_input_w".clone())
+    v.push("total_heat_output_w".clone())
+    v.push("energy_balance_rel".clone())
+    v.push("max_heat_flux_w_m2".clone())
+    v
+}
+
+pub fn analyses() -> Vec<AnalysisCap> {
+    let a = Vec.with_capacity<AnalysisCap>(2)
+    let fm = flow_models()
+    a.push(AnalysisCap {
+        id: "steady_flow".clone(), maturity: "stable".clone(), callable: true,
+        flow_models: fm.clone(), checks: flow_checks(), metrics: flow_metrics(),
+        vv_pack: "vv-cfd-laminar-flow-v2".clone(),
+    })
+    a.push(AnalysisCap {
+        id: "steady_cht".clone(), maturity: "stable".clone(), callable: true,
+        flow_models: fm, checks: cht_checks(), metrics: cht_metrics(),
+        vv_pack: "vv-cfd-cht-v2".clone(),
+    })
+    a
+}
+
+pub fn checks() -> Vec<CheckDef> {
+    let v = Vec.with_capacity<CheckDef>(11)
+    let both = Vec.with_capacity<str>(2)
+    both.push("steady_flow".clone()); both.push("steady_cht".clone())
+    let flow_only = Vec.with_capacity<str>(1)
+    flow_only.push("steady_flow".clone())
+    let cht_only = Vec.with_capacity<str>(1)
+    cht_only.push("steady_cht".clone())
+    v.push(CheckDef { id: "grid_validity".clone(), comparison: "ge".clone(), default_limit: 1.0e-12_f64, unit: "m".clone(), overridable: false, analyses: both.clone() })
+    v.push(CheckDef { id: "boundary_resolution".clone(), comparison: "eq_true".clone(), default_limit: 1.0_f64, unit: "flag".clone(), overridable: false, analyses: both.clone() })
+    v.push(CheckDef { id: "region_assignment".clone(), comparison: "eq_true".clone(), default_limit: 1.0_f64, unit: "flag".clone(), overridable: false, analyses: both.clone() })
+    v.push(CheckDef { id: "finite_values".clone(), comparison: "eq_true".clone(), default_limit: 1.0_f64, unit: "flag".clone(), overridable: false, analyses: both.clone() })
+    v.push(CheckDef { id: "linear_residual".clone(), comparison: "le".clone(), default_limit: 1.0e-8_f64, unit: "relative".clone(), overridable: true, analyses: both.clone() })
+    v.push(CheckDef { id: "solver_convergence".clone(), comparison: "le".clone(), default_limit: 1.0e-5_f64, unit: "relative".clone(), overridable: true, analyses: both.clone() })
+    v.push(CheckDef { id: "mass_balance".clone(), comparison: "le".clone(), default_limit: 0.01_f64, unit: "relative".clone(), overridable: true, analyses: both.clone() })
+    v.push(CheckDef { id: "velocity_sanity".clone(), comparison: "eq_true".clone(), default_limit: 1.0_f64, unit: "flag".clone(), overridable: false, analyses: both.clone() })
+    v.push(CheckDef { id: "turbulence_sanity".clone(), comparison: "eq_true".clone(), default_limit: 1.0_f64, unit: "flag".clone(), overridable: false, analyses: both })
+    v.push(CheckDef { id: "energy_balance".clone(), comparison: "le".clone(), default_limit: 0.01_f64, unit: "relative".clone(), overridable: true, analyses: cht_only.clone() })
+    v.push(CheckDef { id: "temperature_sanity".clone(), comparison: "eq_true".clone(), default_limit: 1.0_f64, unit: "flag".clone(), overridable: false, analyses: cht_only })
+    let _ = flow_only
+    v
+}
+
+pub fn metrics() -> Vec<MetricDef> {
+    let v = Vec.with_capacity<MetricDef>(20)
+    let both = Vec.with_capacity<str>(2)
+    both.push("steady_flow".clone()); both.push("steady_cht".clone())
+    let cht_only = Vec.with_capacity<str>(1)
+    cht_only.push("steady_cht".clone())
+    v.push(MetricDef { id: "max_velocity_m_s".clone(), unit: "m/s".clone(), analyses: both.clone() })
+    v.push(MetricDef { id: "mass_flow_in_kg_s".clone(), unit: "kg/s".clone(), analyses: both.clone() })
+    v.push(MetricDef { id: "mass_flow_out_kg_s".clone(), unit: "kg/s".clone(), analyses: both.clone() })
+    v.push(MetricDef { id: "mass_balance_rel".clone(), unit: "1".clone(), analyses: both.clone() })
+    v.push(MetricDef { id: "pressure_drop_pa".clone(), unit: "Pa".clone(), analyses: both.clone() })
+    v.push(MetricDef { id: "max_pressure_pa".clone(), unit: "Pa".clone(), analyses: both.clone() })
+    v.push(MetricDef { id: "min_pressure_pa".clone(), unit: "Pa".clone(), analyses: both.clone() })
+    v.push(MetricDef { id: "max_wall_shear_pa".clone(), unit: "Pa".clone(), analyses: both.clone() })
+    v.push(MetricDef { id: "final_residual".clone(), unit: "relative".clone(), analyses: both.clone() })
+    v.push(MetricDef { id: "max_eddy_viscosity_ratio".clone(), unit: "1".clone(), analyses: both.clone() })
+    v.push(MetricDef { id: "max_y_plus".clone(), unit: "1".clone(), analyses: both.clone() })
+    v.push(MetricDef { id: "max_turbulence_production".clone(), unit: "model".clone(), analyses: both })
+    v.push(MetricDef { id: "min_temperature_k".clone(), unit: "K".clone(), analyses: cht_only.clone() })
+    v.push(MetricDef { id: "max_temperature_k".clone(), unit: "K".clone(), analyses: cht_only.clone() })
+    v.push(MetricDef { id: "max_solid_temperature_k".clone(), unit: "K".clone(), analyses: cht_only.clone() })
+    v.push(MetricDef { id: "max_fluid_temperature_k".clone(), unit: "K".clone(), analyses: cht_only.clone() })
+    v.push(MetricDef { id: "total_heat_input_w".clone(), unit: "W".clone(), analyses: cht_only.clone() })
+    v.push(MetricDef { id: "total_heat_output_w".clone(), unit: "W".clone(), analyses: cht_only.clone() })
+    v.push(MetricDef { id: "energy_balance_rel".clone(), unit: "1".clone(), analyses: cht_only.clone() })
+    v.push(MetricDef { id: "max_heat_flux_w_m2".clone(), unit: "W/m2".clone(), analyses: cht_only })
+    v
+}
+
+pub fn check_default(id: str) -> f64 {
+    for i in 0..checks().len() {
+        let d = checks()[i]
+        if d.id == id { return d.default_limit }
+    }
+    -1.0_f64
+}
+
+pub fn check_overridable(analysis: str, id: str) -> bool {
+    for i in 0..checks().len() {
+        let d = checks()[i]
+        if d.id == id {
+            if !d.overridable { return false }
+            for k in 0..d.analyses.len() {
+                if d.analyses[k] == analysis { return true }
+            }
+            return false
+        }
+    }
+    false
+}
+
+pub fn metric_allowed(analysis: str, metric: str) -> bool {
+    for i in 0..metrics().len() {
+        let d = metrics()[i]
+        if d.id == metric {
+            for k in 0..d.analyses.len() {
+                if d.analyses[k] == analysis { return true }
+            }
+            return false
+        }
+    }
+    false
+}
+
+pub fn vv_pack_for(analysis: str, flow: str) -> str {
+    if analysis == "steady_cht" { return "vv-cfd-cht-v2".clone() }
+    if flow == "rans_sa" { return "vv-cfd-rans-sa-v2".clone() }
+    if flow == "rans_sst" { return "vv-cfd-rans-sst-v2".clone() }
+    "vv-cfd-laminar-flow-v2".clone()
+}
+
+pub fn limitations() -> Vec<str> {
+    let v = Vec.with_capacity<str>(16)
+    v.push("L-CFD-001: steady incompressible laminar and wall-function RANS only; no compressible, buoyancy, transient or multiphase flow".clone())
+    v.push("L-CFD-002: wall-function turbulence only; no low-Re integration, transition or LES".clone())
+    v.push("L-CFD-003: Cartesian and voxel grids with axis-aligned solid boxes only; no unstructured meshes or anvil import".clone())
+    v.push("L-CFD-004: isotropic constant fluid and solid properties; no temperature-dependent properties".clone())
+    v.push("L-CFD-005: no radiation boundary condition in this release".clone())
+    v.push("L-CFD-006: 2D cases are per 1 m depth; no axisymmetric formulation".clone())
+    v.push("L-CFD-007: single-threaded solver; --threads is recorded and hashed but does not parallelize".clone())
+    v.push("L-CFD-008: one-way exchange export only; no import from Crucible and no solid mechanics".clone())
+    v.push("L-CFD-009: deterministic hashes for same build and platform; no cross-platform bit identity claim".clone())
+    v.push("L-CFD-010: no experimental validation or certification claim".clone())
+    v.push("L-CFD-011: turbulence benchmark is zero-pressure-gradient flat plate with wall functions; complex separated flows are unverified".clone())
+    v.push("L-CFD-012: pressure datum fixed at fluid cell 0 for closed domains without pressure outlet".clone())
+    v.push("L-CFD-013: no restart or checkpoint resume; each run starts from a deterministic initial field".clone())
+    v.push("L-CFD-014: performance verified up to about 32 cubed 3D cells in the balanced profile; larger meshes may exceed budget".clone())
+    v
+}

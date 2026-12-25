@@ -259,6 +259,7 @@ fn shape_edge(kind: u64, s: f64, mut n: [f64; 3], mut dn: [f64; 3]) {
 // 3D solid stiffness for T10 (kind 10, nn 10) or H8 (kind 5, nn 8).
 // coords is padded to 30 entries (node*3 + comp). ke is filled with stride ndof = 3*nn.
 pub fn solid_stiffness(kind: u64, nn: u64, coords: [f64; 30], E: f64, nu: f64, mut ke: [f64; 900]) -> (bool, f64) {
+    if kind == 5 { return h8_stiffness_inc(coords, E, nu, mut ke) }
     let ndof = 3 * nn
     for i in 0..(ndof * ndof) { ke[i] = 0.0_f64 }
     let dmat = elastic_d3(E, nu)
@@ -508,6 +509,7 @@ pub fn plane_conductivity(kind: u64, nn: u64, coords: [f64; 16], kcond: f64, thi
 }
 
 pub fn solid_stress(kind: u64, nn: u64, coords: [f64; 30], E: f64, nu: f64, u: [f64; 30]) -> Stress3D {
+    if kind == 5 { return h8_stress_inc(coords, E, nu, u) }
     let dmat = elastic_d3(E, nu)
     let gp: [f64; 24] = [0.0_f64; 24]
     let gw: [f64; 8] = [0.0_f64; 8]
@@ -994,4 +996,314 @@ test "test_t10_distorted_constant_strain" {
     assert (s.sxx - exp_xx).abs() / exp_xx < 1.0e-9_f64
     assert (s.syy - exp_yy).abs() / exp_yy < 1.0e-9_f64
     assert (s.szz - exp_zz).abs() / exp_zz < 1.0e-9_f64
+}
+
+
+// H8 with Taylor-Beresford-Wilson incompatible modes condensed at element level.
+fn h8_center_inv(coords: [f64; 30]) -> (bool, [f64; 9]) {
+    let xs: [f64; 8] = [-1.0_f64, 1.0, 1.0, -1.0, -1.0, 1.0, 1.0, -1.0]
+    let es: [f64; 8] = [-1.0_f64, -1.0, 1.0, 1.0, -1.0, -1.0, 1.0, 1.0]
+    let zs: [f64; 8] = [-1.0_f64, -1.0, -1.0, -1.0, 1.0, 1.0, 1.0, 1.0]
+    let j: [f64; 9] = [0.0_f64; 9]
+    for i in 0..8u64 {
+        let g = i * 3
+        let dxi = xs[i] * 0.125_f64
+        let deta = es[i] * 0.125_f64
+        let dzeta = zs[i] * 0.125_f64
+        j[0] += dxi * coords[g]; j[1] += dxi * coords[g + 1]; j[2] += dxi * coords[g + 2]
+        j[3] += deta * coords[g]; j[4] += deta * coords[g + 1]; j[5] += deta * coords[g + 2]
+        j[6] += dzeta * coords[g]; j[7] += dzeta * coords[g + 1]; j[8] += dzeta * coords[g + 2]
+    }
+    let det = det3(j)
+    if det <= 1.0e-20_f64 || !det.is_finite() { return (false, [0.0_f64; 9]) }
+    (true, inv3(j, det))
+}
+
+fn h8_alpha_b(invc: [f64; 9], xi: f64, eta: f64, zeta: f64) -> [f64; 18] {
+    let b: [f64; 18] = [0.0_f64; 18]
+    let s1 = -2.0_f64 * xi
+    let s2 = -2.0_f64 * eta
+    let s3 = -2.0_f64 * zeta
+    let g1x = invc[0] * s1; let g1y = invc[3] * s1; let g1z = invc[6] * s1
+    let g2x = invc[1] * s2; let g2y = invc[4] * s2; let g2z = invc[7] * s2
+    let g3x = invc[2] * s3; let g3y = invc[5] * s3; let g3z = invc[8] * s3
+    b[0] = g1x; b[4] = g1z; b[5] = g1y
+    b[7] = g2y; b[9] = g2z; b[11] = g2x
+    b[14] = g3z; b[15] = g3y; b[16] = g3x
+    b
+}
+
+fn h8_stiffness_inc(coords: [f64; 30], E: f64, nu: f64, mut ke: [f64; 900]) -> (bool, f64) {
+    let ndof: u64 = 24
+    for i in 0..(ndof * ndof) { ke[i] = 0.0_f64 }
+    let dmat = elastic_d3(E, nu)
+    let ok = true
+    let min_det = 1.0e30_f64
+    let (cok, invc) = h8_center_inv(coords)
+    if !cok { ok = false }
+    let gp: [f64; 24] = [0.0_f64; 24]
+    let gw: [f64; 8] = [0.0_f64; 8]
+    let g0 = 0.5773502691896257_f64
+    let p2: [f64; 2] = [-g0, g0]
+    let mk: u64 = 0
+    for i in 0..2u64 {
+        for j in 0..2u64 {
+            for k in 0..2u64 {
+                gp[mk * 3] = p2[i]; gp[mk * 3 + 1] = p2[j]; gp[mk * 3 + 2] = p2[k]
+                gw[mk] = 1.0
+                mk += 1
+            }
+        }
+    }
+    let n: [f64; 10] = [0.0_f64; 10]
+    let dn: [f64; 30] = [0.0_f64; 30]
+    let dndx: [f64; 10] = [0.0_f64; 10]
+    let dndy: [f64; 10] = [0.0_f64; 10]
+    let dndz: [f64; 10] = [0.0_f64; 10]
+    let bcol: [f64; 144] = [0.0_f64; 144]
+    let dbcol: [f64; 144] = [0.0_f64; 144]
+    let kua: [f64; 72] = [0.0_f64; 72]
+    let kaa: [f64; 9] = [0.0_f64; 9]
+    for g in 0..8u64 {
+        let xi = gp[g * 3]; let eta = gp[g * 3 + 1]; let zeta = gp[g * 3 + 2]
+        shape_solid(5, xi, eta, zeta, mut n, mut dn)
+        let j: [f64; 9] = [0.0_f64; 9]
+        for i in 0..8u64 {
+            let gi = i * 3
+            j[0] += dn[gi] * coords[gi]; j[1] += dn[gi] * coords[gi + 1]; j[2] += dn[gi] * coords[gi + 2]
+            j[3] += dn[gi + 1] * coords[gi]; j[4] += dn[gi + 1] * coords[gi + 1]; j[5] += dn[gi + 1] * coords[gi + 2]
+            j[6] += dn[gi + 2] * coords[gi]; j[7] += dn[gi + 2] * coords[gi + 1]; j[8] += dn[gi + 2] * coords[gi + 2]
+        }
+        let det = det3(j)
+        if det <= 1.0e-20_f64 || !det.is_finite() { ok = false }
+        if det < min_det { min_det = det }
+        let inv = inv3(j, det)
+        for i in 0..8u64 {
+            let gi = i * 3
+            dndx[i] = inv[0] * dn[gi] + inv[1] * dn[gi + 1] + inv[2] * dn[gi + 2]
+            dndy[i] = inv[3] * dn[gi] + inv[4] * dn[gi + 1] + inv[5] * dn[gi + 2]
+            dndz[i] = inv[6] * dn[gi] + inv[7] * dn[gi + 1] + inv[8] * dn[gi + 2]
+        }
+        for i in 0..144u64 { bcol[i] = 0.0_f64; dbcol[i] = 0.0_f64 }
+        for i in 0..8u64 {
+            let gx = dndx[i]; let gy = dndy[i]; let gz = dndz[i]
+            let b = i * 18
+            bcol[b] = gx; bcol[b + 4] = gz; bcol[b + 5] = gy
+            bcol[b + 7] = gy; bcol[b + 9] = gz; bcol[b + 11] = gx
+            bcol[b + 14] = gz; bcol[b + 15] = gy; bcol[b + 16] = gx
+        }
+        for a in 0..ndof {
+            for k in 0..6u64 {
+                let sv = dmat[k * 6] * bcol[a * 6] + dmat[k * 6 + 1] * bcol[a * 6 + 1] + dmat[k * 6 + 2] * bcol[a * 6 + 2]
+                    + dmat[k * 6 + 3] * bcol[a * 6 + 3] + dmat[k * 6 + 4] * bcol[a * 6 + 4] + dmat[k * 6 + 5] * bcol[a * 6 + 5]
+                dbcol[a * 6 + k] = sv
+            }
+        }
+        let wdet = gw[g] * det
+        for a in 0..ndof {
+            for b in 0..ndof {
+                let sv = bcol[a * 6] * dbcol[b * 6] + bcol[a * 6 + 1] * dbcol[b * 6 + 1] + bcol[a * 6 + 2] * dbcol[b * 6 + 2]
+                    + bcol[a * 6 + 3] * dbcol[b * 6 + 3] + bcol[a * 6 + 4] * dbcol[b * 6 + 4] + bcol[a * 6 + 5] * dbcol[b * 6 + 5]
+                ke[a * ndof + b] += wdet * sv
+            }
+        }
+        let balpha = h8_alpha_b(invc, xi, eta, zeta)
+        let dbalpha: [f64; 18] = [0.0_f64; 18]
+        for a in 0..3u64 {
+            for k in 0..6u64 {
+                let sv = dmat[k * 6] * balpha[a * 6] + dmat[k * 6 + 1] * balpha[a * 6 + 1] + dmat[k * 6 + 2] * balpha[a * 6 + 2]
+                    + dmat[k * 6 + 3] * balpha[a * 6 + 3] + dmat[k * 6 + 4] * balpha[a * 6 + 4] + dmat[k * 6 + 5] * balpha[a * 6 + 5]
+                dbalpha[a * 6 + k] = sv
+            }
+        }
+        for a in 0..3u64 {
+            for b in 0..3u64 {
+                let sv = balpha[a * 6] * dbalpha[b * 6] + balpha[a * 6 + 1] * dbalpha[b * 6 + 1] + balpha[a * 6 + 2] * dbalpha[b * 6 + 2]
+                    + balpha[a * 6 + 3] * dbalpha[b * 6 + 3] + balpha[a * 6 + 4] * dbalpha[b * 6 + 4] + balpha[a * 6 + 5] * dbalpha[b * 6 + 5]
+                kaa[a * 3 + b] += wdet * sv
+            }
+        }
+        for i in 0..ndof {
+            for a in 0..3u64 {
+                let sv = bcol[i * 6] * dbalpha[a * 6] + bcol[i * 6 + 1] * dbalpha[a * 6 + 1] + bcol[i * 6 + 2] * dbalpha[a * 6 + 2]
+                    + bcol[i * 6 + 3] * dbalpha[a * 6 + 3] + bcol[i * 6 + 4] * dbalpha[a * 6 + 4] + bcol[i * 6 + 5] * dbalpha[a * 6 + 5]
+                kua[i * 3 + a] += wdet * sv
+            }
+        }
+    }
+    let deta = det3(kaa)
+    if deta.abs() <= 1.0e-30_f64 || !deta.is_finite() {
+        ok = false
+    } else {
+        let kai = inv3(kaa, deta)
+        let tmp: [f64; 72] = [0.0_f64; 72]
+        for i in 0..ndof {
+            for b in 0..3u64 {
+                let sv = kua[i * 3] * kai[b] + kua[i * 3 + 1] * kai[3 + b] + kua[i * 3 + 2] * kai[6 + b]
+                tmp[i * 3 + b] = sv
+            }
+        }
+        for i in 0..ndof {
+            for j in 0..ndof {
+                let sv = tmp[i * 3] * kua[j * 3] + tmp[i * 3 + 1] * kua[j * 3 + 1] + tmp[i * 3 + 2] * kua[j * 3 + 2]
+                ke[i * ndof + j] -= sv
+            }
+        }
+    }
+    (ok, min_det)
+}
+
+fn h8_stress_inc(coords: [f64; 30], E: f64, nu: f64, u: [f64; 30]) -> Stress3D {
+    let dmat = elastic_d3(E, nu)
+    let (cok, invc) = h8_center_inv(coords)
+    let ok = cok
+    let min_det = 1.0e30_f64
+    let gp: [f64; 24] = [0.0_f64; 24]
+    let g0 = 0.5773502691896257_f64
+    let p2: [f64; 2] = [-g0, g0]
+    let mk: u64 = 0
+    for i in 0..2u64 {
+        for j in 0..2u64 {
+            for k in 0..2u64 {
+                gp[mk * 3] = p2[i]; gp[mk * 3 + 1] = p2[j]; gp[mk * 3 + 2] = p2[k]
+                mk += 1
+            }
+        }
+    }
+    let n: [f64; 10] = [0.0_f64; 10]
+    let dn: [f64; 30] = [0.0_f64; 30]
+    let dndx: [f64; 10] = [0.0_f64; 10]
+    let dndy: [f64; 10] = [0.0_f64; 10]
+    let dndz: [f64; 10] = [0.0_f64; 10]
+    let kaa: [f64; 9] = [0.0_f64; 9]
+    let gvec: [f64; 3] = [0.0_f64; 3]
+    // pass 1: Kaa and load vector for internal modes
+    for g in 0..8u64 {
+        let xi = gp[g * 3]; let eta = gp[g * 3 + 1]; let zeta = gp[g * 3 + 2]
+        shape_solid(5, xi, eta, zeta, mut n, mut dn)
+        let j: [f64; 9] = [0.0_f64; 9]
+        for i in 0..8u64 {
+            let gi = i * 3
+            j[0] += dn[gi] * coords[gi]; j[1] += dn[gi] * coords[gi + 1]; j[2] += dn[gi] * coords[gi + 2]
+            j[3] += dn[gi + 1] * coords[gi]; j[4] += dn[gi + 1] * coords[gi + 1]; j[5] += dn[gi + 1] * coords[gi + 2]
+            j[6] += dn[gi + 2] * coords[gi]; j[7] += dn[gi + 2] * coords[gi + 1]; j[8] += dn[gi + 2] * coords[gi + 2]
+        }
+        let det = det3(j)
+        if det <= 1.0e-20_f64 || !det.is_finite() { ok = false; continue }
+        if det < min_det { min_det = det }
+        let inv = inv3(j, det)
+        for i in 0..8u64 {
+            let gi = i * 3
+            dndx[i] = inv[0] * dn[gi] + inv[1] * dn[gi + 1] + inv[2] * dn[gi + 2]
+            dndy[i] = inv[3] * dn[gi] + inv[4] * dn[gi + 1] + inv[5] * dn[gi + 2]
+            dndz[i] = inv[6] * dn[gi] + inv[7] * dn[gi + 1] + inv[8] * dn[gi + 2]
+        }
+        let e0 = 0.0_f64; let e1 = 0.0_f64; let e2 = 0.0_f64
+        let e3 = 0.0_f64; let e4 = 0.0_f64; let e5 = 0.0_f64
+        for i in 0..8u64 {
+            let ux = u[i * 3]; let uy = u[i * 3 + 1]; let uz = u[i * 3 + 2]
+            let gx = dndx[i]; let gy = dndy[i]; let gz = dndz[i]
+            e0 += gx * ux; e1 += gy * uy; e2 += gz * uz
+            e3 += gy * uz + gz * uy
+            e4 += gx * uz + gz * ux
+            e5 += gx * uy + gy * ux
+        }
+        let eps: [f64; 6] = [e0, e1, e2, e3, e4, e5]
+        let s: [f64; 6] = [0.0_f64; 6]
+        for k in 0..6u64 {
+            let sv = dmat[k * 6] * eps[0] + dmat[k * 6 + 1] * eps[1] + dmat[k * 6 + 2] * eps[2]
+                + dmat[k * 6 + 3] * eps[3] + dmat[k * 6 + 4] * eps[4] + dmat[k * 6 + 5] * eps[5]
+            s[k] = sv
+        }
+        let balpha = h8_alpha_b(invc, xi, eta, zeta)
+        let dbalpha: [f64; 18] = [0.0_f64; 18]
+        for a in 0..3u64 {
+            for k in 0..6u64 {
+                let sv = dmat[k * 6] * balpha[a * 6] + dmat[k * 6 + 1] * balpha[a * 6 + 1] + dmat[k * 6 + 2] * balpha[a * 6 + 2]
+                    + dmat[k * 6 + 3] * balpha[a * 6 + 3] + dmat[k * 6 + 4] * balpha[a * 6 + 4] + dmat[k * 6 + 5] * balpha[a * 6 + 5]
+                dbalpha[a * 6 + k] = sv
+            }
+        }
+        let wdet = det
+        for a in 0..3u64 {
+            let gv = balpha[a * 6] * s[0] + balpha[a * 6 + 1] * s[1] + balpha[a * 6 + 2] * s[2]
+                + balpha[a * 6 + 3] * s[3] + balpha[a * 6 + 4] * s[4] + balpha[a * 6 + 5] * s[5]
+            gvec[a] += wdet * gv
+            for b in 0..3u64 {
+                let sv = balpha[a * 6] * dbalpha[b * 6] + balpha[a * 6 + 1] * dbalpha[b * 6 + 1] + balpha[a * 6 + 2] * dbalpha[b * 6 + 2]
+                    + balpha[a * 6 + 3] * dbalpha[b * 6 + 3] + balpha[a * 6 + 4] * dbalpha[b * 6 + 4] + balpha[a * 6 + 5] * dbalpha[b * 6 + 5]
+                kaa[a * 3 + b] += wdet * sv
+            }
+        }
+    }
+    let alpha: [f64; 3] = [0.0_f64; 3]
+    let deta = det3(kaa)
+    if deta.abs() <= 1.0e-30_f64 || !deta.is_finite() || !cok {
+        ok = false
+    } else {
+        let kai = inv3(kaa, deta)
+        alpha[0] = -(kai[0] * gvec[0] + kai[1] * gvec[1] + kai[2] * gvec[2])
+        alpha[1] = -(kai[3] * gvec[0] + kai[4] * gvec[1] + kai[5] * gvec[2])
+        alpha[2] = -(kai[6] * gvec[0] + kai[7] * gvec[1] + kai[8] * gvec[2])
+    }
+    let s0 = 0.0_f64; let s1 = 0.0_f64; let s2 = 0.0_f64
+    let s3 = 0.0_f64; let s4 = 0.0_f64; let s5 = 0.0_f64
+    let wsum = 0.0_f64
+    let vmax = 0.0_f64
+    for g in 0..8u64 {
+        let xi = gp[g * 3]; let eta = gp[g * 3 + 1]; let zeta = gp[g * 3 + 2]
+        shape_solid(5, xi, eta, zeta, mut n, mut dn)
+        let j: [f64; 9] = [0.0_f64; 9]
+        for i in 0..8u64 {
+            let gi = i * 3
+            j[0] += dn[gi] * coords[gi]; j[1] += dn[gi] * coords[gi + 1]; j[2] += dn[gi] * coords[gi + 2]
+            j[3] += dn[gi + 1] * coords[gi]; j[4] += dn[gi + 1] * coords[gi + 1]; j[5] += dn[gi + 1] * coords[gi + 2]
+            j[6] += dn[gi + 2] * coords[gi]; j[7] += dn[gi + 2] * coords[gi + 1]; j[8] += dn[gi + 2] * coords[gi + 2]
+        }
+        let det = det3(j)
+        if det <= 1.0e-20_f64 || !det.is_finite() { ok = false; continue }
+        let inv = inv3(j, det)
+        for i in 0..8u64 {
+            let gi = i * 3
+            dndx[i] = inv[0] * dn[gi] + inv[1] * dn[gi + 1] + inv[2] * dn[gi + 2]
+            dndy[i] = inv[3] * dn[gi] + inv[4] * dn[gi + 1] + inv[5] * dn[gi + 2]
+            dndz[i] = inv[6] * dn[gi] + inv[7] * dn[gi + 1] + inv[8] * dn[gi + 2]
+        }
+        let e0 = 0.0_f64; let e1 = 0.0_f64; let e2 = 0.0_f64
+        let e3 = 0.0_f64; let e4 = 0.0_f64; let e5 = 0.0_f64
+        for i in 0..8u64 {
+            let ux = u[i * 3]; let uy = u[i * 3 + 1]; let uz = u[i * 3 + 2]
+            let gx = dndx[i]; let gy = dndy[i]; let gz = dndz[i]
+            e0 += gx * ux; e1 += gy * uy; e2 += gz * uz
+            e3 += gy * uz + gz * uy
+            e4 += gx * uz + gz * ux
+            e5 += gx * uy + gy * ux
+        }
+        let balpha = h8_alpha_b(invc, xi, eta, zeta)
+        let eps: [f64; 6] = [
+            e0 + balpha[0] * alpha[0] + balpha[6] * alpha[1] + balpha[12] * alpha[2],
+            e1 + balpha[1] * alpha[0] + balpha[7] * alpha[1] + balpha[13] * alpha[2],
+            e2 + balpha[2] * alpha[0] + balpha[8] * alpha[1] + balpha[14] * alpha[2],
+            e3 + balpha[3] * alpha[0] + balpha[9] * alpha[1] + balpha[15] * alpha[2],
+            e4 + balpha[4] * alpha[0] + balpha[10] * alpha[1] + balpha[16] * alpha[2],
+            e5 + balpha[5] * alpha[0] + balpha[11] * alpha[1] + balpha[17] * alpha[2],
+        ]
+        let s: [f64; 6] = [0.0_f64; 6]
+        for k in 0..6u64 {
+            let sv = dmat[k * 6] * eps[0] + dmat[k * 6 + 1] * eps[1] + dmat[k * 6 + 2] * eps[2]
+                + dmat[k * 6 + 3] * eps[3] + dmat[k * 6 + 4] * eps[4] + dmat[k * 6 + 5] * eps[5]
+            s[k] = sv
+        }
+        let vm = (0.5_f64 * ((s[0] - s[1]) * (s[0] - s[1]) + (s[1] - s[2]) * (s[1] - s[2]) + (s[2] - s[0]) * (s[2] - s[0]))
+            + 3.0_f64 * (s[3] * s[3] + s[4] * s[4] + s[5] * s[5])).max(0.0_f64).sqrt()
+        if vm > vmax { vmax = vm }
+        s0 += s[0]; s1 += s[1]; s2 += s[2]; s3 += s[3]; s4 += s[4]; s5 += s[5]
+        wsum += 1.0
+    }
+    let invw = if wsum > 0.0 { 1.0_f64 / wsum } else { 0.0_f64 }
+    let xx = s0 * invw; let yy = s1 * invw; let zz = s2 * invw
+    let xy = s3 * invw; let yz = s4 * invw; let xz = s5 * invw
+    let vm = (0.5_f64 * ((xx - yy) * (xx - yy) + (yy - zz) * (yy - zz) + (zz - xx) * (zz - xx))
+        + 3.0_f64 * (xy * xy + yz * yz + xz * xz)).max(0.0_f64).sqrt()
+    Stress3D { sxx: xx, syy: yy, szz: zz, sxy: xy, syz: yz, sxz: xz, vm, vm_max: vmax, ok }
 }

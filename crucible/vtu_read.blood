@@ -1,0 +1,149 @@
+namespace crucible.vtu_read
+
+pub struct PlotData {
+    pub n_x: Vec<f64>
+    pub n_y: Vec<f64>
+    pub n_val: Vec<f64>
+    pub e_x: Vec<f64>
+    pub e_y: Vec<f64>
+    pub e_val: Vec<f64>
+}
+
+fn find_from(s: str, needle: str, from: u64) -> Option<u64> {
+    let r = try { s.find_from(needle, from)? } catch { std.NotFound { .. } => return .None }
+    .Some(r)
+}
+
+fn parse_numbers(block: str) -> Vec<f64> {
+    let out = Vec.new<f64>()
+    for line in block.lines() {
+        let parts = line.split(" ")
+        for tok in move parts {
+            let t = tok.trim()
+            if t.len() > 0 {
+                let v = try { std.num.parse_f64(t)? } catch { std.Malformed { .. } => 0.0_f64 }
+                out.push(v)
+            }
+        }
+    }
+    out
+}
+
+// Extract the ascii numeric body of the first DataArray after `from` whose Name matches.
+fn array_after(s: str, from: u64, name: str) -> Option<Vec<f64>> {
+    let marker = "Name=\"${name}\""
+    match find_from(s, marker, from) {
+        .None => .None,
+        .Some(pos) => {
+            match find_from(s, ">", pos + marker.len()) {
+                .None => .None,
+                .Some(gt) => {
+                    match find_from(s, "</DataArray>", gt + 1) {
+                        .None => .None,
+                        .Some(end) => .Some(parse_numbers(s[gt + 1..end]))
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn points_data(s: str) -> Option<Vec<f64>> {
+    match find_from(s, "<Points>", 0) {
+        .None => .None,
+        .Some(p) => {
+            match find_from(s, ">", p + 8) {
+                .None => .None,
+                .Some(gt) => {
+                    match find_from(s, "</DataArray>", gt + 1) {
+                        .None => .None,
+                        .Some(end) => .Some(parse_numbers(s[gt + 1..end]))
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn cell_centroids(conn: Vec<f64>, offsets: Vec<f64>, types: Vec<f64>, pts: Vec<f64>, ncell: u64) -> (Vec<f64>, Vec<f64>) {
+    let xs = Vec.with_capacity<f64>(ncell)
+    let ys = Vec.with_capacity<f64>(ncell)
+    for c in 0..ncell {
+        let start: u64 = if c == 0 { 0 } else { offsets[c - 1].to_u64() }
+        let end: u64 = offsets[c].to_u64()
+        let t = types[c].to_u64()
+        let cnt: u64 = end - start
+        if t == 24 { cnt = 4 } else if t == 12 { cnt = 8 } else if t == 9 || t == 23 { cnt = 4 }
+        if cnt > end - start { cnt = end - start }
+        let cx = 0.0_f64
+        let cy = 0.0_f64
+        for k in 0..cnt {
+            let ni = conn[start + k].to_u64()
+            cx += pts[ni * 3]
+            cy += pts[ni * 3 + 1]
+        }
+        let inv = 1.0_f64 / cnt.to_f64()
+        xs.push(cx * inv)
+        ys.push(cy * inv)
+    }
+    (xs, ys)
+}
+
+pub fn static_plot_data(vtu: str) -> Option<PlotData> {
+    match points_data(vtu) {
+        .None => return .None,
+        .Some(pts) => {
+            let n = pts.len() / 3
+            let nx = Vec.with_capacity<f64>(n)
+            let ny = Vec.with_capacity<f64>(n)
+            for i in 0..n { nx.push(pts[i * 3]); ny.push(pts[i * 3 + 1]) }
+            match array_after(vtu, 0, "displacement_m") {
+                .None => return .None,
+                .Some(disp) => {
+                    let nval = Vec.with_capacity<f64>(n)
+                    for i in 0..n {
+                        let ux = disp[i * 3]; let uy = disp[i * 3 + 1]; let uz = disp[i * 3 + 2]
+                        nval.push((ux * ux + uy * uy + uz * uz).sqrt())
+                    }
+                    let conn = array_after(vtu, 0, "connectivity") ?? Vec.new<f64>()
+                    let offsets = array_after(vtu, 0, "offsets") ?? Vec.new<f64>()
+                    let types = array_after(vtu, 0, "types") ?? Vec.new<f64>()
+                    let vm = array_after(vtu, 0, "von_mises_pa") ?? Vec.new<f64>()
+                    let nc = vm.len()
+                    let (ex, ey) = cell_centroids(conn, offsets, types, pts, nc)
+                    .Some(PlotData { n_x: nx, n_y: ny, n_val: nval, e_x: ex, e_y: ey, e_val: vm })
+                }
+            }
+        }
+    }
+}
+
+pub fn thermal_plot_data(vtu: str) -> Option<PlotData> {
+    match points_data(vtu) {
+        .None => return .None,
+        .Some(pts) => {
+            let n = pts.len() / 3
+            let nx = Vec.with_capacity<f64>(n)
+            let ny = Vec.with_capacity<f64>(n)
+            for i in 0..n { nx.push(pts[i * 3]); ny.push(pts[i * 3 + 1]) }
+            match array_after(vtu, 0, "temperature_k") {
+                .None => return .None,
+                .Some(temp) => {
+                    let cell_pos = match find_from(vtu, "<CellData", 0) { .Some(p) => p, .None => 0u64 }
+                    let conn = array_after(vtu, 0, "connectivity") ?? Vec.new<f64>()
+                    let offsets = array_after(vtu, 0, "offsets") ?? Vec.new<f64>()
+                    let types = array_after(vtu, 0, "types") ?? Vec.new<f64>()
+                    let hf = array_after(vtu, cell_pos, "heat_flux_w_m2") ?? Vec.new<f64>()
+                    let nc = hf.len() / 3
+                    let ev = Vec.with_capacity<f64>(nc)
+                    for i in 0..nc {
+                        let qx = hf[i * 3]; let qy = hf[i * 3 + 1]; let qz = hf[i * 3 + 2]
+                        ev.push((qx * qx + qy * qy + qz * qz).sqrt())
+                    }
+                    let (ex, ey) = cell_centroids(conn, offsets, types, pts, nc)
+                    .Some(PlotData { n_x: nx, n_y: ny, n_val: temp, e_x: ex, e_y: ey, e_val: ev })
+                }
+            }
+        }
+    }
+}

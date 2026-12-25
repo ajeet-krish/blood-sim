@@ -1,0 +1,148 @@
+namespace crucible.case_strict
+
+pub struct LintError { pub message: str, pub field: str }
+
+fn sv(items: [str; 3]) -> Vec<str> {
+    let v = Vec.with_capacity<str>(3)
+    for i in 0..3u64 { v.push(items[i].clone()) }
+    v
+}
+fn sv2(items: [str; 2]) -> Vec<str> {
+    let v = Vec.with_capacity<str>(2)
+    for i in 0..2u64 { v.push(items[i].clone()) }
+    v
+}
+fn sv4(items: [str; 4]) -> Vec<str> {
+    let v = Vec.with_capacity<str>(4)
+    for i in 0..4u64 { v.push(items[i].clone()) }
+    v
+}
+fn sv4a(items: [str; 4]) -> Vec<str> {
+    let v = Vec.with_capacity<str>(4)
+    for i in 0..4u64 { v.push(items[i].clone()) }
+    v
+}
+fn sv7(items: [str; 7]) -> Vec<str> {
+    let v = Vec.with_capacity<str>(7)
+    for i in 0..7u64 { v.push(items[i].clone()) }
+    v
+}
+fn sv8(items: [str; 8]) -> Vec<str> {
+    let v = Vec.with_capacity<str>(8)
+    for i in 0..8u64 { v.push(items[i].clone()) }
+    v
+}
+
+fn in_list(name: str, allowed: Vec<str>) -> bool {
+    for i in 0..allowed.len() { if allowed[i] == name { return true } }
+    false
+}
+
+fn flat_keys(mut c: std.json.Cursor, allowed: Vec<str>, path: str) -> Option<LintError> fails { std.json.Bad } {
+    while c.next_field()? is .Some(f) {
+        let key = std.text.from_utf8_slice(f.key_raw) ?? ""
+        if !in_list(key.clone(), allowed.clone()) {
+            return .Some(LintError { message: "unknown key '${key}' in ${path}".clone(), field: "${path}.${key}".clone() })
+        }
+    }
+    .None
+}
+
+fn array_objects(mut c: std.json.Cursor, allowed: Vec<str>, path: str) -> Option<LintError> fails { std.json.Bad } {
+    let idx: u64 = 0
+    while c.next_elem()? is .Some(e) {
+        let e2 = e
+        if e2.kind()? is .Object {
+            match flat_keys(mut e2, allowed.clone(), "${path}[${idx}]")? {
+                .Some(er) => return .Some(er),
+                .None => {}
+            }
+        }
+        idx += 1
+    }
+    .None
+}
+
+fn check_case(c: std.json.Cursor, path: str) -> Option<LintError> fails { std.json.Bad } {
+    let allowed = sv8(["schema", "name", "mesh", "units", "analysis", "materials", "assignments", "constraints"])
+    allowed.push("loads".clone()); allowed.push("thermal".clone()); allowed.push("heat_generation".clone())
+    allowed.push("acceptance".clone()); allowed.push("tolerances".clone()); allowed.push("outputs".clone()); allowed.push("resources".clone())
+    let cur = c
+    while cur.next_field()? is .Some(f) {
+        let key = std.text.from_utf8_slice(f.key_raw) ?? ""
+        if !in_list(key.clone(), allowed.clone()) {
+            return .Some(LintError { message: "unknown key '${key}' in case object".clone(), field: "${path}.${key}".clone() })
+        }
+        let child_path = "${path}.${key}"
+        let fv = f.value
+        if key == "mesh" {
+            let fv2 = fv
+            let al = sv(["path", "format", "quality_acknowledgement"])
+            match flat_keys(mut fv, al, child_path.clone())? { .Some(er) => return .Some(er), .None => {} }
+            if fv2.opt_field("quality_acknowledgement")? is .Some(ac) {
+                let ac2 = ac
+                if ac2.kind()? is .Object {
+                    let al2 = sv2(["accept", "reason"])
+                    match flat_keys(mut ac2, al2, "${child_path}.quality_acknowledgement")? { .Some(er) => return .Some(er), .None => {} }
+                }
+            }
+        } else if key == "units" {
+            match flat_keys(mut fv, sv2(["system", "display"]), child_path.clone())? { .Some(er) => return .Some(er), .None => {} }
+        } else if key == "analysis" {
+            match flat_keys(mut fv, sv4(["type", "formulation", "thickness", "allow_zero_load"]), child_path.clone())? { .Some(er) => return .Some(er), .None => {} }
+        } else if key == "materials" {
+            match array_objects(mut fv, sv7(["id", "E", "nu", "rho", "alpha", "k", "cp"]), child_path.clone())? { .Some(er) => return .Some(er), .None => {} }
+        } else if key == "assignments" {
+            match array_objects(mut fv, sv2(["set", "material"]), child_path.clone())? { .Some(er) => return .Some(er), .None => {} }
+        } else if key == "constraints" {
+            let al = sv4a(["type", "set", "nodes", "all"])
+            al.push("dofs".clone()); al.push("value".clone())
+            match array_objects(mut fv, al, child_path.clone())? { .Some(er) => return .Some(er), .None => {} }
+        } else if key == "loads" {
+            match array_objects(mut fv, sv7(["type", "set", "nodes", "all", "value", "components", "vector"]), child_path.clone())? { .Some(er) => return .Some(er), .None => {} }
+        } else if key == "thermal" {
+            let tkeys = sv4(["type", "set", "nodes", "all"])
+            tkeys.push("value".clone()); tkeys.push("h".clone()); tkeys.push("t_inf".clone()); tkeys.push("emissivity".clone()); tkeys.push("t_surround".clone())
+            match array_objects(mut fv, tkeys, child_path.clone())? { .Some(er) => return .Some(er), .None => {} }
+        } else if key == "heat_generation" {
+            match array_objects(mut fv, sv2(["set", "value"]), child_path.clone())? { .Some(er) => return .Some(er), .None => {} }
+        } else if key == "acceptance" {
+            let akeys = sv(["metric", "op", "limit"])
+            akeys.push("low".clone()); akeys.push("high".clone()); akeys.push("source".clone())
+            match array_objects(mut fv, akeys, child_path.clone())? { .Some(er) => return .Some(er), .None => {} }
+        } else if key == "outputs" {
+            match flat_keys(mut fv, sv4(["vtu", "report", "plots", "display_units"]), child_path.clone())? { .Some(er) => return .Some(er), .None => {} }
+        } else if key == "resources" {
+            match flat_keys(mut fv, sv4(["profile", "threads", "memory_mb", "timeout_s"]), child_path.clone())? { .Some(er) => return .Some(er), .None => {} }
+        }
+    }
+    .None
+}
+
+fn lint_inner(text: str) -> Option<LintError> fails { std.json.Bad } {
+    let bytes = std.bytes.of_str(text)
+    let c = std.json.Cursor.new(bytes.view_of())
+    if c.kind()? is .Object {
+        return check_case(c, "$")?
+    }
+    .None
+}
+
+pub fn lint_case(text: str) -> Option<LintError> {
+    let r = try { lint_inner(text)? } catch { std.json.Bad { .. } => .None }
+    r
+}
+
+test "test_lint_unknown_top" {
+    match lint_case("{\"name\":\"x\",\"bogus\":1}") {
+        .Some(le) => assert le.field == "$.bogus",
+        .None => assert false,
+    }
+}
+
+test "test_lint_unknown_nested" {
+    match lint_case("{\"name\":\"x\",\"materials\":[{\"id\":\"m\",\"E\":1.0,\"extra\":2}]}") {
+        .Some(le) => assert le.field == "$.materials[0].extra",
+        .None => assert false,
+    }
+}
