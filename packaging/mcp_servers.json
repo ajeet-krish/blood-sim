@@ -1,0 +1,25 @@
+{
+  "mcpServers": {
+    "crucible-fea": {
+      "command": "crucible",
+      "args": ["mcp"],
+      "env": {
+        "BLOOD_SIM_GUARD_PROFILE": "laptop_safe"
+      }
+    },
+    "bloodcfd": {
+      "command": "bloodcfd",
+      "args": ["mcp"],
+      "env": {
+        "BLOOD_SIM_GUARD_PROFILE": "laptop_safe"
+      }
+    },
+    "anvil-mesh": {
+      "command": "anvil",
+      "args": ["mcp"],
+      "env": {
+        "BLOOD_SIM_GUARD_PROFILE": "laptop_safe"
+      }
+    }
+  }
+}

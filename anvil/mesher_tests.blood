@@ -47,3 +47,16 @@ test "test_fail_closed_on_missing_required_group" {
     assert !rep.passed
     assert rep.reason == "empty_physical_group:missing_face"
 }
+
+test "test_prism6_bl_stack_growth_and_volume" {
+    let m = anvil.mesher.generate_prism_bl_stack(4u64, 3u64, 4u64, 0.2_f64, 0.1_f64, 0.001_f64, 1.25_f64, "bl_fluid")
+    assert m.kind_count(.Prism6) == 96u64
+    assert m.kind_count(.Tri3) == 48u64
+
+    let dom: [str; 1] = ["bl_fluid".clone()]
+    let req: [str; 3] = ["bl_fluid".clone(), "wall".clone(), "top".clone()]
+    let rep = anvil.mesher.verify_generated_mesh(m.clone(), 3u8, dom, req, 0.05_f64, 200.0_f64)
+    assert rep.passed
+    let total_h = 0.001_f64 * (1.0_f64 + 1.25_f64 + 1.5625_f64 + 1.953125_f64)
+    assert (rep.summary.total_measure - (0.2_f64 * 0.1_f64 * total_h)).abs() < 1.0e-10_f64
+}

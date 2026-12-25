@@ -86,7 +86,8 @@ packages/vv            GCI implementation
 examples/              meshes, JSON cases, and typed Blood case package
 benchmarks/            gmsh geometry and 200k DOF cantilever case
 schema/                JSON Schemas for case, plan, result, signoff, errors
-scripts/               verify.py, verify.sh, build_gpu_metal.sh
+scripts/               verify.py, verify.sh, build_gpu_metal.sh, benchmark_market_parity.py
+packaging/             install.sh, mcp_servers.json, blood-sim.rb Homebrew formula
 docs/                  roadmap, contract, verification, flagship benchmarks, status
 ```
 
@@ -98,6 +99,7 @@ docs/                  roadmap, contract, verification, flagship benchmarks, sta
 - `docs/flagship-coldplate-benchmark.md`: Flagship #1 avionics liquid cold-plate CAD benchmark and parity report.
 - `docs/flagship-benchmarks.md`: All 5 flagship CAD benchmarks, ParaView VTU meshes, and engineering plots.
 - `docs/wave5-parity-and-gpu-report.md`: Wave 5 live Metal GPU MLUPS, curvature-adaptive STEP meshing, and expanded V&V report.
+- `docs/wave6-market-parity.md`: Wave 6 head-to-head market parity benchmarks (`crucible-fea`, `vortex-cfd`, `SU2_CFD`).
 - `docs/implementation-status.md`: current implemented scope and open items.
 - `docs/agent-usage.md`: agent workflow and case format.
 - `docs/limitations.md`: known limitations register.

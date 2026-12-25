@@ -523,3 +523,93 @@ pub fn verify_generated_mesh(
     }
     MeshGateReport { passed, summary, uncovered_domain: uncovered, overlapping_domain: overlapping, empty_groups, reason }
 }
+
+// Pure-Blood Prism6 geometric boundary-layer stack on a triangularized rectangular wall patch (z = 0..total_h).
+pub fn generate_prism_bl_stack(nx: u64, ny: u64, n_layers: u64, lx: f64, ly: f64, first_h: f64, growth_ratio: f64, domain_name: str) -> mesh.Mesh {
+    let m = mesh.empty()
+    let sx = if nx == 0u64 { 1u64 } else { nx }
+    let sy = if ny == 0u64 { 1u64 } else { ny }
+    let nl = if n_layers == 0u64 { 1u64 } else { n_layers }
+    let r = if growth_ratio < 1.0_f64 { 1.0_f64 } else { growth_ratio }
+    let h0 = if first_h <= 0.0_f64 { 1.0e-4_f64 } else { first_h }
+
+    let zs = Vec.with_capacity<f64>(nl + 1u64)
+    let cur_z = 0.0_f64
+    let cur_h = h0
+    zs.push(0.0_f64)
+    for _ in 0..nl {
+        cur_z += cur_h
+        zs.push(cur_z)
+        cur_h *= r
+    }
+
+    let stride_j = sx + 1u64
+    let stride_k = stride_j * (sy + 1u64)
+    for k in 0..(nl + 1u64) {
+        let z = zs[k]
+        for j in 0..(sy + 1u64) {
+            let y = ly * (j.to_f64() / sy.to_f64())
+            for i in 0..(sx + 1u64) {
+                let x = lx * (i.to_f64() / sx.to_f64())
+                let idx = m.nodes.len()
+                let tag = idx + 1u64
+                m.node_tags.push(tag)
+                m.node_map.insert(tag, idx)
+                m.nodes.push([x, y, z])
+            }
+        }
+    }
+
+    let dom_elems = Vec.new<u64>()
+    let wall_elems = Vec.new<u64>()
+    let top_elems = Vec.new<u64>()
+
+    for k in 0..nl {
+        let base_k = k * stride_k
+        let next_k = (k + 1u64) * stride_k
+        for j in 0..sy {
+            for i in 0..sx {
+                let n00 = base_k + j * stride_j + i
+                let n10 = n00 + 1u64
+                let n01 = n00 + stride_j
+                let n11 = n01 + 1u64
+
+                let m00 = next_k + j * stride_j + i
+                let m10 = m00 + 1u64
+                let m01 = m00 + stride_j
+                let m11 = m01 + 1u64
+
+                let e1 = m.elements.len()
+                m.elements.push(mesh.Element { kind: .Prism6, nodes: [n00, n10, n11, m00, m10, m11, 0, 0, 0, 0], nn: 6u8, dim: 3u8 })
+                dom_elems.push(e1)
+
+                let e2 = m.elements.len()
+                m.elements.push(mesh.Element { kind: .Prism6, nodes: [n00, n11, n01, m00, m11, m01, 0, 0, 0, 0], nn: 6u8, dim: 3u8 })
+                dom_elems.push(e2)
+
+                if k == 0u64 {
+                    let w1 = m.elements.len()
+                    m.elements.push(mesh.Element { kind: .Tri3, nodes: [n00, n10, n11, 0, 0, 0, 0, 0, 0, 0], nn: 3u8, dim: 2u8 })
+                    wall_elems.push(w1)
+                    let w2 = m.elements.len()
+                    m.elements.push(mesh.Element { kind: .Tri3, nodes: [n00, n11, n01, 0, 0, 0, 0, 0, 0, 0], nn: 3u8, dim: 2u8 })
+                    wall_elems.push(w2)
+                }
+                if k + 1u64 == nl {
+                    let t1 = m.elements.len()
+                    m.elements.push(mesh.Element { kind: .Tri3, nodes: [m00, m10, m11, 0, 0, 0, 0, 0, 0, 0], nn: 3u8, dim: 2u8 })
+                    top_elems.push(t1)
+                    let t2 = m.elements.len()
+                    m.elements.push(mesh.Element { kind: .Tri3, nodes: [m00, m11, m01, 0, 0, 0, 0, 0, 0, 0], nn: 3u8, dim: 2u8 })
+                    top_elems.push(t2)
+                }
+            }
+        }
+    }
+
+    m.sets.push(mesh.SetInfo { name: domain_name.clone(), dim: 3u8, elems: dom_elems, nodes: Vec.new<u64>() })
+    m.sets.push(mesh.SetInfo { name: "wall".clone(), dim: 2u8, elems: wall_elems, nodes: Vec.new<u64>() })
+    m.sets.push(mesh.SetInfo { name: "top".clone(), dim: 2u8, elems: top_elems, nodes: Vec.new<u64>() })
+    finalize_set_nodes(mut m)
+    m
+}
