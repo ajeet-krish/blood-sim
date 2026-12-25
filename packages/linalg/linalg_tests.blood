@@ -1,0 +1,145 @@
+namespace linalg
+
+fn laplacian_2d(nx: u64, ny: u64) -> Csr {
+    let n = nx * ny
+    let ts = Vec.with_capacity<Triplet>(5u64 * n)
+    for j in 0..ny {
+        for i in 0..nx {
+            let idx = j * nx + i
+            ts.push(Triplet { row: idx, col: idx, val: 4.0_f64 })
+            if i > 0 { ts.push(Triplet { row: idx, col: idx - 1u64, val: -1.0_f64 }) }
+            if i + 1u64 < nx { ts.push(Triplet { row: idx, col: idx + 1u64, val: -1.0_f64 }) }
+            if j > 0 { ts.push(Triplet { row: idx, col: idx - nx, val: -1.0_f64 }) }
+            if j + 1u64 < ny { ts.push(Triplet { row: idx, col: idx + nx, val: -1.0_f64 }) }
+        }
+    }
+    build_csr(n, mut ts)
+}
+
+fn conv_diff_2d(nx: u64, ny: u64, peclet: f64) -> Csr {
+    let n = nx * ny
+    let ts = Vec.with_capacity<Triplet>(5u64 * n)
+    for j in 0..ny {
+        for i in 0..nx {
+            let idx = j * nx + i
+            // Diffusion 4 on diag, upwind convection in +x (+peclet on diag, -peclet on i-1)
+            ts.push(Triplet { row: idx, col: idx, val: 4.0_f64 + peclet })
+            if i > 0 { ts.push(Triplet { row: idx, col: idx - 1u64, val: -1.0_f64 - peclet }) }
+            if i + 1u64 < nx { ts.push(Triplet { row: idx, col: idx + 1u64, val: -1.0_f64 }) }
+            if j > 0 { ts.push(Triplet { row: idx, col: idx - nx, val: -1.0_f64 }) }
+            if j + 1u64 < ny { ts.push(Triplet { row: idx, col: idx + nx, val: -1.0_f64 }) }
+        }
+    }
+    build_csr(n, mut ts)
+}
+
+fn exact_vec(n: u64) -> Vec<f64> {
+    let x = Vec.with_capacity<f64>(n)
+    for i in 0..n {
+        x.push(1.0_f64 + 0.01_f64 * i.to_f64())
+    }
+    x
+}
+
+test "test_dot_and_axpy_simd" {
+    let n: u64 = 131
+    let x = Vec.with_capacity<f64>(n)
+    let y = Vec.with_capacity<f64>(n)
+    for i in 0..n {
+        x.push(0.5_f64 + 0.1_f64 * i.to_f64())
+        y.push(1.5_f64 - 0.03_f64 * i.to_f64())
+    }
+    let d_ref = dot(x.view_of(), y.view_of())
+    let d_simd = dot_simd(x.view_of(), y.view_of())
+    assert (d_ref - d_simd).abs() < 1.0e-11_f64
+
+    let y2 = y.clone()
+    axpy_simd(2.5_f64, x.view_of(), mut y2)
+    for i in 0..n {
+        let expect = y[i] + 2.5_f64 * x[i]
+        assert (y2[i] - expect).abs() < 1.0e-13_f64
+    }
+}
+
+test "test_matvec_par_bit_identical" {
+    let a = laplacian_2d(16u64, 16u64)
+    let x = exact_vec(a.nrows)
+    let y_serial = matvec(a, x.view_of())
+    let y_det = provide { std.tasks.Tasks.Deterministic } { matvec_par(a, x.view_of(), 37u64) }
+    let y_pool = provide { std.tasks.PoolTasks } { matvec_par(a, x.view_of(), 37u64) }
+    assert y_det.len() == y_serial.len()
+    assert y_pool.len() == y_serial.len()
+    for i in 0..y_serial.len() {
+        assert y_det[i].to_bits() == y_serial[i].to_bits()
+        assert y_pool[i].to_bits() == y_serial[i].to_bits()
+    }
+}
+
+test "test_sparse_ldlt_1d_and_2d" {
+    let a1 = laplacian_1d(100u64)
+    let x1 = exact_vec(100u64)
+    let b1 = matvec(a1, x1.view_of())
+    let r1 = solve_sparse_ldlt(a1, b1.view_of())
+    assert r1.converged
+    assert !r1.singular
+    assert r1.rel_residual < 1.0e-12_f64
+    for i in 0..100u64 { assert (r1.x[i] - x1[i]).abs() < 1.0e-10_f64 }
+
+    let a2 = laplacian_2d(20u64, 20u64)
+    let x2 = exact_vec(400u64)
+    let b2 = matvec(a2, x2.view_of())
+    let r2 = solve_sparse_ldlt(a2, b2.view_of())
+    assert r2.converged
+    assert !r2.singular
+    assert r2.rel_residual < 1.0e-12_f64
+    for i in 0..400u64 { assert (r2.x[i] - x2[i]).abs() < 1.0e-10_f64 }
+}
+
+test "test_sparse_ldlt_singular_rejected" {
+    let ts = Vec.with_capacity<Triplet>(4)
+    ts.push(Triplet { row: 0, col: 0, val: 1.0_f64 })
+    ts.push(Triplet { row: 0, col: 1, val: -1.0_f64 })
+    ts.push(Triplet { row: 1, col: 0, val: -1.0_f64 })
+    ts.push(Triplet { row: 1, col: 1, val: 1.0_f64 })
+    let a = build_csr(2u64, mut ts)
+    let b = [1.0_f64, 1.0_f64]
+    let r = solve_sparse_ldlt(a, b)
+    assert r.singular
+    assert !r.converged
+}
+
+test "test_bicgstab_jacobi_and_ilu0" {
+    let a = conv_diff_2d(15u64, 15u64, 3.0_f64)
+    let xt = exact_vec(a.nrows)
+    let b = matvec(a, xt.view_of())
+    let r_jac = solve_bicgstab(a, b.view_of(), SolveOptions { max_iter: 2000u64, tol: 1.0e-10_f64, precond: .Jacobi })
+    assert r_jac.converged
+    assert r_jac.rel_residual <= 1.0e-10_f64
+    for i in 0..a.nrows { assert (r_jac.x[i] - xt[i]).abs() < 1.0e-8_f64 }
+
+    let r_ilu = solve_bicgstab(a, b.view_of(), SolveOptions { max_iter: 2000u64, tol: 1.0e-10_f64, precond: .Ic0 })
+    assert r_ilu.converged
+    assert r_ilu.rel_residual <= 1.0e-10_f64
+    for i in 0..a.nrows { assert (r_ilu.x[i] - xt[i]).abs() < 1.0e-8_f64 }
+    assert r_ilu.iterations <= r_jac.iterations
+}
+
+test "test_pcg_amg_and_parallel" {
+    let a = laplacian_2d(25u64, 25u64)
+    let xt = exact_vec(a.nrows)
+    let b = matvec(a, xt.view_of())
+    let r_jac = solve_pcg(a, b.view_of(), SolveOptions { max_iter: 2000u64, tol: 1.0e-10_f64, precond: .Jacobi })
+    let r_amg = solve_pcg(a, b.view_of(), SolveOptions { max_iter: 2000u64, tol: 1.0e-10_f64, precond: .Amg })
+    assert r_jac.converged
+    assert r_amg.converged
+    assert r_amg.rel_residual <= 1.0e-10_f64
+    for i in 0..a.nrows { assert (r_amg.x[i] - xt[i]).abs() < 1.0e-8_f64 }
+    assert r_amg.iterations < r_jac.iterations
+
+    let r_par = provide { std.tasks.PoolTasks } {
+        solve_pcg_par(a, b.view_of(), SolveOptions { max_iter: 2000u64, tol: 1.0e-10_f64, precond: .Amg })
+    }
+    assert r_par.converged
+    assert r_par.iterations == r_amg.iterations
+    for i in 0..a.nrows { assert (r_par.x[i] - xt[i]).abs() < 1.0e-8_f64 }
+}

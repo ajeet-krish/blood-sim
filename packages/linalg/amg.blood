@@ -1,0 +1,237 @@
+namespace linalg
+
+// Symmetric aggregation-based Algebraic Multigrid (AMG) preconditioner for PCG.
+// Supports scalar problems (block_size = 1) and block elasticity (block_size = 3).
+// Each V-cycle uses forward Gauss-Seidel pre-smoothing, piecewise-constant
+// Galerkin transfer, exact sparse LDLt coarse solve, and backward Gauss-Seidel
+// post-smoothing so the preconditioner remains symmetric positive definite.
+
+pub struct AmgLevel {
+    pub a: Csr
+    pub diag: Vec<f64>
+    pub dof_map: Vec<u64>
+    pub n_coarse: u64
+}
+
+pub struct AmgHierarchy {
+    pub levels: Vec<AmgLevel>
+    pub coarse_a: Csr
+    pub coarse_diag: Vec<f64>
+    pub coarse_ldlt: SparseLdlt
+    pub ok: bool
+}
+
+pub fn empty_amg() -> AmgHierarchy {
+    AmgHierarchy {
+        levels: Vec.new<AmgLevel>(),
+        coarse_a: Csr { nrows: 0, ncols: 0, row_ptr: Vec.new<u64>(), col_idx: Vec.new<u64>(), vals: Vec.new<f64>() },
+        coarse_diag: Vec.new<f64>(),
+        coarse_ldlt: empty_ldlt(),
+        ok: false,
+    }
+}
+
+fn aggregate_nodes(a: Csr, diag: [f64], block_size: u64, theta: f64) -> (Vec<u64>, u64) {
+    let n = a.nrows
+    let bs = if block_size == 0 { 1u64 } else { block_size }
+    let nnodes = n / bs
+    let unassigned = nnodes
+    let agg_node = Vec.filled(nnodes, unassigned)
+    let n_agg: u64 = 0
+
+    // Precompute block-wise diagonal magnitude for strength-of-connection
+    let node_scale = Vec.filled(nnodes, 0.0_f64)
+    for u in 0..nnodes {
+        let m = 0.0_f64
+        for c in 0..bs {
+            let v = diag[u * bs + c].abs()
+            if v > m { m = v }
+        }
+        node_scale[u] = m
+    }
+
+    // Pass 1: greedy seed aggregation over strong unaggregated neighbors
+    for u in 0..nnodes {
+        if agg_node[u] != unassigned { continue }
+        let strong = Vec.with_capacity<u64>(16)
+        let all_unagg = true
+        let su = node_scale[u]
+        for c in 0..bs {
+            let r = u * bs + c
+            for p in a.row_ptr[r]..a.row_ptr[r + 1u64] {
+                let col = a.col_idx[p]
+                let v = col / bs
+                if v == u || v >= nnodes { continue }
+                let thr = theta * (su * node_scale[v]).sqrt()
+                if a.vals[p].abs() >= thr {
+                    if agg_node[v] != unassigned {
+                        all_unagg = false
+                    } else {
+                        let dup = false
+                        for t in 0..strong.len() {
+                            if strong[t] == v { dup = true; break }
+                        }
+                        if !dup { strong.push(v) }
+                    }
+                }
+            }
+        }
+        if all_unagg && strong.len() > 0 {
+            agg_node[u] = n_agg
+            for t in 0..strong.len() { agg_node[strong[t]] = n_agg }
+            n_agg += 1u64
+        }
+    }
+
+    // Pass 2: attach remaining unaggregated nodes to the strongest neighbor aggregate
+    for u in 0..nnodes {
+        if agg_node[u] != unassigned { continue }
+        let best_agg = unassigned
+        let best_w = 0.0_f64
+        for c in 0..bs {
+            let r = u * bs + c
+            for p in a.row_ptr[r]..a.row_ptr[r + 1u64] {
+                let v = a.col_idx[p] / bs
+                if v == u || v >= nnodes { continue }
+                let av = agg_node[v]
+                if av != unassigned && av < n_agg {
+                    let w = a.vals[p].abs()
+                    if w > best_w {
+                        best_w = w
+                        best_agg = av
+                    }
+                }
+            }
+        }
+        if best_agg != unassigned {
+            agg_node[u] = best_agg
+        } else {
+            agg_node[u] = n_agg
+            n_agg += 1u64
+        }
+    }
+
+    let dof_map = Vec.filled(n, 0u64)
+    for i in 0..n {
+        let u = i / bs
+        if u < nnodes {
+            dof_map[i] = agg_node[u] * bs + (i % bs)
+        }
+    }
+    (dof_map, n_agg * bs)
+}
+
+fn galerkin_coarsen(a: Csr, dof_map: [u64], n_coarse: u64) -> Csr {
+    let ts = Vec.with_capacity<Triplet>(a.vals.len())
+    for i in 0..a.nrows {
+        let ci = dof_map[i]
+        for p in a.row_ptr[i]..a.row_ptr[i + 1u64] {
+            let cj = dof_map[a.col_idx[p]]
+            ts.push(Triplet { row: ci, col: cj, val: a.vals[p] })
+        }
+    }
+    build_csr(n_coarse, mut ts)
+}
+
+pub fn build_amg(a: Csr, block_size: u64) -> AmgHierarchy {
+    let n0 = a.nrows
+    if n0 == 0 { return empty_amg() }
+    let bs = if block_size == 0 || (n0 % block_size != 0) { 1u64 } else { block_size }
+    let levels = Vec.with_capacity<AmgLevel>(8)
+    let cur = a.clone()
+    let max_levels: u64 = 8
+    let coarse_min: u64 = 256
+    let theta = 0.08_f64
+
+    while cur.nrows > coarse_min && levels.len() < max_levels {
+        let diag = cur.diag()
+        for i in 0..cur.nrows {
+            if !(diag[i] > 0.0_f64) || !diag[i].is_finite() {
+                return empty_amg()
+            }
+        }
+        let (dof_map, n_coarse) = aggregate_nodes(cur, diag.view_of(), bs, theta)
+        if n_coarse == 0 || n_coarse * 100u64 > cur.nrows * 85u64 {
+            break
+        }
+        let next_a = galerkin_coarsen(cur, dof_map.view_of(), n_coarse)
+        levels.push(AmgLevel { a: cur, diag, dof_map, n_coarse })
+        cur = next_a
+    }
+
+    let coarse_diag = cur.diag()
+    let coarse_ldlt = factor_sparse_ldlt(cur)
+    let ok = coarse_ldlt.ok
+    if !ok {
+        // Check diagonal validity so we can still run damped Jacobi/GS fallback on coarsest level
+        let diag_ok = true
+        for i in 0..cur.nrows {
+            if !(coarse_diag[i] > 0.0_f64) || !coarse_diag[i].is_finite() { diag_ok = false }
+        }
+        ok = diag_ok
+    }
+    AmgHierarchy { levels, coarse_a: cur, coarse_diag, coarse_ldlt, ok }
+}
+
+fn gs_forward(a: Csr, diag: [f64], b: [f64], mut x: [f64]) {
+    let n = a.nrows
+    for i in 0..n {
+        let s = b[i]
+        for p in a.row_ptr[i]..a.row_ptr[i + 1u64] {
+            let j = a.col_idx[p]
+            if j != i { s -= a.vals[p] * x[j] }
+        }
+        x[i] = s / diag[i]
+    }
+}
+
+fn gs_backward(a: Csr, diag: [f64], b: [f64], mut x: [f64]) {
+    let n = a.nrows
+    for ii in 0..n {
+        let i = n - 1u64 - ii
+        let s = b[i]
+        for p in a.row_ptr[i]..a.row_ptr[i + 1u64] {
+            let j = a.col_idx[p]
+            if j != i { s -= a.vals[p] * x[j] }
+        }
+        x[i] = s / diag[i]
+    }
+}
+
+fn vcycle(h: AmgHierarchy, lvl: u64, r: [f64]) -> Vec<f64> {
+    if lvl >= h.levels.len() {
+        if h.coarse_ldlt.ok {
+            return solve_sparse_ldlt_factor(h.coarse_ldlt, r)
+        }
+        let x = Vec.filled(h.coarse_a.nrows, 0.0_f64)
+        for _ in 0..6u64 {
+            gs_forward(h.coarse_a, h.coarse_diag.view_of(), r, mut x)
+            gs_backward(h.coarse_a, h.coarse_diag.view_of(), r, mut x)
+        }
+        return x
+    }
+    let lv = h.levels[lvl]
+    let n = lv.a.nrows
+    let x = Vec.filled(n, 0.0_f64)
+    // Pre-smooth (forward Gauss-Seidel)
+    gs_forward(lv.a, lv.diag.view_of(), r, mut x)
+    // Residual and restriction r_c = P^T (r - A x)
+    let ax = matvec(lv.a, x.view_of())
+    let rc = Vec.filled(lv.n_coarse, 0.0_f64)
+    for i in 0..n {
+        rc[lv.dof_map[i]] += r[i] - ax[i]
+    }
+    // Coarse solve
+    let ec = vcycle(h, lvl + 1u64, rc.view_of())
+    // Prolongation x += P e_c
+    for i in 0..n {
+        x[i] += ec[lv.dof_map[i]]
+    }
+    // Post-smooth (backward Gauss-Seidel) for symmetry
+    gs_backward(lv.a, lv.diag.view_of(), r, mut x)
+    x
+}
+
+pub fn apply_amg(h: AmgHierarchy, r: [f64]) -> Vec<f64> {
+    vcycle(h, 0u64, r)
+}

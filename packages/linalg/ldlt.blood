@@ -1,0 +1,320 @@
+namespace linalg
+
+// Pure-Blood sparse direct LDLt solver for symmetric positive definite systems.
+// Uses Reverse Cuthill-McKee ordering and up-looking symbolic/numeric LDLt
+// (elimination tree, column nonzero counts, sparse reach).
+
+pub struct SparseLdlt {
+    pub n: u64
+    pub perm: Vec<u64>
+    pub inv_perm: Vec<u64>
+    pub col_ptr: Vec<u64>
+    pub row_idx: Vec<u64>
+    pub vals: Vec<f64>
+    pub d: Vec<f64>
+    pub nnz_l: u64
+    pub ok: bool
+    pub min_pivot: f64
+}
+
+pub fn empty_ldlt() -> SparseLdlt {
+    SparseLdlt {
+        n: 0,
+        perm: Vec.new<u64>(),
+        inv_perm: Vec.new<u64>(),
+        col_ptr: Vec.new<u64>(),
+        row_idx: Vec.new<u64>(),
+        vals: Vec.new<f64>(),
+        d: Vec.new<f64>(),
+        nnz_l: 0,
+        ok: false,
+        min_pivot: 0.0_f64,
+    }
+}
+
+fn build_sym_adj(a: Csr) -> (Vec<u64>, Vec<u64>) {
+    let n = a.nrows
+    let ts = Vec.with_capacity<Triplet>(a.vals.len() * 2u64)
+    for i in 0..n {
+        for k in a.row_ptr[i]..a.row_ptr[i + 1u64] {
+            let j = a.col_idx[k]
+            if i != j {
+                ts.push(Triplet { row: i, col: j, val: 1.0_f64 })
+                ts.push(Triplet { row: j, col: i, val: 1.0_f64 })
+            }
+        }
+    }
+    let sym = build_csr(n, mut ts)
+    (sym.row_ptr, sym.col_idx)
+}
+
+fn bfs_farthest(adj_ptr: [u64], adj_col: [u64], start: u64, n: u64) -> u64 {
+    let seen = Vec.filled(n, 0u8)
+    let queue = Vec.with_capacity<u64>(n)
+    seen[start] = 1u8
+    queue.push(start)
+    let head: u64 = 0
+    let last = start
+    while head < queue.len() {
+        let u = queue[head]
+        head += 1u64
+        last = u
+        for k in adj_ptr[u]..adj_ptr[u + 1u64] {
+            let v = adj_col[k]
+            if seen[v] == 0u8 {
+                seen[v] = 1u8
+                queue.push(v)
+            }
+        }
+    }
+    last
+}
+
+pub fn rcm_ordering(a: Csr) -> Vec<u64> {
+    let n = a.nrows
+    if n == 0 { return Vec.new<u64>() }
+    let (adj_ptr, adj_col) = build_sym_adj(a)
+    let deg = Vec.filled(n, 0u64)
+    for i in 0..n {
+        deg[i] = adj_ptr[i + 1u64] - adj_ptr[i]
+    }
+    let visited = Vec.filled(n, 0u8)
+    let order = Vec.with_capacity<u64>(n)
+    let queue = Vec.with_capacity<u64>(n)
+    while order.len() < n {
+        // Pick unvisited node with minimum degree, then one pseudo-peripheral step
+        let seed: u64 = 0
+        let found = false
+        let best_deg: u64 = 0
+        for i in 0..n {
+            if visited[i] == 0u8 {
+                if !found || deg[i] < best_deg {
+                    seed = i
+                    best_deg = deg[i]
+                    found = true
+                }
+            }
+        }
+        if !found { break }
+        let start = bfs_farthest(adj_ptr.view_of(), adj_col.view_of(), seed, n)
+        queue.clear()
+        visited[start] = 1u8
+        queue.push(start)
+        let head: u64 = 0
+        while head < queue.len() {
+            let u = queue[head]
+            head += 1u64
+            order.push(u)
+            let nbrs = Vec.with_capacity<u64>(deg[u])
+            for k in adj_ptr[u]..adj_ptr[u + 1u64] {
+                let v = adj_col[k]
+                if visited[v] == 0u8 {
+                    visited[v] = 1u8
+                    nbrs.push(v)
+                }
+            }
+            // Deterministic sort by (degree, index)
+            nbrs.sort_by { (x: u64, y: u64) -> std.Ordering =>
+                if deg[x] < deg[y] { .Less }
+                else if deg[x] > deg[y] { .Greater }
+                else if x < y { .Less }
+                else if x > y { .Greater }
+                else { .Equal }
+            }
+            for t in 0..nbrs.len() {
+                queue.push(nbrs[t])
+            }
+        }
+    }
+    // Reverse Cuthill-McKee
+    let perm = Vec.with_capacity<u64>(n)
+    for ii in 0..n {
+        perm.push(order[n - 1u64 - ii])
+    }
+    perm
+}
+
+pub fn factor_sparse_ldlt(a: Csr) -> SparseLdlt {
+    let n = a.nrows
+    if n == 0 { return empty_ldlt() }
+    let perm = rcm_ordering(a)
+    let inv_perm = Vec.filled(n, 0u64)
+    for k in 0..n { inv_perm[perm[k]] = k }
+
+    // Build strictly upper triangle of B = P A P^T in CSC (column k holds row i < k)
+    // and extract diagonal diag_b[k].
+    let diag_b = Vec.filled(n, 0.0_f64)
+    let ts = Vec.with_capacity<Triplet>(a.vals.len())
+    for i in 0..n {
+        let pi = inv_perm[i]
+        for k in a.row_ptr[i]..a.row_ptr[i + 1u64] {
+            let j = a.col_idx[k]
+            let pj = inv_perm[j]
+            let v = a.vals[k]
+            if pi == pj {
+                diag_b[pi] += v
+            } else if pi < pj {
+                // Store symmetric upper entry in row=pj (column of CSC), col=pi (row index)
+                ts.push(Triplet { row: pj, col: pi, val: v })
+            }
+        }
+    }
+    let up = build_csr(n, mut ts)
+
+    // Symbolic phase: elimination tree and column nonzero counts of strictly lower L
+    let parent = Vec.filled(n, n)
+    let flag = Vec.filled(n, n)
+    let l_nz = Vec.filled(n, 0u64)
+    for k in 0..n {
+        flag[k] = k
+        for p in up.row_ptr[k]..up.row_ptr[k + 1u64] {
+            let i = up.col_idx[p]
+            let cur = i
+            while flag[cur] != k {
+                if parent[cur] == n { parent[cur] = k }
+                l_nz[cur] += 1u64
+                flag[cur] = k
+                cur = parent[cur]
+            }
+        }
+    }
+
+    let col_ptr = Vec.filled(n + 1u64, 0u64)
+    let total_nz: u64 = 0
+    for j in 0..n {
+        col_ptr[j] = total_nz
+        total_nz += l_nz[j]
+    }
+    col_ptr[n] = total_nz
+
+    let row_idx = Vec.filled(total_nz, 0u64)
+    let vals = Vec.filled(total_nz, 0.0_f64)
+    let d = Vec.filled(n, 0.0_f64)
+    let l_next = Vec.filled(n, 0u64)
+    for j in 0..n { l_next[j] = col_ptr[j] }
+
+    // Numeric phase: up-looking sparse LDLt
+    let y = Vec.filled(n, 0.0_f64)
+    let pattern = Vec.filled(n, 0u64)
+    for i in 0..n { flag[i] = n }
+    let ok = true
+    let min_pivot = 0.0_f64
+
+    for k in 0..n {
+        y[k] = diag_b[k]
+        flag[k] = k
+        let top = n
+        for p in up.row_ptr[k]..up.row_ptr[k + 1u64] {
+            let i = up.col_idx[p]
+            y[i] = up.vals[p]
+            let cur = i
+            let len_local: u64 = 0
+            while flag[cur] != k {
+                pattern[len_local] = cur
+                len_local += 1u64
+                flag[cur] = k
+                cur = parent[cur]
+            }
+            while len_local > 0 {
+                len_local -= 1u64
+                top -= 1u64
+                pattern[top] = pattern[len_local]
+            }
+        }
+        let d_k = y[k]
+        y[k] = 0.0_f64
+        while top < n {
+            let i = pattern[top]
+            top += 1u64
+            let yi = y[i]
+            y[i] = 0.0_f64
+            let p_end = l_next[i]
+            for p2 in col_ptr[i]..p_end {
+                y[row_idx[p2]] -= vals[p2] * yi
+            }
+            let di = d[i]
+            if !(di > 0.0_f64) || !di.is_finite() {
+                ok = false
+                break
+            }
+            let l_ki = yi / di
+            d_k -= l_ki * yi
+            row_idx[p_end] = k
+            vals[p_end] = l_ki
+            l_next[i] = p_end + 1u64
+        }
+        if !ok { break }
+        if !(d_k > 0.0_f64) || !d_k.is_finite() {
+            ok = false
+            break
+        }
+        d[k] = d_k
+        if k == 0 || d_k < min_pivot { min_pivot = d_k }
+    }
+
+    SparseLdlt {
+        n,
+        perm,
+        inv_perm,
+        col_ptr,
+        row_idx,
+        vals,
+        d,
+        nnz_l: total_nz,
+        ok,
+        min_pivot,
+    }
+}
+
+pub fn solve_sparse_ldlt_factor(f: SparseLdlt, b: [f64]) -> Vec<f64> {
+    let n = f.n
+    let y = Vec.filled(n, 0.0_f64)
+    for k in 0..n { y[k] = b[f.perm[k]] }
+    // Forward solve L y = P b (unit lower triangular, CSC)
+    for j in 0..n {
+        let yj = y[j]
+        for p in f.col_ptr[j]..f.col_ptr[j + 1u64] {
+            y[f.row_idx[p]] -= f.vals[p] * yj
+        }
+    }
+    // Diagonal solve D z = y
+    for j in 0..n { y[j] /= f.d[j] }
+    // Backward solve L^T w = z
+    for jj in 0..n {
+        let j = n - 1u64 - jj
+        let wj = y[j]
+        for p in f.col_ptr[j]..f.col_ptr[j + 1u64] {
+            wj -= f.vals[p] * y[f.row_idx[p]]
+        }
+        y[j] = wj
+    }
+    // Unpermute x = P^T w
+    let x = Vec.filled(n, 0.0_f64)
+    for k in 0..n { x[f.perm[k]] = y[k] }
+    x
+}
+
+pub fn solve_sparse_ldlt(a: Csr, b: [f64]) -> SolveOutcome {
+    let n = a.nrows
+    let method = "sparse_ldlt"
+    if n == 0 || b.len() != n {
+        return SolveOutcome { x: Vec.new<f64>(), iterations: 0, rel_residual: 1.0, converged: false, singular: true, nonfinite: false, method }
+    }
+    let bnorm = norm2(b)
+    if bnorm == 0.0_f64 {
+        return SolveOutcome { x: Vec.filled(n, 0.0_f64), iterations: 1, rel_residual: 0.0, converged: true, singular: false, nonfinite: false, method }
+    }
+    let f = factor_sparse_ldlt(a)
+    if !f.ok {
+        return SolveOutcome { x: Vec.filled(n, 0.0_f64), iterations: 0, rel_residual: 1.0, converged: false, singular: true, nonfinite: false, method }
+    }
+    let x = solve_sparse_ldlt_factor(f, b)
+    if !all_finite(x.view_of()) {
+        return SolveOutcome { x, iterations: 1, rel_residual: 1.0, converged: false, singular: false, nonfinite: true, method }
+    }
+    let ax = matvec(a, x.view_of())
+    let r = Vec.filled(n, 0.0_f64)
+    for i in 0..n { r[i] = b[i] - ax[i] }
+    let rel = norm2(r.view_of()) / bnorm
+    SolveOutcome { x, iterations: 1, rel_residual: rel, converged: rel.is_finite() && rel <= 1.0e-8_f64, singular: false, nonfinite: !rel.is_finite(), method }
+}

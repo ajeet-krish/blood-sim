@@ -1,0 +1,143 @@
+namespace linalg
+
+// SIMD vector kernels and deterministic parallel SpMV / PCG.
+
+pub fn dot_simd(x: [f64], y: [f64]) -> f64 {
+    let n = x.len()
+    let acc = std.simd.f64x4.splat(0.0_f64)
+    let i: u64 = 0
+    while i + 4u64 <= n {
+        let vx = std.simd.f64x4.load_slice(x, i)
+        let vy = std.simd.f64x4.load_slice(y, i)
+        acc = std.simd.f64x4.fma(vx, vy, acc)
+        i += 4u64
+    }
+    let s = std.simd.f64x4.reduce_add(acc)
+    while i < n {
+        s += x[i] * y[i]
+        i += 1u64
+    }
+    s
+}
+
+pub fn norm2_simd(x: [f64]) -> f64 {
+    dot_simd(x, x).sqrt()
+}
+
+pub fn axpy_simd(alpha: f64, x: [f64], mut y: [f64]) {
+    let n = x.len()
+    let va = std.simd.f64x4.splat(alpha)
+    let i: u64 = 0
+    while i + 4u64 <= n {
+        let vx = std.simd.f64x4.load_slice(x, i)
+        let vy = std.simd.f64x4.load_slice(y, i)
+        let vr = std.simd.f64x4.fma(va, vx, vy)
+        std.simd.f64x4.store_slice(vr, mut y, i)
+        i += 4u64
+    }
+    while i < n {
+        y[i] += alpha * x[i]
+        i += 1u64
+    }
+}
+
+// Deterministic parallel CSR SpMV. Each chunk computes its owned rows in exact
+// CSR column order so the output is bit-identical to serial matvec regardless
+// of thread count.
+pub fn matvec_par(a: Csr, x: [f64], chunk_rows: u64) -> Vec<f64> needs { std.tasks.Tasks } {
+    let n = a.nrows
+    let y = Vec.filled(n, 0.0_f64)
+    if n == 0 { return y }
+    let clen = if chunk_rows == 0 { 1u64 } else { chunk_rows }
+    let row_ptr = a.row_ptr.view_of()
+    let col_idx = a.col_idx.view_of()
+    let vals = a.vals.view_of()
+    std.tasks.par_for_chunks_mut(mut y, clen, { (chunk_idx: u64, mut out: [f64]) -> () =>
+        let chunk_start = chunk_idx * clen
+        let cnt = out.len()
+        for local_i in 0..cnt {
+            let r = chunk_start + local_i
+            let s = 0.0_f64
+            let p0 = row_ptr[r]
+            let p1 = row_ptr[r + 1u64]
+            for k in p0..p1 {
+                s += vals[k] * x[col_idx[k]]
+            }
+            out[local_i] = s
+        }
+    })
+    y
+}
+
+pub fn solve_pcg_par(a: Csr, b: [f64], opts: SolveOptions) -> SolveOutcome needs { std.tasks.Tasks } {
+    let n = a.nrows
+    let method = precond_name(opts.precond)
+    if n == 0 || b.len() != n {
+        return SolveOutcome { x: Vec.new<f64>(), iterations: 0, rel_residual: 1.0, converged: false, singular: true, nonfinite: false, method }
+    }
+    let diag = a.diag()
+    for i in 0..n {
+        if !(diag[i] > 0.0) || !diag[i].is_finite() {
+            return SolveOutcome { x: Vec.filled(n, 0.0_f64), iterations: 0, rel_residual: 1.0, converged: false, singular: true, nonfinite: false, method }
+        }
+    }
+    let factor = match opts.precond {
+        .Ic0 => build_ic0(a),
+        .Jacobi => empty_ic0(),
+        .Amg => empty_ic0(),
+    }
+    if opts.precond is .Ic0 && !factor.ok {
+        return SolveOutcome { x: Vec.filled(n, 0.0_f64), iterations: 0, rel_residual: 1.0, converged: false, singular: true, nonfinite: false, method }
+    }
+    let amg = match opts.precond {
+        .Amg => build_amg(a, 1u64),
+        _ => empty_amg(),
+    }
+    if opts.precond is .Amg && !amg.ok {
+        return SolveOutcome { x: Vec.filled(n, 0.0_f64), iterations: 0, rel_residual: 1.0, converged: false, singular: true, nonfinite: false, method }
+    }
+    let bnorm = norm2_simd(b)
+    if bnorm == 0.0 {
+        return SolveOutcome { x: Vec.filled(n, 0.0_f64), iterations: 0, rel_residual: 0.0, converged: true, singular: false, nonfinite: false, method }
+    }
+    let chunk_rows = if n > 4096u64 { 256u64 } else if n > 256u64 { 64u64 } else { 16u64 }
+    let rs = to_vec(b)
+    let zs = apply_precond(opts.precond, a, diag, factor, amg, rs)
+    let ps = zs.clone()
+    let xs = Vec.filled(n, 0.0_f64)
+    let rz = dot_simd(rs.view_of(), zs.view_of())
+    let rel = 1.0_f64
+    let it: u64 = 0
+    let done = false
+    let sing = false
+    let nonfin = false
+    while it < opts.max_iter && !done {
+        let ap = matvec_par(a, ps.view_of(), chunk_rows)
+        let pap = dot_simd(ps.view_of(), ap.view_of())
+        if !(pap > 0.0) || !pap.is_finite() {
+            if !pap.is_finite() { nonfin = true } else { sing = true }
+            break
+        }
+        let alpha = rz / pap
+        axpy_simd(alpha, ps.view_of(), mut xs)
+        axpy_simd(-alpha, ap.view_of(), mut rs)
+        it += 1u64
+        if !all_finite(xs.view_of()) || !all_finite(rs.view_of()) {
+            nonfin = true
+            break
+        }
+        rel = norm2_simd(rs.view_of()) / bnorm
+        if rel <= opts.tol {
+            done = true
+            break
+        }
+        let z2 = apply_precond(opts.precond, a, diag, factor, amg, rs)
+        let rz2 = dot_simd(rs.view_of(), z2.view_of())
+        if rz == 0.0 || !rz2.is_finite() { sing = true; break }
+        let beta = rz2 / rz
+        for i in 0..n { ps[i] = z2[i] + beta * ps[i] }
+        rz = rz2
+    }
+    let converged = done || rel <= opts.tol
+    SolveOutcome { x: xs, iterations: it, rel_residual: rel, converged, singular: sing, nonfinite: nonfin, method }
+}

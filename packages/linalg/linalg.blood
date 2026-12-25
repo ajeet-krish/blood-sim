@@ -12,7 +12,7 @@ pub struct Csr {
 }
 
 @derive(std.Json, Show, Eq, Copy)
-pub enum PrecondKind { Jacobi, Ic0 }
+pub enum PrecondKind { Jacobi, Ic0, Amg }
 
 @derive(Show, Copy)
 pub struct SolveOptions {
@@ -94,7 +94,7 @@ pub fn matvec(a: Csr, x: [f64]) -> Vec<f64> {
     y
 }
 
-fn dot(x: [f64], y: [f64]) -> f64 {
+pub fn dot(x: [f64], y: [f64]) -> f64 {
     let s = 0.0_f64
     for i in 0..x.len() { s += x[i] * y[i] }
     s
@@ -247,10 +247,10 @@ fn apply_ic0(f: Ic0, r: [f64]) -> Vec<f64> {
 }
 
 fn precond_name(k: PrecondKind) -> str {
-    match k { .Jacobi => "pcg_jacobi", .Ic0 => "pcg_ic0" }
+    match k { .Jacobi => "pcg_jacobi", .Ic0 => "pcg_ic0", .Amg => "pcg_amg" }
 }
 
-fn apply_precond(kind: PrecondKind, a: Csr, diag: Vec<f64>, f: Ic0, r: Vec<f64>) -> Vec<f64> {
+fn apply_precond(kind: PrecondKind, a: Csr, diag: Vec<f64>, f: Ic0, amg: AmgHierarchy, r: Vec<f64>) -> Vec<f64> {
     match kind {
         .Jacobi => {
             let z = Vec.filled(a.nrows, 0.0_f64)
@@ -258,6 +258,7 @@ fn apply_precond(kind: PrecondKind, a: Csr, diag: Vec<f64>, f: Ic0, r: Vec<f64>)
             z
         }
         .Ic0 => apply_ic0(f, r.view_of()),
+        .Amg => apply_amg(amg, r.view_of()),
     }
 }
 
@@ -276,8 +277,17 @@ pub fn solve_pcg(a: Csr, b: [f64], opts: SolveOptions) -> SolveOutcome {
     let factor = match opts.precond {
         .Ic0 => build_ic0(a),
         .Jacobi => empty_ic0(),
+        .Amg => empty_ic0(),
     }
     if opts.precond is .Ic0 && !factor.ok {
+        return SolveOutcome { x: Vec.filled(n, 0.0_f64), iterations: 0, rel_residual: 1.0, converged: false, singular: true, nonfinite: false, method }
+    }
+    let amg = match opts.precond {
+        .Amg => build_amg(a, 1),
+        .Jacobi => empty_amg(),
+        .Ic0 => empty_amg(),
+    }
+    if opts.precond is .Amg && !amg.ok {
         return SolveOutcome { x: Vec.filled(n, 0.0_f64), iterations: 0, rel_residual: 1.0, converged: false, singular: true, nonfinite: false, method }
     }
     let bnorm = norm2(b)
@@ -285,7 +295,7 @@ pub fn solve_pcg(a: Csr, b: [f64], opts: SolveOptions) -> SolveOutcome {
         return SolveOutcome { x: Vec.filled(n, 0.0_f64), iterations: 0, rel_residual: 0.0, converged: true, singular: false, nonfinite: false, method }
     }
     let rs = to_vec(b)
-    let zs = apply_precond(opts.precond, a, diag, factor, rs)
+    let zs = apply_precond(opts.precond, a, diag, factor, amg, rs)
     let ps = zs.clone()
     let xs = Vec.filled(n, 0.0_f64)
     let rz = dot(rs.view_of(), zs.view_of())
@@ -316,7 +326,7 @@ pub fn solve_pcg(a: Csr, b: [f64], opts: SolveOptions) -> SolveOutcome {
             done = true
             break
         }
-        let z2 = apply_precond(opts.precond, a, diag, factor, rs)
+        let z2 = apply_precond(opts.precond, a, diag, factor, amg, rs)
         let rz2 = dot(rs.view_of(), z2.view_of())
         if rz == 0.0 || !rz2.is_finite() { sing = true; break }
         let beta = rz2 / rz
