@@ -1,0 +1,63 @@
+namespace crucible.plasticity_tests
+
+test "test_j2_uniaxial_yield_hardening_and_unloading" {
+    let mat = crucible.plasticity.J2Material {
+        e_pa: 200.0e9_f64,
+        nu: 0.3_f64,
+        sigma_y0_pa: 250.0e6_f64,
+        h_iso_pa: 20.0e9_f64,
+    }
+    let out = crucible.plasticity.solve_uniaxial_j2_strain(mat, 0.02_f64, 20u64)
+    assert out.yielded
+    assert out.stress[1].abs() < 1.0e-2_f64
+    assert out.stress[2].abs() < 1.0e-2_f64
+    let sig_exact = mat.sigma_y0_pa + mat.h_iso_pa * out.state.eq_plastic_strain
+    assert (out.stress[0] - sig_exact).abs() / sig_exact < 1.0e-8_f64
+    assert out.state.eq_plastic_strain > 0.015_f64
+
+    // Elastic unloading check: reduce total strain slightly -> yielded == false, eq_plastic_strain unchanged.
+    let unload = crucible.plasticity.j2_radial_return(mat, [0.019_f64, out.state.eps_p[1], out.state.eps_p[2], 0.0_f64, 0.0_f64, 0.0_f64], out.state)
+    assert !unload.yielded
+    assert (unload.state.eq_plastic_strain - out.state.eq_plastic_strain).abs() < 1.0e-14_f64
+}
+
+test "test_j2_consistent_tangent_finite_difference" {
+    let mat = crucible.plasticity.J2Material {
+        e_pa: 200.0e9_f64,
+        nu: 0.3_f64,
+        sigma_y0_pa: 250.0e6_f64,
+        h_iso_pa: 15.0e9_f64,
+    }
+    let st0 = crucible.plasticity.zero_j2_state()
+    let eps: [f64; 6] = [0.004_f64, -0.001_f64, -0.0005_f64, 0.0025_f64, 0.001_f64, -0.0015_f64]
+    let base = crucible.plasticity.j2_radial_return(mat, eps, st0)
+    assert base.yielded
+
+    let h = 1.0e-7_f64
+    for col in 0..6u64 {
+        let ep: [f64; 6] = [eps[0], eps[1], eps[2], eps[3], eps[4], eps[5]]
+        let em: [f64; 6] = [eps[0], eps[1], eps[2], eps[3], eps[4], eps[5]]
+        ep[col] += h
+        em[col] -= h
+        let rp = crucible.plasticity.j2_radial_return(mat, ep, st0)
+        let rm = crucible.plasticity.j2_radial_return(mat, em, st0)
+        for row in 0..6u64 {
+            let fd = (rp.stress[row] - rm.stress[row]) / (2.0_f64 * h)
+            let tan = base.c_tan[row * 6u64 + col]
+            let scale = if tan.abs() > 1.0e6_f64 { tan.abs() } else { 1.0e6_f64 }
+            assert (fd - tan).abs() / scale < 1.0e-5_f64
+        }
+    }
+}
+
+test "test_temp_prop_table_cucrzr" {
+    let ts = Vec.new<f64>()
+    let vs = Vec.new<f64>()
+    ts.push(300.0_f64); vs.push(125.0e9_f64)
+    ts.push(600.0_f64); vs.push(110.0e9_f64)
+    ts.push(900.0_f64); vs.push(80.0e9_f64)
+    let tbl = crucible.plasticity.TempPropTable { temps_k: ts, values: vs }
+    assert (crucible.plasticity.eval_temp_prop(tbl, 200.0_f64) - 125.0e9_f64).abs() < 1.0_f64
+    assert (crucible.plasticity.eval_temp_prop(tbl, 450.0_f64) - 117.5e9_f64).abs() < 1.0_f64
+    assert (crucible.plasticity.eval_temp_prop(tbl, 1200.0_f64) - 80.0e9_f64).abs() < 1.0_f64
+}

@@ -1,0 +1,189 @@
+namespace crucible.plasticity
+
+// 3D J2 von Mises radial return plasticity with linear isotropic hardening,
+// exact consistent algorithmic tangent, and temperature-dependent material tables.
+
+pub struct TempPropTable {
+    pub temps_k: Vec<f64>
+    pub values: Vec<f64>
+}
+
+// Piecewise-linear clamped evaluation of a temperature-dependent property table.
+pub fn eval_temp_prop(tbl: TempPropTable, temp_k: f64) -> f64 {
+    let n = tbl.temps_k.len()
+    if n == 0u64 || tbl.values.len() != n { return 0.0_f64 }
+    if n == 1u64 || temp_k <= tbl.temps_k[0] { return tbl.values[0] }
+    if temp_k >= tbl.temps_k[n - 1u64] { return tbl.values[n - 1u64] }
+    for i in 0..(n - 1u64) {
+        let t0 = tbl.temps_k[i]
+        let t1 = tbl.temps_k[i + 1u64]
+        if temp_k >= t0 && temp_k <= t1 {
+            let dt = t1 - t0
+            if dt <= 0.0_f64 { return tbl.values[i] }
+            let w = (temp_k - t0) / dt
+            return tbl.values[i] + w * (tbl.values[i + 1u64] - tbl.values[i])
+        }
+    }
+    tbl.values[n - 1u64]
+}
+
+@derive(Show, Copy)
+pub struct J2Material {
+    pub e_pa: f64
+    pub nu: f64
+    pub sigma_y0_pa: f64
+    pub h_iso_pa: f64
+}
+
+@derive(Show, Copy)
+pub struct J2State {
+    pub eps_p: [f64; 6]
+    pub eq_plastic_strain: f64
+}
+
+@derive(Show, Copy)
+pub struct J2ReturnOutcome {
+    pub stress: [f64; 6]
+    pub state: J2State
+    pub von_mises_pa: f64
+    pub yielded: bool
+    pub d_lambda: f64
+    pub c_tan: [f64; 36]
+}
+
+pub fn zero_j2_state() -> J2State {
+    J2State { eps_p: [0.0_f64; 6], eq_plastic_strain: 0.0_f64 }
+}
+
+fn elastic_tangent_3d(k_bulk: f64, mu: f64) -> [f64; 36] {
+    let c: [f64; 36] = [0.0_f64; 36]
+    let d11 = k_bulk + (4.0_f64 / 3.0_f64) * mu
+    let d12 = k_bulk - (2.0_f64 / 3.0_f64) * mu
+    for i in 0..3u64 {
+        for j in 0..3u64 {
+            c[i * 6u64 + j] = if i == j { d11 } else { d12 }
+        }
+    }
+    c[3u64 * 6u64 + 3u64] = mu
+    c[4u64 * 6u64 + 4u64] = mu
+    c[5u64 * 6u64 + 5u64] = mu
+    c
+}
+
+// 3D J2 radial return mapping in Voigt strain [exx, eyy, ezz, gxy, gyz, gzx].
+pub fn j2_radial_return(mat: J2Material, eps_total: [f64; 6], prev: J2State) -> J2ReturnOutcome {
+    let mu = mat.e_pa / (2.0_f64 * (1.0_f64 + mat.nu))
+    let k_bulk = mat.e_pa / (3.0_f64 * (1.0_f64 - 2.0_f64 * mat.nu))
+
+    let ee: [f64; 6] = [0.0_f64; 6]
+    for i in 0..6u64 { ee[i] = eps_total[i] - prev.eps_p[i] }
+    let tr_e = ee[0] + ee[1] + ee[2]
+    let p_hyd = k_bulk * tr_e
+    let third_tr = tr_e / 3.0_f64
+
+    let s_tr: [f64; 6] = [
+        2.0_f64 * mu * (ee[0] - third_tr),
+        2.0_f64 * mu * (ee[1] - third_tr),
+        2.0_f64 * mu * (ee[2] - third_tr),
+        mu * ee[3],
+        mu * ee[4],
+        mu * ee[5],
+    ]
+    let s_norm2 = s_tr[0] * s_tr[0] + s_tr[1] * s_tr[1] + s_tr[2] * s_tr[2]
+        + 2.0_f64 * (s_tr[3] * s_tr[3] + s_tr[4] * s_tr[4] + s_tr[5] * s_tr[5])
+    let s_norm = s_norm2.sqrt()
+    let q_tr = (1.5_f64).sqrt() * s_norm
+    let sy_cur = mat.sigma_y0_pa + mat.h_iso_pa * prev.eq_plastic_strain
+
+    if q_tr <= sy_cur || s_norm <= 1.0e-30_f64 {
+        let sig: [f64; 6] = [
+            p_hyd + s_tr[0],
+            p_hyd + s_tr[1],
+            p_hyd + s_tr[2],
+            s_tr[3],
+            s_tr[4],
+            s_tr[5],
+        ]
+        return J2ReturnOutcome {
+            stress: sig,
+            state: prev,
+            von_mises_pa: q_tr,
+            yielded: false,
+            d_lambda: 0.0_f64,
+            c_tan: elastic_tangent_3d(k_bulk, mu),
+        }
+    }
+
+    let d_gam = (q_tr - sy_cur) / (3.0_f64 * mu + mat.h_iso_pa)
+    let theta = 1.0_f64 - (3.0_f64 * mu * d_gam) / q_tr
+    let s_new: [f64; 6] = [0.0_f64; 6]
+    for i in 0..6u64 { s_new[i] = theta * s_tr[i] }
+
+    let eps_p_new: [f64; 6] = [0.0_f64; 6]
+    let flow_fac = (1.5_f64 * d_gam) / q_tr
+    for i in 0..3u64 { eps_p_new[i] = prev.eps_p[i] + flow_fac * s_tr[i] }
+    for i in 3..6u64 { eps_p_new[i] = prev.eps_p[i] + 2.0_f64 * flow_fac * s_tr[i] }
+
+    let sig: [f64; 6] = [
+        p_hyd + s_new[0],
+        p_hyd + s_new[1],
+        p_hyd + s_new[2],
+        s_new[3],
+        s_new[4],
+        s_new[5],
+    ]
+    let vm_new = mat.sigma_y0_pa + mat.h_iso_pa * (prev.eq_plastic_strain + d_gam)
+
+    // Consistent algorithmic tangent C_tan = K (I x I) + 2 mu theta I_dev - 2 mu beta (n_hat x n_hat).
+    let n_hat: [f64; 6] = [0.0_f64; 6]
+    for i in 0..6u64 { n_hat[i] = s_tr[i] / s_norm }
+    let beta = theta - mat.h_iso_pa / (3.0_f64 * mu + mat.h_iso_pa)
+    let c_tan: [f64; 36] = [0.0_f64; 36]
+    for a in 0..6u64 {
+        for b in 0..6u64 {
+            let v_bulk = if a < 3u64 && b < 3u64 { k_bulk } else { 0.0_f64 }
+            let i_dev = if a < 3u64 && b < 3u64 {
+                (if a == b { 1.0_f64 } else { 0.0_f64 }) - (1.0_f64 / 3.0_f64)
+            } else if a == b {
+                0.5_f64
+            } else {
+                0.0_f64
+            }
+            let v_dev = 2.0_f64 * mu * theta * i_dev
+            let v_flow = -2.0_f64 * mu * beta * n_hat[a] * n_hat[b]
+            c_tan[a * 6u64 + b] = v_bulk + v_dev + v_flow
+        }
+    }
+
+    J2ReturnOutcome {
+        stress: sig,
+        state: J2State { eps_p: eps_p_new, eq_plastic_strain: prev.eq_plastic_strain + d_gam },
+        von_mises_pa: vm_new,
+        yielded: true,
+        d_lambda: d_gam,
+        c_tan,
+    }
+}
+
+// Uniaxial stress J2 driver (enforces sigma_yy = sigma_zz = 0 via lateral Newton iterations).
+pub fn solve_uniaxial_j2_strain(mat: J2Material, eps_xx_target: f64, n_increments: u64) -> J2ReturnOutcome {
+    let st = zero_j2_state()
+    let eps_lat = -mat.nu * (eps_xx_target / n_increments.to_f64())
+    let last = j2_radial_return(mat, [0.0_f64; 6], st)
+    for inc in 1..(n_increments + 1u64) {
+        let exx = eps_xx_target * (inc.to_f64() / n_increments.to_f64())
+        for _ in 0..20u64 {
+            let r = j2_radial_return(mat, [exx, eps_lat, eps_lat, 0.0_f64, 0.0_f64, 0.0_f64], st)
+            let res_lat = r.stress[1]
+            if res_lat.abs() <= 1.0e-6_f64 {
+                last = r
+                break
+            }
+            let d_sig_d_lat = r.c_tan[1u64 * 6u64 + 1u64] + r.c_tan[1u64 * 6u64 + 2u64]
+            eps_lat -= res_lat / d_sig_d_lat
+            last = r
+        }
+        st = last.state
+    }
+    last
+}
