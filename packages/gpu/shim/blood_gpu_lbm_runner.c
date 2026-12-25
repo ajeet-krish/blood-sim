@@ -9,8 +9,10 @@ typedef struct {
     uint32_t nx;
     uint32_t ny;
     uint32_t nz;
+    uint32_t n_cells;
     float omega;
-} LbmParams;
+    float c_smag;
+} LbmSoaParams;
 
 static uint64_t monotonic_ns(void) {
     struct timespec ts;
@@ -34,6 +36,50 @@ static uint8_t *read_entire_file(const char *path, uint64_t *out_len) {
     return buf;
 }
 
+static void write_vtu_slice(const char *path, uint32_t nx, uint32_t ny, uint32_t nz, const float *macro, const uint8_t *solid) {
+    FILE *f = fopen(path, "w");
+    if (!f) return;
+    uint64_t npts = (uint64_t)(nx + 1) * (uint64_t)(ny + 1) * (uint64_t)(nz + 1);
+    uint64_t ncells = (uint64_t)nx * (uint64_t)ny * (uint64_t)nz;
+    fprintf(f, "<?xml version=\"1.0\"?>\n<VTKFile type=\"UnstructuredGrid\" version=\"0.1\" byte_order=\"LittleEndian\">\n  <UnstructuredGrid>\n");
+    fprintf(f, "    <Piece NumberOfPoints=\"%llu\" NumberOfCells=\"%llu\">\n      <Points>\n", (unsigned long long)npts, (unsigned long long)ncells);
+    fprintf(f, "        <DataArray type=\"Float32\" NumberOfComponents=\"3\" format=\"ascii\">\n");
+    for (uint32_t k = 0; k <= nz; ++k)
+        for (uint32_t j = 0; j <= ny; ++j)
+            for (uint32_t i = 0; i <= nx; ++i)
+                fprintf(f, "%u %u %u\n", i, j, k);
+    fprintf(f, "        </DataArray>\n      </Points>\n      <Cells>\n");
+    fprintf(f, "        <DataArray type=\"Int32\" Name=\"connectivity\" format=\"ascii\">\n");
+    for (uint32_t k = 0; k < nz; ++k) {
+        for (uint32_t j = 0; j < ny; ++j) {
+            for (uint32_t i = 0; i < nx; ++i) {
+                uint64_t s1 = (uint64_t)(nx + 1);
+                uint64_t s2 = s1 * (uint64_t)(ny + 1);
+                uint64_t c0 = k * s2 + j * s1 + i;
+                fprintf(f, "%llu %llu %llu %llu %llu %llu %llu %llu ",
+                    (unsigned long long)c0, (unsigned long long)(c0 + 1), (unsigned long long)(c0 + s1 + 1), (unsigned long long)(c0 + s1),
+                    (unsigned long long)(c0 + s2), (unsigned long long)(c0 + s2 + 1), (unsigned long long)(c0 + s2 + s1 + 1), (unsigned long long)(c0 + s2 + s1));
+            }
+        }
+    }
+    fprintf(f, "\n        </DataArray>\n        <DataArray type=\"Int32\" Name=\"offsets\" format=\"ascii\">\n");
+    for (uint64_t c = 0; c < ncells; ++c) fprintf(f, "%llu ", (unsigned long long)((c + 1) * 8));
+    fprintf(f, "\n        </DataArray>\n        <DataArray type=\"UInt8\" Name=\"types\" format=\"ascii\">\n");
+    for (uint64_t c = 0; c < ncells; ++c) fprintf(f, "12 ");
+    fprintf(f, "\n        </DataArray>\n      </Cells>\n      <CellData Scalars=\"u_mag\">\n");
+    fprintf(f, "        <DataArray type=\"Float32\" Name=\"u_mag\" format=\"ascii\">\n");
+    for (uint64_t c = 0; c < ncells; ++c) {
+        float umag = 0.0f;
+        if (solid[c] == 0) {
+            float vx = macro[c * 4 + 1], vy = macro[c * 4 + 2], vz = macro[c * 4 + 3];
+            umag = sqrtf(vx * vx + vy * vy + vz * vz);
+        }
+        fprintf(f, "%.5f ", umag);
+    }
+    fprintf(f, "\n        </DataArray>\n      </CellData>\n    </Piece>\n  </UnstructuredGrid>\n</VTKFile>\n");
+    fclose(f);
+}
+
 int main(int argc, char **argv) {
     uint32_t nx = argc > 1 ? (uint32_t)strtoul(argv[1], NULL, 10) : 32u;
     uint32_t ny = argc > 2 ? (uint32_t)strtoul(argv[2], NULL, 10) : 16u;
@@ -42,7 +88,13 @@ int main(int argc, char **argv) {
     float omega = argc > 5 ? (float)atof(argv[5]) : 1.2f;
     uint64_t vram_cap_mb = argc > 6 ? (uint64_t)strtoull(argv[6], NULL, 10) : 2867ULL;
     uint32_t batch_ms_cap = argc > 7 ? (uint32_t)strtoul(argv[7], NULL, 10) : 50u;
-    const char *lib_path = argc > 8 ? argv[8] : "packages/gpu/shim/lbm_d3q19.metal";
+    const char *lib_path = (argc > 8 && argv[8][0] != '-') ? argv[8] : "packages/gpu/shim/lbm_d3q19.metal";
+    const char *vtu_out = NULL;
+    int with_obstacle = 0;
+    for (int a = 1; a < argc; ++a) {
+        if (strcmp(argv[a], "--vtu") == 0 && a + 1 < argc) vtu_out = argv[++a];
+        else if (strcmp(argv[a], "--obstacle") == 0) with_obstacle = 1;
+    }
 
     blood_gpu_device_info_t info;
     if (blood_gpu_probe(&info) != 0 || info.backend != BLOOD_GPU_METAL) {
@@ -53,7 +105,7 @@ int main(int argc, char **argv) {
     uint64_t lib_len = 0;
     uint8_t *lib_bytes = read_entire_file(lib_path, &lib_len);
     if (!lib_bytes) {
-        printf("{\"ok\":false,\"error\":\"metallib_not_found\"}\n");
+        printf("{\"ok\":false,\"error\":\"metal_source_not_found\"}\n");
         return 2;
     }
 
@@ -64,7 +116,7 @@ int main(int argc, char **argv) {
         return 3;
     }
 
-    blood_gpu_pipe_t *pipe = blood_gpu_load_pipeline(ctx, lib_bytes, lib_len, "lbm_d3q19_step");
+    blood_gpu_pipe_t *pipe = blood_gpu_load_pipeline(ctx, lib_bytes, lib_len, "lbm_d3q19_soa_step");
     free(lib_bytes);
     if (!pipe) {
         blood_gpu_destroy(ctx);
@@ -105,13 +157,21 @@ int main(int argc, char **argv) {
         1.0f / 36.0f, 1.0f / 36.0f, 1.0f / 36.0f, 1.0f / 36.0f
     };
 
-    float ux0 = 0.02f;
+    if (with_obstacle) {
+        for (uint32_t k = nz / 4; k < (3 * nz) / 4; ++k)
+            for (uint32_t j = ny / 3; j < (2 * ny) / 3; ++j)
+                for (uint32_t i = nx / 4; i < nx / 3; ++i)
+                    host_s[i + nx * (j + ny * k)] = 1;
+    }
+
+    float ux0 = 0.04f;
     float u2 = ux0 * ux0;
-    for (uint64_t c = 0; c < n_cells; ++c) {
-        uint64_t base = c * 19ULL;
-        for (int q = 0; q < 19; ++q) {
-            float cu = (float)CX[q] * ux0;
-            host_f[base + (uint64_t)q] = W[q] * (1.0f + 3.0f * cu + 4.5f * cu * cu - 1.5f * u2);
+    for (int q = 0; q < 19; ++q) {
+        float cu = (float)CX[q] * ux0;
+        float val = W[q] * (1.0f + 3.0f * cu + 4.5f * cu * cu - 1.5f * u2);
+        uint64_t qoff = (uint64_t)q * n_cells;
+        for (uint64_t c = 0; c < n_cells; ++c) {
+            host_f[qoff + c] = val;
         }
     }
 
@@ -119,7 +179,7 @@ int main(int argc, char **argv) {
     blood_gpu_upload(ctx, b_fb, host_f, f_bytes);
     blood_gpu_upload(ctx, b_solid, host_s, solid_bytes);
 
-    LbmParams params = { nx, ny, nz, omega };
+    LbmSoaParams params = { nx, ny, nz, (uint32_t)n_cells, omega, 0.14f };
     uint64_t t0 = monotonic_ns();
     for (uint32_t s = 0; s < steps; ++s) {
         blood_gpu_buf_t *bufs[4] = {
@@ -138,16 +198,24 @@ int main(int argc, char **argv) {
 
     blood_gpu_download(ctx, b_macro, host_m, macro_bytes);
     double total_mass = 0.0;
+    double drag_proxy = 0.0;
     for (uint64_t c = 0; c < n_cells; ++c) {
-        total_mass += (double)host_m[c * 4ULL];
+        if (host_s[c] == 0) {
+            total_mass += (double)host_m[c * 4ULL];
+            drag_proxy += (double)(ux0 - host_m[c * 4ULL + 1ULL]);
+        }
+    }
+
+    if (vtu_out) {
+        write_vtu_slice(vtu_out, nx, ny, nz, host_m, host_s);
     }
 
     double elapsed_ms = (double)(t1 - t0) / 1.0e6;
     double total_lups = (double)n_cells * (double)steps;
     double mlups = elapsed_ms > 0.0 ? (total_lups / (elapsed_ms * 1.0e3)) : 0.0;
 
-    printf("{\"ok\":true,\"backend\":\"metal_gpu_hardware\",\"device\":\"%s\",\"nx\":%u,\"ny\":%u,\"nz\":%u,\"steps\":%u,\"elapsed_ms\":%.3f,\"mlups\":%.2f,\"total_mass\":%.6f}\n",
-        info.name, nx, ny, nz, steps, elapsed_ms, mlups, total_mass);
+    printf("{\"ok\":true,\"backend\":\"metal_gpu_soa_wmles\",\"device\":\"%s\",\"nx\":%u,\"ny\":%u,\"nz\":%u,\"steps\":%u,\"elapsed_ms\":%.3f,\"mlups\":%.2f,\"total_mass\":%.6f,\"drag_proxy\":%.6f}\n",
+        info.name, nx, ny, nz, steps, elapsed_ms, mlups, total_mass, drag_proxy);
 
     free(host_f);
     free(host_s);
