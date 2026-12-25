@@ -1,0 +1,222 @@
+namespace bloodcfd.fvm
+
+// Conservative steady Conjugate Heat Transfer (CHT) energy solver across fluid
+// and solid regions with series interface thermal resistance + contact
+// conductance, plus exchange.SurfaceBundle export.
+
+@derive(Show, Eq, Copy)
+pub enum ThermalBcKind { Temperature, HeatFlux, Convection, Adiabatic }
+
+@derive(Show, Copy)
+pub struct PatchThermalBc {
+    pub patch_id: u32
+    pub kind: ThermalBcKind
+    pub temperature_k: f64
+    pub heat_flux_w_m2: f64
+    pub h_w_m2k: f64
+    pub t_inf_k: f64
+}
+
+pub struct ChtSolution {
+    pub temperature_k: Vec<f64>
+    pub total_heat_in_w: f64
+    pub total_heat_out_w: f64
+    pub energy_balance_rel: f64
+    pub rel_residual: f64
+    pub converged: bool
+    pub failure_code: str
+}
+
+fn find_thermal_bc(bcs: [PatchThermalBc], pid: u32) -> PatchThermalBc {
+    for i in 0..bcs.len() {
+        if bcs[i].patch_id == pid { return bcs[i] }
+    }
+    PatchThermalBc { patch_id: pid, kind: .Adiabatic, temperature_k: 300.0_f64, heat_flux_w_m2: 0.0_f64, h_w_m2k: 0.0_f64, t_inf_k: 300.0_f64 }
+}
+
+fn k_for_region(region_k: [f64], rid: u32) -> f64 {
+    let idx = rid.to_u64()
+    if idx < region_k.len() { region_k[idx] } else if region_k.len() > 0 { region_k[0] } else { 1.0_f64 }
+}
+
+pub fn solve_steady_cht(
+    grid: FvmMesh,
+    region_k: [f64],
+    interface_h_contact: f64,
+    cp: f64,
+    face_mdot: [f64],
+    q_vol: [f64],
+    bcs: [PatchThermalBc],
+) -> ChtSolution {
+    let n = grid.cells.len()
+    let nf = grid.faces.len()
+    if n == 0 {
+        return ChtSolution {
+            temperature_k: Vec.new<f64>(),
+            total_heat_in_w: 0.0_f64,
+            total_heat_out_w: 0.0_f64,
+            energy_balance_rel: 1.0_f64,
+            rel_residual: 1.0_f64,
+            converged: false,
+            failure_code: "empty_fvm_grid".clone(),
+        }
+    }
+
+    let diag = Vec.filled(n, 0.0_f64)
+    let rhs = Vec.filled(n, 0.0_f64)
+    let ts = Vec.new<linalg.Triplet>()
+    let has_adv = false
+
+    for i in 0..n {
+        let qv = if i < q_vol.len() { q_vol[i] } else { 0.0_f64 }
+        rhs[i] += qv * grid.cells[i].vol
+    }
+
+    for fi in 0..nf {
+        let f = grid.faces[fi]
+        let o = f.owner
+        let ro = grid.cells[o].region_id
+        let ko = k_for_region(region_k, ro)
+        if f.neighbor >= 0i64 {
+            let nb = f.neighbor.to_u64()
+            let rnb = grid.cells[nb].region_id
+            let knb = k_for_region(region_k, rnb)
+            let res_th = f.d_owner / ko + f.d_neighbor / knb
+            if ro != rnb && interface_h_contact > 0.0_f64 {
+                res_th += 1.0_f64 / interface_h_contact
+            }
+            let cond = f.area / res_th
+            let mdot = if ro == 0u32 && rnb == 0u32 && fi < face_mdot.len() { face_mdot[fi] } else { 0.0_f64 }
+            if mdot != 0.0_f64 { has_adv = true }
+            let adv_o = if mdot > 0.0_f64 { mdot * cp } else { 0.0_f64 }
+            let adv_nb = if mdot < 0.0_f64 { -mdot * cp } else { 0.0_f64 }
+            diag[o] += cond + adv_o
+            diag[nb] += cond + adv_nb
+            ts.push(linalg.Triplet { row: o, col: nb, val: -(cond + adv_nb) })
+            ts.push(linalg.Triplet { row: nb, col: o, val: -(cond + adv_o) })
+        } else {
+            let bc = find_thermal_bc(bcs, f.patch_id)
+            match bc.kind {
+                .Temperature => {
+                    let cond = ko * f.area / f.d_owner
+                    diag[o] += cond
+                    rhs[o] += cond * bc.temperature_k
+                }
+                .HeatFlux => {
+                    rhs[o] += bc.heat_flux_w_m2 * f.area
+                }
+                .Convection => {
+                    let cond_wall = ko * f.area / f.d_owner
+                    let h_eff = 1.0_f64 / (1.0_f64 / cond_wall + 1.0_f64 / (bc.h_w_m2k * f.area))
+                    diag[o] += h_eff
+                    rhs[o] += h_eff * bc.t_inf_k
+                }
+                .Adiabatic => {}
+            }
+        }
+    }
+    for i in 0..n {
+        ts.push(linalg.Triplet { row: i, col: i, val: diag[i] })
+    }
+    let amat = linalg.build_csr(n, mut ts)
+    let sol = if !has_adv && n <= 4000u64 {
+        linalg.solve_sparse_ldlt(amat, rhs.view_of())
+    } else {
+        linalg.solve_bicgstab(amat, rhs.view_of(), linalg.SolveOptions { max_iter: 2000u64, tol: 1.0e-10_f64, precond: .Ic0 })
+    }
+    if !sol.converged || sol.singular || sol.nonfinite {
+        return ChtSolution {
+            temperature_k: Vec.filled(n, 0.0_f64),
+            total_heat_in_w: 0.0_f64,
+            total_heat_out_w: 0.0_f64,
+            energy_balance_rel: 1.0_f64,
+            rel_residual: sol.rel_residual,
+            converged: false,
+            failure_code: "cht_solve_failed".clone(),
+        }
+    }
+
+    let temps = sol.x
+    let q_in = 0.0_f64
+    let q_out = 0.0_f64
+    for i in 0..n {
+        let qv = if i < q_vol.len() { q_vol[i] * grid.cells[i].vol } else { 0.0_f64 }
+        if qv >= 0.0_f64 { q_in += qv } else { q_out += -qv }
+    }
+    for fi in 0..nf {
+        let f = grid.faces[fi]
+        if f.neighbor >= 0i64 { continue }
+        let o = f.owner
+        let ko = k_for_region(region_k, grid.cells[o].region_id)
+        let bc = find_thermal_bc(bcs, f.patch_id)
+        let qf = match bc.kind {
+            .Temperature => (ko * f.area / f.d_owner) * (bc.temperature_k - temps[o]),
+            .HeatFlux => bc.heat_flux_w_m2 * f.area,
+            .Convection => {
+                let cond_wall = ko * f.area / f.d_owner
+                let h_eff = 1.0_f64 / (1.0_f64 / cond_wall + 1.0_f64 / (bc.h_w_m2k * f.area))
+                h_eff * (bc.t_inf_k - temps[o])
+            }
+            .Adiabatic => 0.0_f64,
+        }
+        if qf >= 0.0_f64 { q_in += qf } else { q_out += -qf }
+    }
+    let q_scale = if q_in > q_out { q_in } else { q_out }
+    let bal_rel = if q_scale > 1.0e-15_f64 { (q_in - q_out).abs() / q_scale } else { (q_in - q_out).abs() }
+    ChtSolution {
+        temperature_k: temps,
+        total_heat_in_w: q_in,
+        total_heat_out_w: q_out,
+        energy_balance_rel: bal_rel,
+        rel_residual: sol.rel_residual,
+        converged: true,
+        failure_code: "".clone(),
+    }
+}
+
+pub fn export_cht_surface_bundle(
+    grid: FvmMesh,
+    sol: ChtSolution,
+    patch_id: u32,
+    surface_name: str,
+    region_k: [f64],
+    bcs: [PatchThermalBc],
+) -> exchange.SurfaceBundle {
+    let samples = Vec.new<exchange.SurfaceSample>()
+    let bc = find_thermal_bc(bcs, patch_id)
+    for fi in 0..grid.faces.len() {
+        let f = grid.faces[fi]
+        if f.neighbor >= 0i64 || f.patch_id != patch_id { continue }
+        let o = f.owner
+        let ko = k_for_region(region_k, grid.cells[o].region_id)
+        let s = exchange.zero_sample(
+            exchange.vec3(f.center[0], f.center[1], f.center[2]),
+            exchange.vec3(f.normal[0], f.normal[1], f.normal[2]),
+            f.area,
+        )
+        let t_cell = sol.temperature_k[o]
+        match bc.kind {
+            .Temperature => {
+                s.temperature_k = bc.temperature_k
+                s.heat_flux_w_m2 = ko * (bc.temperature_k - t_cell) / f.d_owner
+            }
+            .HeatFlux => {
+                s.heat_flux_w_m2 = bc.heat_flux_w_m2
+                s.temperature_k = t_cell + bc.heat_flux_w_m2 * f.d_owner / ko
+            }
+            .Convection => {
+                s.htc_w_m2k = bc.h_w_m2k
+                s.t_ref_k = bc.t_inf_k
+                let u_tot = 1.0_f64 / (f.d_owner / ko + 1.0_f64 / bc.h_w_m2k)
+                s.heat_flux_w_m2 = u_tot * (bc.t_inf_k - t_cell)
+                s.temperature_k = t_cell + s.heat_flux_w_m2 * f.d_owner / ko
+            }
+            .Adiabatic => {
+                s.temperature_k = t_cell
+                s.heat_flux_w_m2 = 0.0_f64
+            }
+        }
+        samples.push(s)
+    }
+    exchange.build_bundle(surface_name, .ChtThermal, move samples)
+}

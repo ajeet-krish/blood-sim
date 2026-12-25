@@ -1,4 +1,13 @@
 Package {
     name: "bloodcfd"
     version: "0.1.0"
+    entry: "bloodcfd.main"
+    deps: [
+        Dep { name: "contract" },
+        Dep { name: "linalg" },
+        Dep { name: "mesh" },
+        Dep { name: "exchange" },
+        Dep { name: "guard" },
+        Dep { name: "vv" },
+    ]
 }

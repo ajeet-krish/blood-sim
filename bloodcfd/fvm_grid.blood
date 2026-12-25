@@ -1,0 +1,389 @@
+namespace bloodcfd.fvm
+
+// Unified cell-centered Finite Volume Method (FVM) grid topology supporting
+// both structured Cartesian/CHT grids and unstructured 2D/3D mesh.Mesh inputs.
+
+@derive(Show, Copy)
+pub struct FvmCell {
+    pub center: [f64; 3]
+    pub vol: f64
+    pub region_id: u32
+}
+
+@derive(Show, Copy)
+pub struct FvmFace {
+    pub owner: u64
+    pub neighbor: i64
+    pub patch_id: u32
+    pub area: f64
+    pub normal: [f64; 3]
+    pub center: [f64; 3]
+    pub d_pn: f64
+    pub d_owner: f64
+    pub d_neighbor: f64
+}
+
+pub struct FvmMesh {
+    pub dim: u8
+    pub cells: Vec<FvmCell>
+    pub faces: Vec<FvmFace>
+    pub patch_names: Vec<str>
+    pub cell_faces: Vec<Vec<u64>>
+}
+
+// Build a deterministic structured Cartesian FVM mesh.
+// Patch IDs: 0=xmin, 1=xmax, 2=ymin, 3=ymax, 4=zmin, 5=zmax.
+// For 2D (nz == 1), zmin/zmax are symmetry/unused patches and lz is thickness.
+pub fn build_cartesian_fvm(nx: u64, ny: u64, nz: u64, lx: f64, ly: f64, lz: f64, region_ids: [u32]) -> FvmMesh {
+    let ncells = nx * ny * nz
+    let dx = lx / nx.to_f64()
+    let dy = ly / ny.to_f64()
+    let dz = lz / nz.to_f64()
+    let vol = dx * dy * dz
+
+    let cells = Vec.with_capacity<FvmCell>(ncells)
+    let cell_faces = Vec.with_capacity<Vec<u64>>(ncells)
+    for k in 0..nz {
+        let zc = (k.to_f64() + 0.5_f64) * dz
+        for j in 0..ny {
+            let yc = (j.to_f64() + 0.5_f64) * dy
+            for i in 0..nx {
+                let xc = (i.to_f64() + 0.5_f64) * dx
+                let cid = i + nx * (j + ny * k)
+                let rid = if cid < region_ids.len() { region_ids[cid] } else { 0u32 }
+                cells.push(FvmCell { center: [xc, yc, zc], vol, region_id: rid })
+                cell_faces.push(Vec.with_capacity<u64>(6))
+            }
+        }
+    }
+
+    let faces = Vec.new<FvmFace>()
+    let patch_names = Vec.new<str>()
+    patch_names.push("xmin".clone())
+    patch_names.push("xmax".clone())
+    patch_names.push("ymin".clone())
+    patch_names.push("ymax".clone())
+    patch_names.push("zmin".clone())
+    patch_names.push("zmax".clone())
+
+    // X-normal faces.
+    let ax = dy * dz
+    for k in 0..nz {
+        let zc = (k.to_f64() + 0.5_f64) * dz
+        for j in 0..ny {
+            let yc = (j.to_f64() + 0.5_f64) * dy
+            for i in 0..(nx + 1u64) {
+                let xf = i.to_f64() * dx
+                if i == 0 {
+                    let o = 0u64 + nx * (j + ny * k)
+                    let fi = faces.len()
+                    faces.push(FvmFace {
+                        owner: o, neighbor: -1i64, patch_id: 0u32,
+                        area: ax, normal: [-1.0_f64, 0.0_f64, 0.0_f64],
+                        center: [xf, yc, zc], d_pn: 0.5_f64 * dx, d_owner: 0.5_f64 * dx, d_neighbor: 0.0_f64,
+                    })
+                    cell_faces[o].push(fi)
+                } else if i == nx {
+                    let o = (nx - 1u64) + nx * (j + ny * k)
+                    let fi = faces.len()
+                    faces.push(FvmFace {
+                        owner: o, neighbor: -1i64, patch_id: 1u32,
+                        area: ax, normal: [1.0_f64, 0.0_f64, 0.0_f64],
+                        center: [xf, yc, zc], d_pn: 0.5_f64 * dx, d_owner: 0.5_f64 * dx, d_neighbor: 0.0_f64,
+                    })
+                    cell_faces[o].push(fi)
+                } else {
+                    let o = (i - 1u64) + nx * (j + ny * k)
+                    let nb = i + nx * (j + ny * k)
+                    let fi = faces.len()
+                    faces.push(FvmFace {
+                        owner: o, neighbor: nb.to_i64(), patch_id: 0u32,
+                        area: ax, normal: [1.0_f64, 0.0_f64, 0.0_f64],
+                        center: [xf, yc, zc], d_pn: dx, d_owner: 0.5_f64 * dx, d_neighbor: 0.5_f64 * dx,
+                    })
+                    cell_faces[o].push(fi)
+                    cell_faces[nb].push(fi)
+                }
+            }
+        }
+    }
+
+    // Y-normal faces.
+    let ay = dx * dz
+    for k in 0..nz {
+        let zc = (k.to_f64() + 0.5_f64) * dz
+        for j in 0..(ny + 1u64) {
+            let yf = j.to_f64() * dy
+            for i in 0..nx {
+                if j == 0 {
+                    let o = i + nx * (0u64 + ny * k)
+                    let fi = faces.len()
+                    faces.push(FvmFace {
+                        owner: o, neighbor: -1i64, patch_id: 2u32,
+                        area: ay, normal: [0.0_f64, -1.0_f64, 0.0_f64],
+                        center: [(i.to_f64() + 0.5_f64) * dx, yf, zc], d_pn: 0.5_f64 * dy, d_owner: 0.5_f64 * dy, d_neighbor: 0.0_f64,
+                    })
+                    cell_faces[o].push(fi)
+                } else if j == ny {
+                    let o = i + nx * ((ny - 1u64) + ny * k)
+                    let fi = faces.len()
+                    faces.push(FvmFace {
+                        owner: o, neighbor: -1i64, patch_id: 3u32,
+                        area: ay, normal: [0.0_f64, 1.0_f64, 0.0_f64],
+                        center: [(i.to_f64() + 0.5_f64) * dx, yf, zc], d_pn: 0.5_f64 * dy, d_owner: 0.5_f64 * dy, d_neighbor: 0.0_f64,
+                    })
+                    cell_faces[o].push(fi)
+                } else {
+                    let o = i + nx * ((j - 1u64) + ny * k)
+                    let nb = i + nx * (j + ny * k)
+                    let fi = faces.len()
+                    faces.push(FvmFace {
+                        owner: o, neighbor: nb.to_i64(), patch_id: 0u32,
+                        area: ay, normal: [0.0_f64, 1.0_f64, 0.0_f64],
+                        center: [(i.to_f64() + 0.5_f64) * dx, yf, zc], d_pn: dy, d_owner: 0.5_f64 * dy, d_neighbor: 0.5_f64 * dy,
+                    })
+                    cell_faces[o].push(fi)
+                    cell_faces[nb].push(fi)
+                }
+            }
+        }
+    }
+
+    // Z-normal faces (only in 3D when nz > 1).
+    if nz > 1u64 {
+        let az = dx * dy
+        for k in 0..(nz + 1u64) {
+            let zf = k.to_f64() * dz
+            for j in 0..ny {
+                let yc = (j.to_f64() + 0.5_f64) * dy
+                for i in 0..nx {
+                    let xc = (i.to_f64() + 0.5_f64) * dx
+                    if k == 0 {
+                        let o = i + nx * (j + ny * 0u64)
+                        let fi = faces.len()
+                        faces.push(FvmFace {
+                            owner: o, neighbor: -1i64, patch_id: 4u32,
+                            area: az, normal: [0.0_f64, 0.0_f64, -1.0_f64],
+                            center: [xc, yc, zf], d_pn: 0.5_f64 * dz, d_owner: 0.5_f64 * dz, d_neighbor: 0.0_f64,
+                        })
+                        cell_faces[o].push(fi)
+                    } else if k == nz {
+                        let o = i + nx * (j + ny * (nz - 1u64))
+                        let fi = faces.len()
+                        faces.push(FvmFace {
+                            owner: o, neighbor: -1i64, patch_id: 5u32,
+                            area: az, normal: [0.0_f64, 0.0_f64, 1.0_f64],
+                            center: [xc, yc, zf], d_pn: 0.5_f64 * dz, d_owner: 0.5_f64 * dz, d_neighbor: 0.0_f64,
+                        })
+                        cell_faces[o].push(fi)
+                    } else {
+                        let o = i + nx * (j + ny * (k - 1u64))
+                        let nb = i + nx * (j + ny * k)
+                        let fi = faces.len()
+                        faces.push(FvmFace {
+                            owner: o, neighbor: nb.to_i64(), patch_id: 0u32,
+                            area: az, normal: [0.0_f64, 0.0_f64, 1.0_f64],
+                            center: [xc, yc, zf], d_pn: dz, d_owner: 0.5_f64 * dz, d_neighbor: 0.5_f64 * dz,
+                        })
+                        cell_faces[o].push(fi)
+                        cell_faces[nb].push(fi)
+                    }
+                }
+            }
+        }
+    }
+
+    let dim: u8 = if nz > 1u64 { 3u8 } else { 2u8 }
+    FvmMesh { dim, cells, faces, patch_names, cell_faces }
+}
+
+fn sorted_face_key(nodes: [u64], cnt: u64) -> str {
+    let v = Vec.with_capacity<u64>(cnt)
+    for i in 0..cnt { v.push(nodes[i]) }
+    v.sort()
+    let s = "".clone()
+    for i in 0..cnt {
+        if i > 0 { s.push("_") }
+        s.push("${v[i]}")
+    }
+    s
+}
+
+fn poly_face_geom(m: mesh.Mesh, vnodes: [u64], cnt: u64, cell_center: [f64; 3]) -> ([f64; 3], [f64; 3], f64) {
+    let cx = 0.0_f64; let cy = 0.0_f64; let cz = 0.0_f64
+    for i in 0..cnt {
+        let p = m.nodes[vnodes[i]]
+        cx += p[0]; cy += p[1]; cz += p[2]
+    }
+    let fc: [f64; 3] = [cx / cnt.to_f64(), cy / cnt.to_f64(), cz / cnt.to_f64()]
+    if cnt == 2u64 {
+        let p0 = m.nodes[vnodes[0]]
+        let p1 = m.nodes[vnodes[1]]
+        let ex = p1[0] - p0[0]
+        let ey = p1[1] - p0[1]
+        let area = (ex * ex + ey * ey).sqrt()
+        let nx = if area > 0.0_f64 { ey / area } else { 0.0_f64 }
+        let ny = if area > 0.0_f64 { -ex / area } else { 0.0_f64 }
+        if nx * (fc[0] - cell_center[0]) + ny * (fc[1] - cell_center[1]) < 0.0_f64 {
+            return (fc, [-nx, -ny, 0.0_f64], area)
+        }
+        return (fc, [nx, ny, 0.0_f64], area)
+    }
+    let ax = 0.0_f64; let ay = 0.0_f64; let az = 0.0_f64
+    for i in 0..cnt {
+        let p0 = m.nodes[vnodes[i]]
+        let p1 = m.nodes[vnodes[(i + 1u64) % cnt]]
+        let u0 = p0[0] - fc[0]; let u1 = p0[1] - fc[1]; let u2 = p0[2] - fc[2]
+        let w0 = p1[0] - fc[0]; let w1 = p1[1] - fc[1]; let w2 = p1[2] - fc[2]
+        ax += 0.5_f64 * (u1 * w2 - u2 * w1)
+        ay += 0.5_f64 * (u2 * w0 - u0 * w2)
+        az += 0.5_f64 * (u0 * w1 - u1 * w0)
+    }
+    let area = (ax * ax + ay * ay + az * az).sqrt()
+    let nx = if area > 0.0_f64 { ax / area } else { 0.0_f64 }
+    let ny = if area > 0.0_f64 { ay / area } else { 0.0_f64 }
+    let nz = if area > 0.0_f64 { az / area } else { 0.0_f64 }
+    if nx * (fc[0] - cell_center[0]) + ny * (fc[1] - cell_center[1]) + nz * (fc[2] - cell_center[2]) < 0.0_f64 {
+        return (fc, [-nx, -ny, -nz], area)
+    }
+    (fc, [nx, ny, nz], area)
+}
+
+fn dist3(a: [f64; 3], b: [f64; 3]) -> f64 {
+    let dx = a[0] - b[0]; let dy = a[1] - b[1]; let dz = a[2] - b[2]
+    (dx * dx + dy * dy + dz * dz).sqrt()
+}
+
+// Build an unstructured cell-centered FVM mesh from a mesh.Mesh domain.
+pub fn build_unstructured_fvm_from_mesh(m: mesh.Mesh, domain_dim: u8) -> FvmMesh {
+    let cells = Vec.new<FvmCell>()
+    let cell_faces = Vec.new<Vec<u64>>()
+    let patch_names = Vec.new<str>()
+    let bnd_map = Map.new<str, u32>()
+
+    for si in 0..m.sets.len() {
+        let st = m.sets[si]
+        if st.dim == domain_dim - 1u8 {
+            let pid = patch_names.len().to_u32()
+            patch_names.push(st.name.clone())
+            for k in 0..st.elems.len() {
+                let el = m.elements[st.elems[k]]
+                let ncnt: u64 = match el.kind {
+                    .Line2 => 2u64, .Line3 => 2u64,
+                    .Tri3 => 3u64, .Tri6 => 3u64,
+                    .Quad4 => 4u64, .Quad8 => 4u64,
+                    _ => 0u64,
+                }
+                if ncnt > 0u64 {
+                    bnd_map.insert(sorted_face_key(el.nodes, ncnt), pid)
+                }
+            }
+        }
+    }
+
+    let face_map = Map.new<str, u64>()
+    let faces = Vec.new<FvmFace>()
+    for ei in 0..m.elements.len() {
+        let el = m.elements[ei]
+        if el.dim != domain_dim { continue }
+        let q = mesh.eval_element_quality(m, el)
+        let n_corners: u64 = match el.kind {
+            .Tri3 => 3u64, .Tri6 => 3u64,
+            .Quad4 => 4u64, .Quad8 => 4u64,
+            .Tet4 => 4u64, .Tet10 => 4u64,
+            .Hex8 => 8u64, .Prism6 => 6u64, .Pyramid5 => 5u64,
+            _ => 0u64,
+        }
+        if n_corners == 0u64 { continue }
+        let cx = 0.0_f64; let cy = 0.0_f64; let cz = 0.0_f64
+        for a in 0..n_corners {
+            let p = m.nodes[el.nodes[a]]
+            cx += p[0]; cy += p[1]; cz += p[2]
+        }
+        let cc: [f64; 3] = [cx / n_corners.to_f64(), cy / n_corners.to_f64(), cz / n_corners.to_f64()]
+        let cid = cells.len()
+        cells.push(FvmCell { center: cc, vol: q.measure, region_id: 0u32 })
+        cell_faces.push(Vec.new<u64>())
+
+        // Extract topological cell faces.
+        let flists: [[u64; 4]; 6] = [[0u64; 4]; 6]
+        let fcnts: [u64; 6] = [0u64; 6]
+        let nf: u64 = 0
+        match el.kind {
+            .Tri3 => {
+                nf = 3u64; fcnts[0] = 2; fcnts[1] = 2; fcnts[2] = 2
+                flists[0] = [el.nodes[0], el.nodes[1], 0, 0]
+                flists[1] = [el.nodes[1], el.nodes[2], 0, 0]
+                flists[2] = [el.nodes[2], el.nodes[0], 0, 0]
+            }
+            .Quad4 => {
+                nf = 4u64; fcnts[0] = 2; fcnts[1] = 2; fcnts[2] = 2; fcnts[3] = 2
+                flists[0] = [el.nodes[0], el.nodes[1], 0, 0]
+                flists[1] = [el.nodes[1], el.nodes[2], 0, 0]
+                flists[2] = [el.nodes[2], el.nodes[3], 0, 0]
+                flists[3] = [el.nodes[3], el.nodes[0], 0, 0]
+            }
+            .Tet4 => {
+                nf = 4u64; fcnts[0] = 3; fcnts[1] = 3; fcnts[2] = 3; fcnts[3] = 3
+                flists[0] = [el.nodes[0], el.nodes[1], el.nodes[2], 0]
+                flists[1] = [el.nodes[0], el.nodes[1], el.nodes[3], 0]
+                flists[2] = [el.nodes[1], el.nodes[2], el.nodes[3], 0]
+                flists[3] = [el.nodes[2], el.nodes[0], el.nodes[3], 0]
+            }
+            .Hex8 => {
+                nf = 6u64; for k in 0..6u64 { fcnts[k] = 4 }
+                flists[0] = [el.nodes[0], el.nodes[1], el.nodes[2], el.nodes[3]]
+                flists[1] = [el.nodes[4], el.nodes[5], el.nodes[6], el.nodes[7]]
+                flists[2] = [el.nodes[0], el.nodes[1], el.nodes[5], el.nodes[4]]
+                flists[3] = [el.nodes[1], el.nodes[2], el.nodes[6], el.nodes[5]]
+                flists[4] = [el.nodes[2], el.nodes[3], el.nodes[7], el.nodes[6]]
+                flists[5] = [el.nodes[3], el.nodes[0], el.nodes[4], el.nodes[7]]
+            }
+            _ => {}
+        }
+        for fi_local in 0..nf {
+            let cnt = fcnts[fi_local]
+            let key = sorted_face_key(flists[fi_local], cnt)
+            match face_map.lookup(key.clone()) {
+                .Some(existing) => {
+                    let f = faces[existing]
+                    let oc = cells[f.owner].center
+                    let d_nb = dist3(f.center, cc)
+                    let d_pn = dist3(oc, cc)
+                    faces[existing] = FvmFace {
+                        owner: f.owner,
+                        neighbor: cid.to_i64(),
+                        patch_id: 0u32,
+                        area: f.area,
+                        normal: f.normal,
+                        center: f.center,
+                        d_pn: if d_pn > 1.0e-18_f64 { d_pn } else { 1.0e-18_f64 },
+                        d_owner: f.d_owner,
+                        d_neighbor: d_nb,
+                    }
+                    cell_faces[cid].push(existing)
+                }
+                .None => {
+                    let (fc, fnrm, farea) = poly_face_geom(m, flists[fi_local], cnt, cc)
+                    let d_o = dist3(fc, cc)
+                    let pid = bnd_map.lookup(key.clone()) ?? 0u32
+                    let fi = faces.len()
+                    faces.push(FvmFace {
+                        owner: cid,
+                        neighbor: -1i64,
+                        patch_id: pid,
+                        area: farea,
+                        normal: fnrm,
+                        center: fc,
+                        d_pn: if d_o > 1.0e-18_f64 { d_o } else { 1.0e-18_f64 },
+                        d_owner: d_o,
+                        d_neighbor: 0.0_f64,
+                    })
+                    face_map.insert(key, fi)
+                    cell_faces[cid].push(fi)
+                }
+            }
+        }
+    }
+    FvmMesh { dim: domain_dim, cells, faces, patch_names, cell_faces }
+}

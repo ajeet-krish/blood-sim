@@ -1,0 +1,370 @@
+namespace bloodcfd.fvm
+
+// Collocated SIMPLE incompressible Navier-Stokes solver with Rhie-Chow
+// interpolation, plus Spalart-Allmaras and k-omega SST turbulence kernels.
+
+@derive(Show, Eq, Copy)
+pub enum FlowBcKind { VelocityInlet, PressureOutlet, NoSlipWall, MovingWall, Symmetry }
+
+@derive(Show, Copy)
+pub struct PatchFlowBc {
+    pub patch_id: u32
+    pub kind: FlowBcKind
+    pub vel: [f64; 3]
+    pub pressure_pa: f64
+}
+
+@derive(Show, Copy)
+pub struct SimpleConfig {
+    pub max_outer: u64
+    pub tol: f64
+    pub alpha_u: f64
+    pub alpha_p: f64
+}
+
+pub struct FlowSolution {
+    pub u: Vec<f64>
+    pub v: Vec<f64>
+    pub w: Vec<f64>
+    pub p: Vec<f64>
+    pub face_mdot: Vec<f64>
+    pub continuity_res: f64
+    pub momentum_res: f64
+    pub iterations: u64
+    pub converged: bool
+    pub failure_code: str
+}
+
+pub fn default_simple_config() -> SimpleConfig {
+    SimpleConfig { max_outer: 200u64, tol: 1.0e-5_f64, alpha_u: 0.7_f64, alpha_p: 0.3_f64 }
+}
+
+// Spalart-Allmaras eddy viscosity mu_t = rho * nu_tilde * f_v1.
+pub fn sa_eddy_viscosity(rho: f64, nu: f64, nu_tilde: f64) -> f64 {
+    if nu_tilde <= 0.0_f64 || nu <= 0.0_f64 { return 0.0_f64 }
+    let chi = nu_tilde / nu
+    let cv1 = 7.1_f64
+    let chi3 = chi * chi * chi
+    let fv1 = chi3 / (chi3 + cv1 * cv1 * cv1)
+    rho * nu_tilde * fv1
+}
+
+// Menter k-omega SST eddy viscosity mu_t = rho * a1 * k / max(a1 * omega, strain * f2).
+pub fn sst_eddy_viscosity(rho: f64, k: f64, omega: f64, strain: f64, f2: f64) -> f64 {
+    if k <= 0.0_f64 || omega <= 0.0_f64 { return 0.0_f64 }
+    let a1 = 0.31_f64
+    let denom = a1 * omega
+    let s_term = strain * f2
+    let m = if s_term > denom { s_term } else { denom }
+    if m <= 0.0_f64 { 0.0_f64 } else { (rho * a1 * k) / m }
+}
+
+fn find_flow_bc(bcs: [PatchFlowBc], pid: u32) -> PatchFlowBc {
+    for i in 0..bcs.len() {
+        if bcs[i].patch_id == pid { return bcs[i] }
+    }
+    PatchFlowBc { patch_id: pid, kind: .NoSlipWall, vel: [0.0_f64; 3], pressure_pa: 0.0_f64 }
+}
+
+fn compute_grad_p(grid: FvmMesh, p: [f64], bcs: [PatchFlowBc]) -> (Vec<f64>, Vec<f64>, Vec<f64>) {
+    let n = grid.cells.len()
+    let gx = Vec.filled(n, 0.0_f64)
+    let gy = Vec.filled(n, 0.0_f64)
+    let gz = Vec.filled(n, 0.0_f64)
+    for fi in 0..grid.faces.len() {
+        let f = grid.faces[fi]
+        let o = f.owner
+        if f.neighbor >= 0i64 {
+            let nb = f.neighbor.to_u64()
+            let pf = 0.5_f64 * (p[o] + p[nb])
+            gx[o] += pf * f.normal[0] * f.area
+            gy[o] += pf * f.normal[1] * f.area
+            gz[o] += pf * f.normal[2] * f.area
+            gx[nb] -= pf * f.normal[0] * f.area
+            gy[nb] -= pf * f.normal[1] * f.area
+            gz[nb] -= pf * f.normal[2] * f.area
+        } else {
+            let bc = find_flow_bc(bcs, f.patch_id)
+            let pf = if bc.kind is .PressureOutlet { bc.pressure_pa } else { p[o] }
+            gx[o] += pf * f.normal[0] * f.area
+            gy[o] += pf * f.normal[1] * f.area
+            gz[o] += pf * f.normal[2] * f.area
+        }
+    }
+    for i in 0..n {
+        let inv_v = 1.0_f64 / grid.cells[i].vol
+        gx[i] *= inv_v
+        gy[i] *= inv_v
+        gz[i] *= inv_v
+    }
+    (gx, gy, gz)
+}
+
+pub fn solve_simple_laminar(grid: FvmMesh, rho: f64, mu: f64, bcs: [PatchFlowBc], cfg: SimpleConfig) -> FlowSolution {
+    let n = grid.cells.len()
+    let nf = grid.faces.len()
+    if n == 0 || nf == 0 {
+        return FlowSolution {
+            u: Vec.new<f64>(), v: Vec.new<f64>(), w: Vec.new<f64>(), p: Vec.new<f64>(),
+            face_mdot: Vec.new<f64>(), continuity_res: 1.0_f64, momentum_res: 1.0_f64,
+            iterations: 0, converged: false, failure_code: "empty_fvm_grid".clone(),
+        }
+    }
+
+    let u = Vec.filled(n, 0.0_f64)
+    let v = Vec.filled(n, 0.0_f64)
+    let w = Vec.filled(n, 0.0_f64)
+    let p = Vec.filled(n, 0.0_f64)
+    let face_mdot = Vec.filled(nf, 0.0_f64)
+
+    let has_outlet = false
+    let ref_u = 1.0_f64
+    let ref_mdot = 1.0_f64
+    let inlet_area = 0.0_f64
+    for i in 0..bcs.len() {
+        if bcs[i].kind is .PressureOutlet { has_outlet = true }
+        if bcs[i].kind is .VelocityInlet {
+            let spd = (bcs[i].vel[0] * bcs[i].vel[0] + bcs[i].vel[1] * bcs[i].vel[1] + bcs[i].vel[2] * bcs[i].vel[2]).sqrt()
+            if spd > ref_u { ref_u = spd }
+        }
+    }
+    for fi in 0..nf {
+        let f = grid.faces[fi]
+        if f.neighbor < 0i64 {
+            let bc = find_flow_bc(bcs, f.patch_id)
+            if bc.kind is .VelocityInlet {
+                let vn = bc.vel[0] * f.normal[0] + bc.vel[1] * f.normal[1] + bc.vel[2] * f.normal[2]
+                face_mdot[fi] = rho * vn * f.area
+                inlet_area += f.area
+            }
+        }
+    }
+    if inlet_area > 0.0_f64 { ref_mdot = rho * ref_u * inlet_area }
+
+    let ap_mom = Vec.filled(n, 1.0_f64)
+    let cont_res = 1.0_f64
+    let mom_res = 1.0_f64
+    let converged = false
+    let it: u64 = 0
+
+    while it < cfg.max_outer {
+        let (gpx, gpy, gpz) = compute_grad_p(grid, p.view_of(), bcs)
+
+        // Assemble and solve momentum for u, v (and w in 3D).
+        let max_mom_chg = 0.0_f64
+        let n_comp: u64 = if grid.dim >= 3u8 { 3u64 } else { 2u64 }
+        for comp in 0..n_comp {
+            let diag = Vec.filled(n, 0.0_f64)
+            let rhs = Vec.filled(n, 0.0_f64)
+            let ts = Vec.new<linalg.Triplet>()
+            for fi in 0..nf {
+                let f = grid.faces[fi]
+                let o = f.owner
+                let d_f = mu * f.area / f.d_pn
+                if f.neighbor >= 0i64 {
+                    let nb = f.neighbor.to_u64()
+                    let mdot = face_mdot[fi]
+                    let f_out = if mdot > 0.0_f64 { mdot } else { 0.0_f64 }
+                    let f_in = if mdot < 0.0_f64 { -mdot } else { 0.0_f64 }
+                    let a_on = d_f + f_in
+                    let a_no = d_f + f_out
+                    diag[o] += d_f + f_out
+                    diag[nb] += d_f + f_in
+                    ts.push(linalg.Triplet { row: o, col: nb, val: -a_on })
+                    ts.push(linalg.Triplet { row: nb, col: o, val: -a_no })
+                } else {
+                    let bc = find_flow_bc(bcs, f.patch_id)
+                    match bc.kind {
+                        .VelocityInlet => {
+                            let mdot_b = rho * (bc.vel[0] * f.normal[0] + bc.vel[1] * f.normal[1] + bc.vel[2] * f.normal[2]) * f.area
+                            let c_in = d_f + (if mdot_b < 0.0_f64 { -mdot_b } else { 0.0_f64 })
+                            diag[o] += c_in
+                            rhs[o] += c_in * bc.vel[comp]
+                        }
+                        .PressureOutlet => {
+                            let mdot_b = face_mdot[fi]
+                            if mdot_b > 0.0_f64 { diag[o] += mdot_b }
+                        }
+                        .NoSlipWall => {
+                            // Zero velocity on wall (tangential shear + zero normal flux).
+                            let n_comp_abs = f.normal[comp].abs()
+                            if n_comp_abs < 0.5_f64 {
+                                diag[o] += d_f
+                            }
+                        }
+                        .MovingWall => {
+                            let n_comp_abs = f.normal[comp].abs()
+                            if n_comp_abs < 0.5_f64 {
+                                diag[o] += d_f
+                                rhs[o] += d_f * bc.vel[comp]
+                            }
+                        }
+                        .Symmetry => {}
+                    }
+                }
+            }
+            for i in 0..n {
+                let gp_c = if comp == 0u64 { gpx[i] } else if comp == 1u64 { gpy[i] } else { gpz[i] }
+                rhs[i] -= gp_c * grid.cells[i].vol
+                let u_old = if comp == 0u64 { u[i] } else if comp == 1u64 { v[i] } else { w[i] }
+                let ap_raw = if diag[i] > 1.0e-18_f64 { diag[i] } else { 1.0e-18_f64 }
+                let ap_rel = ap_raw / cfg.alpha_u
+                rhs[i] += ((1.0_f64 - cfg.alpha_u) / cfg.alpha_u) * ap_raw * u_old
+                ts.push(linalg.Triplet { row: i, col: i, val: ap_rel })
+                if comp == 0u64 { ap_mom[i] = ap_rel }
+            }
+            let amat = linalg.build_csr(n, mut ts)
+            let sol = linalg.solve_bicgstab(amat, rhs.view_of(), linalg.SolveOptions { max_iter: 1000u64, tol: 1.0e-8_f64, precond: .Ic0 })
+            if !sol.converged || sol.nonfinite {
+                return FlowSolution {
+                    u, v, w, p, face_mdot,
+                    continuity_res: cont_res, momentum_res: mom_res,
+                    iterations: it, converged: false, failure_code: "momentum_solve_failed".clone(),
+                }
+            }
+            for i in 0..n {
+                let u_old = if comp == 0u64 { u[i] } else if comp == 1u64 { v[i] } else { w[i] }
+                let chg = (sol.x[i] - u_old).abs() / ref_u
+                if chg > max_mom_chg { max_mom_chg = chg }
+                if comp == 0u64 { u[i] = sol.x[i] } else if comp == 1u64 { v[i] = sol.x[i] } else { w[i] = sol.x[i] }
+            }
+        }
+        mom_res = max_mom_chg
+
+        // Rhie-Chow face mass flux predictor.
+        let p_rhs = Vec.filled(n, 0.0_f64)
+        let p_ts = Vec.new<linalg.Triplet>()
+        let p_diag = Vec.filled(n, 0.0_f64)
+        let d_face = Vec.filled(nf, 0.0_f64)
+
+        for fi in 0..nf {
+            let f = grid.faces[fi]
+            let o = f.owner
+            let d_o = grid.cells[o].vol / ap_mom[o]
+            if f.neighbor >= 0i64 {
+                let nb = f.neighbor.to_u64()
+                let d_nb = grid.cells[nb].vol / ap_mom[nb]
+                let d_avg = 0.5_f64 * (d_o + d_nb)
+                let u_avg = 0.5_f64 * (u[o] + u[nb])
+                let v_avg = 0.5_f64 * (v[o] + v[nb])
+                let w_avg = 0.5_f64 * (w[o] + w[nb])
+                let un_avg = u_avg * f.normal[0] + v_avg * f.normal[1] + w_avg * f.normal[2]
+                let gpn_avg = 0.5_f64 * ((gpx[o] + gpx[nb]) * f.normal[0] + (gpy[o] + gpy[nb]) * f.normal[1] + (gpz[o] + gpz[nb]) * f.normal[2])
+                let dpdn = (p[nb] - p[o]) / f.d_pn
+                let un_rc = un_avg - d_avg * (dpdn - gpn_avg)
+                let mdot = rho * f.area * un_rc
+                face_mdot[fi] = mdot
+                p_rhs[o] -= mdot
+                p_rhs[nb] += mdot
+                let cf = rho * f.area * d_avg / f.d_pn
+                d_face[fi] = cf
+                p_diag[o] += cf
+                p_diag[nb] += cf
+                p_ts.push(linalg.Triplet { row: o, col: nb, val: -cf })
+                p_ts.push(linalg.Triplet { row: nb, col: o, val: -cf })
+            } else {
+                let bc = find_flow_bc(bcs, f.patch_id)
+                match bc.kind {
+                    .VelocityInlet => {
+                        let vn = bc.vel[0] * f.normal[0] + bc.vel[1] * f.normal[1] + bc.vel[2] * f.normal[2]
+                        let mdot = rho * vn * f.area
+                        face_mdot[fi] = mdot
+                        p_rhs[o] -= mdot
+                    }
+                    .PressureOutlet => {
+                        let un_o = u[o] * f.normal[0] + v[o] * f.normal[1] + w[o] * f.normal[2]
+                        let gpn_o = gpx[o] * f.normal[0] + gpy[o] * f.normal[1] + gpz[o] * f.normal[2]
+                        let dpdn = (bc.pressure_pa - p[o]) / f.d_pn
+                        let un_rc = un_o - d_o * (dpdn - gpn_o)
+                        let mdot = rho * f.area * un_rc
+                        face_mdot[fi] = mdot
+                        p_rhs[o] -= mdot
+                        let cf = rho * f.area * d_o / f.d_pn
+                        d_face[fi] = cf
+                        p_diag[o] += cf
+                    }
+                    _ => {
+                        face_mdot[fi] = 0.0_f64
+                    }
+                }
+            }
+        }
+
+        let cont_l1 = 0.0_f64
+        for i in 0..n { cont_l1 += p_rhs[i].abs() }
+        cont_res = cont_l1 / ref_mdot
+
+        if !has_outlet {
+            p_diag[0] += 1.0e6_f64
+            p_rhs[0] = 0.0_f64
+        }
+        for i in 0..n {
+            p_ts.push(linalg.Triplet { row: i, col: i, val: p_diag[i] })
+        }
+        let p_mat = linalg.build_csr(n, mut p_ts)
+        let p_sol = if n <= 4000u64 {
+            linalg.solve_sparse_ldlt(p_mat, p_rhs.view_of())
+        } else {
+            linalg.solve_pcg(p_mat, p_rhs.view_of(), linalg.SolveOptions { max_iter: 2000u64, tol: 1.0e-8_f64, precond: .Amg })
+        }
+        if !p_sol.converged || p_sol.nonfinite {
+            return FlowSolution {
+                u, v, w, p, face_mdot,
+                continuity_res: cont_res, momentum_res: mom_res,
+                iterations: it, converged: false, failure_code: "pressure_solve_failed".clone(),
+            }
+        }
+        let p_prime = p_sol.x
+
+        // Correct pressure, cell velocities, and face mass fluxes.
+        for i in 0..n { p[i] += cfg.alpha_p * p_prime[i] }
+        let gpx_p = Vec.filled(n, 0.0_f64)
+        let gpy_p = Vec.filled(n, 0.0_f64)
+        let gpz_p = Vec.filled(n, 0.0_f64)
+        for fi in 0..nf {
+            let f = grid.faces[fi]
+            let o = f.owner
+            if f.neighbor >= 0i64 {
+                let nb = f.neighbor.to_u64()
+                let ppf = 0.5_f64 * (p_prime[o] + p_prime[nb])
+                gpx_p[o] += ppf * f.normal[0] * f.area
+                gpy_p[o] += ppf * f.normal[1] * f.area
+                gpz_p[o] += ppf * f.normal[2] * f.area
+                gpx_p[nb] -= ppf * f.normal[0] * f.area
+                gpy_p[nb] -= ppf * f.normal[1] * f.area
+                gpz_p[nb] -= ppf * f.normal[2] * f.area
+                face_mdot[fi] -= d_face[fi] * (p_prime[nb] - p_prime[o])
+            } else {
+                let bc = find_flow_bc(bcs, f.patch_id)
+                let ppf = if bc.kind is .PressureOutlet { 0.0_f64 } else { p_prime[o] }
+                gpx_p[o] += ppf * f.normal[0] * f.area
+                gpy_p[o] += ppf * f.normal[1] * f.area
+                gpz_p[o] += ppf * f.normal[2] * f.area
+                if bc.kind is .PressureOutlet {
+                    face_mdot[fi] += d_face[fi] * p_prime[o]
+                }
+            }
+        }
+        for i in 0..n {
+            let fac = 1.0_f64 / ap_mom[i]
+            u[i] -= fac * gpx_p[i]
+            v[i] -= fac * gpy_p[i]
+            if grid.dim >= 3u8 { w[i] -= fac * gpz_p[i] }
+        }
+
+        it += 1u64
+        if it >= 3u64 && cont_res <= cfg.tol && mom_res <= cfg.tol {
+            converged = true
+            break
+        }
+    }
+
+    FlowSolution {
+        u, v, w, p, face_mdot,
+        continuity_res: cont_res,
+        momentum_res: mom_res,
+        iterations: it,
+        converged,
+        failure_code: if converged { "".clone() } else { "nonconverged".clone() },
+    }
+}
