@@ -1,4 +1,4 @@
-namespace blood_cfd
+namespace bloodcfd
 
 pub fn status() -> str {
     "scaffold"

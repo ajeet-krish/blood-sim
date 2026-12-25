@@ -9,7 +9,7 @@ contract describes the target.
 
 | Area | Status | Evidence |
 |---|---|---|
-| Blood workspace with members crucible, blood-cfd, anvil, packages contract/linalg/mesh/vv, examples/blood_case | Implemented | `blood check`, `blood test` |
+| Blood workspace with members crucible, bloodcfd, anvil, packages contract/linalg/mesh/vv, examples/blood_case | Implemented | `blood check`, `blood test` |
 | Toolchain pin | Implemented | `workspace.blood` toolchain 0.0.22 |
 | MSH 4.1 ASCII reader (T10, H8, Q4, Q8, Tri3, Tri6, Quad4, Quad8, Line2, Line3), physical sets, Gmsh T10 node order mapped to VTK order | Implemented | mesh unit tests, lug bracket, beam benchmark |
 | Canonical case model and JSON parser with validation | Implemented | case types, validate, integration checks |

@@ -21,7 +21,7 @@ evidence ship and the contract capability is promoted.
 | L-020 | No fatigue or durability metrics | Infinite-life and SN margins are out of scope | Fatigue round |
 | L-021 | No buckling, harmonic or transient dynamics | Stability and vibration are out of scope | Buckling and dynamics rounds |
 | L-022 | No mesh adaptation or refinement inside Crucible | Refined meshes must be generated externally and passed in | `anvil` integration round |
-| L-023 | No exchange coupling import in this release | One-way FSI and CHT mapping are out of scope | Exchange round with `blood-cfd` |
+| L-023 | No exchange coupling import in this release | One-way FSI and CHT mapping are out of scope | Exchange round with `bloodcfd` |
 | L-024 | 2D formulations require a constant thickness and Q4 or Q8 elements | Variable-thickness plates are out of scope | Shell and plate round |
 | L-025 | H8 standard formulation may exhibit shear locking in bending | Bending results on coarse H8 meshes may be stiff | Incompatible modes or enhanced assumed strain if benchmarks require |
 | L-026 | Temperatures in thermal analysis are absolute Kelvin only | Gauge temperatures and Celsius inputs are rejected | No change planned; convert at authoring |

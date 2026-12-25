@@ -39,7 +39,7 @@ blood-sim/
     cli/                     verbs, approval policy, run dirs, MCP, batch
     registry/                single source of truth for capabilities
     scaffold/                Blood case package templates
-  blood-cfd/                 scaffold only in this release (ported from vortex-cfd later)
+  bloodcfd/                 scaffold only in this release (ported from vortex-cfd later)
   anvil/                     scaffold only in this release (ported from anvil-mesh later)
   examples/                  small meshes and cases
   scripts/                   shell integration and benchmark scripts
@@ -49,14 +49,14 @@ blood-sim/
 Rules:
 - Dependency direction is `contract` and `linalg` and `mesh` and `vv` at the
   bottom; `crucible` depends on them; shared packages never depend on
-  `crucible`. `blood-cfd` and `anvil` will share `contract`, `linalg` and
+  `crucible`. `bloodcfd` and `anvil` will share `contract`, `linalg` and
   `mesh` but not depend on `crucible`.
-- Members: `crucible`, `blood-cfd`, `anvil`. In this release `blood-cfd` and
+- Members: `crucible`, `bloodcfd`, `anvil`. In this release `bloodcfd` and
   `anvil` carry only package manifests, a one-page README and the toolchain
   pin, so the workspace and naming are fixed from day one. Their code ports
   start in later rounds; `Tools/vortex-cfd` and `Tools/anvil-mesh` stay
   untouched as reference until then.
-- Binary names: `crucible`, `anvil`, and `blood-cfd`.
+- Binary names: `crucible`, `anvil`, and `bloodcfd`.
 - Toolchain: Blood 0.0.22 is installed at `~/.blood` and pinned with
   `toolchain: "0.0.22"` in `workspace.blood`. Upgrades are deliberate and
   verified by the full suite and benchmark set.
@@ -306,7 +306,7 @@ a mandatory check failed" and "never overwrite without a matching plan hash".
   dynamics, exchange coupling.
 - Additional elements (T4 if demanded, T20, H20, wedges, shells) enter only
   with patch tests, convergence benchmarks and registry entries.
-- `blood-cfd` and `anvil` ports join the workspace using shared `contract`,
+- `bloodcfd` and `anvil` ports join the workspace using shared `contract`,
   `linalg` and `mesh`. The exchange bundle replaces the v1 surface exchange
   concept under v2 naming.
 - Psychoscript study-script sandbox comes after the v2 tool surface is

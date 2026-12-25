@@ -40,7 +40,7 @@ Planned physics order after the first release:
 3. Plasticity and contact (unilateral, tied and bolted, thermal contact).
 4. Composites and fatigue.
 5. Harmonic and transient dynamics.
-6. Exchange coupling with `blood-cfd` under the workspace exchange contract.
+6. Exchange coupling with `bloodcfd` under the workspace exchange contract.
 
 ## 2. Invariants
 

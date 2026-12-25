@@ -1,4 +1,4 @@
 Package {
-    name: "blood-cfd"
+    name: "bloodcfd"
     version: "0.1.0"
 }

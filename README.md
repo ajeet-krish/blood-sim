@@ -1,7 +1,7 @@
 # blood-sim
 
 Agent-first simulation workspace written in Blood: finite element analysis
-(`crucible`), computational fluid dynamics (`blood-cfd`, scaffold) and
+(`crucible`), computational fluid dynamics (`bloodcfd`, scaffold) and
 CAD-to-mesh meshing (`anvil`, scaffold), with shared packages `contract`,
 `linalg`, `mesh` and `vv`.
 

@@ -1,7 +1,7 @@
 # blood-sim workspace guide
 
 Agent-first simulation workspace written in Blood: `crucible` (FEA),
-`blood-cfd` (CFD, scaffold) and `anvil` (meshing, scaffold), plus shared
+`bloodcfd` (CFD, scaffold) and `anvil` (meshing, scaffold), plus shared
 packages `contract`, `linalg`, `mesh` and `vv`.
 
 ## Status
