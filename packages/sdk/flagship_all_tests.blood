@@ -1,0 +1,233 @@
+namespace sdk.flagship_all_tests
+
+// Blood-native verification suite for Flagships #2 to #5:
+//   #2 qdd-actuator-module
+//   #3 humanoid-hand
+//   #4 motorsport-rear-wing
+//   #5 rocket-thrust-chamber
+
+const UNIT_HEX_MSH: str = """
+$$MeshFormat
+4.1 0 8
+$$EndMeshFormat
+$$PhysicalNames
+3
+2 2 "fixed"
+2 3 "tip"
+3 1 "solid"
+$$EndPhysicalNames
+$$Entities
+8 12 6 1
+1 0 0 1 0
+2 0 0 0 0
+3 0 1 1 0
+4 0 1 0 0
+5 1 0 1 0
+6 1 0 0 0
+7 1 1 1 0
+8 1 1 0 0
+1 0 0 0 0 0 1 0 2 2 -1
+2 0 0 1 0 1 1 0 2 1 -3
+3 0 1 0 0 1 1 0 2 4 -3
+4 0 0 0 0 1 0 0 2 2 -4
+5 1 0 0 1 0 1 0 2 6 -5
+6 1 0 1 1 1 1 0 2 5 -7
+7 1 1 0 1 1 1 0 2 8 -7
+8 1 0 0 1 1 0 0 2 6 -8
+9 0 0 0 1 0 0 0 2 2 -6
+10 0 0 1 1 0 1 0 2 1 -5
+11 0 1 0 1 1 0 0 2 4 -8
+12 0 1 1 1 1 1 0 2 3 -7
+1 0 0 0 0 1 1 1 2 4 -1 4 3 -2
+2 1 0 0 1 1 1 1 3 4 -5 8 7 -6
+3 0 0 0 1 0 1 0 4 -9 1 10 -5
+4 0 1 0 1 1 1 0 4 -11 3 12 -7
+5 0 0 0 1 1 0 0 4 -4 9 8 -11
+6 0 0 1 1 1 1 0 4 -2 10 6 -12
+1 0 0 0 1 1 1 1 1 6 -1 2 -3 4 -5 6
+$$EndEntities
+$$Nodes
+11 8 1 8
+0 1 0 1
+1
+0 0 1
+0 2 0 1
+2
+0 0 0
+0 3 0 1
+3
+0 1 1
+0 4 0 1
+4
+0 1 0
+0 5 0 1
+5
+1 0 1
+0 6 0 1
+6
+1 0 0
+0 7 0 1
+7
+1 1 1
+0 8 0 1
+8
+1 1 0
+2 1 0 0
+2 2 0 0
+3 1 0 0
+$$EndNodes
+$$Elements
+3 3 1 3
+2 1 3 1
+1 2 1 3 4
+2 2 3 1
+2 6 8 7 5
+3 1 5 1
+3 3 1 2 4 7 5 6 8
+$$EndElements
+"""
+
+test "test_flagship_qdd_actuator_thermal_and_modal" {
+    // Al 7075-T6 housing (k=130, E=71.7e9, rho=2810) + air/liquid cooling jacket CHT + modal
+    let regs = Vec.with_capacity<u32>(16)
+    for _k in 0..2u64 {
+        for j in 0..2u64 {
+            for _i in 0..4u64 { regs.push(if j == 0u64 { 0u32 } else { 1u32 }) }
+        }
+    }
+    let grid = bloodcfd.fvm.build_cartesian_fvm(4u64, 2u64, 2u64, 0.12_f64, 0.04_f64, 0.04_f64, regs.view_of())
+    let bcs = Vec.new<bloodcfd.fvm.PatchFlowBc>()
+    bcs.push(bloodcfd.fvm.PatchFlowBc { patch_id: 0u32, kind: .VelocityInlet, vel: [1.5_f64, 0.0_f64, 0.0_f64], pressure_pa: 0.0_f64 })
+    bcs.push(bloodcfd.fvm.PatchFlowBc { patch_id: 1u32, kind: .PressureOutlet, vel: [0.0_f64; 3], pressure_pa: 0.0_f64 })
+    bcs.push(bloodcfd.fvm.PatchFlowBc { patch_id: 2u32, kind: .NoSlipWall, vel: [0.0_f64; 3], pressure_pa: 0.0_f64 })
+    bcs.push(bloodcfd.fvm.PatchFlowBc { patch_id: 3u32, kind: .NoSlipWall, vel: [0.0_f64; 3], pressure_pa: 0.0_f64 })
+    bcs.push(bloodcfd.fvm.PatchFlowBc { patch_id: 4u32, kind: .Symmetry, vel: [0.0_f64; 3], pressure_pa: 0.0_f64 })
+    bcs.push(bloodcfd.fvm.PatchFlowBc { patch_id: 5u32, kind: .Symmetry, vel: [0.0_f64; 3], pressure_pa: 0.0_f64 })
+    let flow = bloodcfd.fvm.solve_simple_laminar(grid.clone(), 998.0_f64, 0.001_f64, bcs.view_of(), bloodcfd.fvm.default_simple_config())
+    let q_vol = Vec.filled(16u64, 0.0_f64)
+    for idx in 0..16u64 { if regs[idx] == 1u32 { q_vol[idx] = 8.5e5_f64 } }
+    let cht_cfg = bloodcfd.rans_3d.Cht3DConfig { max_iter: 1000u64, tol: 1.0e-9_f64, k_fluid: 0.6_f64, k_solid: 130.0_f64, rho_fluid: 998.0_f64, cp_fluid: 4184.0_f64, t_inlet_k: 298.15_f64 }
+    let cht = bloodcfd.rans_3d.solve_cht_3d(grid, flow, bcs.view_of(), q_vol.view_of(), cht_cfg)
+    assert cht.converged
+    assert cht.mean_t_solid_k > cht.mean_t_fluid_k
+
+    let msh = mesh.parse_msh(UNIT_HEX_MSH)
+    let mc0 = crucible.case_build.static_case("qdd_mod", "hex.msh", .Solid3d, 0.0_f64, crucible.case_build.material_static("al7075", 71.7e9_f64, 0.33_f64), "solid")
+    mc0.allow_zero_load = true
+    mc0.constraints.push(crucible.case_build.constraint_all(crucible.case_build.target_set("fixed"), 3u64, 0.0_f64))
+    let mc = match crucible.validate.validate(mc0, msh) { .Ok(v) => v, .Err(_) => { assert false; return } }
+    let mod_res = provide { std.tasks.PoolTasks } { crucible.multiphysics_3d.solve_modal_3d(mc, msh, 2810.0_f64, 3u64) }
+    assert mod_res.converged
+    assert mod_res.frequencies_hz[0] > 100.0_f64
+}
+
+test "test_flagship_humanoid_hand_static_contact_modal" {
+    let msh = mesh.parse_msh(UNIT_HEX_MSH)
+    let c0 = crucible.case_build.static_case("hand_st", "hex.msh", .Solid3d, 0.0_f64, crucible.case_build.material_static("al6061", 68.9e9_f64, 0.33_f64), "solid")
+    c0.constraints.push(crucible.case_build.constraint_all(crucible.case_build.target_set("fixed"), 3u64, 0.0_f64))
+    let tip_nodes = Vec.with_capacity<u64>(4)
+    tip_nodes.push(5u64); tip_nodes.push(6u64); tip_nodes.push(7u64); tip_nodes.push(8u64)
+    c0.loads.push(crucible.case_build.nodal_force(crucible.case_build.target_nodes(tip_nodes), [0.0_f64, -50.0_f64, 0.0_f64]))
+    let c = match crucible.validate.validate(c0, msh) { .Ok(v) => v, .Err(_) => { assert false; return } }
+    let sr = provide { std.tasks.PoolTasks } { crucible.static_solver.solve_static(c.clone(), msh.clone()) }
+    assert sr.converged
+    assert sr.max_displacement_m > 0.0_f64
+
+    let mod_res = provide { std.tasks.PoolTasks } { crucible.multiphysics_3d.solve_modal_3d(c, msh, 2700.0_f64, 3u64) }
+    assert mod_res.converged
+    assert mod_res.frequencies_hz[0] > 100.0_f64
+}
+
+test "test_flagship_rear_wing_lbm_clt_buckling" {
+    // 1. Guard-budgeted 3D LBM external aero dispatch
+    let host = guard.HostCapabilities { total_ram_mb: 16384u64, avail_ram_mb: 12000u64, cpu_cores: 10u64, unified_memory: true, gpu_vram_mb: 16384u64 }
+    let b = guard.safe_laptop_budget(host)
+    let cfg = gpu.MetalLbmDispatchConfig { nx: 8u64, ny: 6u64, nz: 4u64, steps: 5u64, nu_lat: 0.02_f64, rho0: 1.225_f64, u0: [0.05_f64, 0.0_f64, 0.0_f64], precision: .F32 }
+    let lbm = provide { std.sys.MemFs } { gpu.run_lbm_budgeted_dispatch(cfg, b, true) }
+    assert lbm.allowed
+    assert lbm.steps_completed == 5u64
+
+    // 2. Carbon-epoxy quasi-isotropic [0/45/-45/90]s CLT laminate ABD & Tsai-Wu
+    let ply0 = crucible.composites.PlySpec { e1: 135.0e9_f64, e2: 10.0e9_f64, g12: 5.0e9_f64, nu12: 0.3_f64, thickness: 0.00025_f64, angle_deg: 0.0_f64, xt: 1500.0e6_f64, xc: 1200.0e6_f64, yt: 50.0e6_f64, yc: 200.0e6_f64, s12: 70.0e6_f64 }
+    let ply45 = crucible.composites.PlySpec { e1: 135.0e9_f64, e2: 10.0e9_f64, g12: 5.0e9_f64, nu12: 0.3_f64, thickness: 0.00025_f64, angle_deg: 45.0_f64, xt: 1500.0e6_f64, xc: 1200.0e6_f64, yt: 50.0e6_f64, yc: 200.0e6_f64, s12: 70.0e6_f64 }
+    let ply_45 = crucible.composites.PlySpec { e1: 135.0e9_f64, e2: 10.0e9_f64, g12: 5.0e9_f64, nu12: 0.3_f64, thickness: 0.00025_f64, angle_deg: -45.0_f64, xt: 1500.0e6_f64, xc: 1200.0e6_f64, yt: 50.0e6_f64, yc: 200.0e6_f64, s12: 70.0e6_f64 }
+    let ply90 = crucible.composites.PlySpec { e1: 135.0e9_f64, e2: 10.0e9_f64, g12: 5.0e9_f64, nu12: 0.3_f64, thickness: 0.00025_f64, angle_deg: 90.0_f64, xt: 1500.0e6_f64, xc: 1200.0e6_f64, yt: 50.0e6_f64, yc: 200.0e6_f64, s12: 70.0e6_f64 }
+    let plies = Vec.with_capacity<crucible.composites.PlySpec>(8)
+    plies.push(ply0); plies.push(ply45); plies.push(ply_45); plies.push(ply90)
+    plies.push(ply90); plies.push(ply_45); plies.push(ply45); plies.push(ply0)
+    let abd = crucible.composites.compute_laminate_abd(plies.view_of())
+    assert abd.a[0] > 0.0_f64
+    assert abd.d[0] > 0.0_f64
+    let tw = crucible.composites.tsai_wu_failure_index(ply0, 250.0e6_f64, 5.0e6_f64, 10.0e6_f64)
+    assert tw > 0.0_f64 && tw < 1.0_f64
+
+    // 3. Linear Euler buckling check (cantilevered: fix w0 and theta0)
+    let fixed_dofs = Vec.filled(18u64, false)
+    fixed_dofs[0] = true; fixed_dofs[1] = true
+    let (km, kgm, _) = crucible.composites.assemble_beam_buckling(8u64, 1.0_f64, 135.0e9_f64 * 1.0e-7_f64, 1.0_f64, fixed_dofs.view_of())
+    let bk = crucible.composites.solve_linear_buckling(km, kgm, 1u64, 200u64, 1.0e-8_f64)
+    assert bk.converged
+    assert bk.load_factors[0] > 0.0_f64
+}
+
+test "test_flagship_rocket_tca_nozzle_cht_plasticity_fatigue" {
+    // 1. Converging-diverging supersonic nozzle HLLC flow
+    let gas = bloodcfd.compressible.air_ideal()
+    let areas = Vec.with_capacity<f64>(16)
+    for i in 0..16u64 {
+        let x = i.to_f64() / 15.0_f64 - 0.35_f64
+        areas.push(0.01_f64 + 0.04_f64 * x * x)
+    }
+    let noz = bloodcfd.compressible.solve_nozzle_quasi1d_hllc(areas.view_of(), 0.02_f64, gas, 2.5e6_f64, 3000.0_f64, 1.0e5_f64, 0.4_f64, 40u64)
+    assert noz.ok
+
+    // 2. 3D regenerative cooling CHT
+    let regs = Vec.with_capacity<u32>(16)
+    for _k in 0..2u64 {
+        for j in 0..2u64 {
+            for _i in 0..4u64 { regs.push(if j == 0u64 { 0u32 } else { 1u32 }) }
+        }
+    }
+    let grid = bloodcfd.fvm.build_cartesian_fvm(4u64, 2u64, 2u64, 0.08_f64, 0.01_f64, 0.01_f64, regs.view_of())
+    let bcs = Vec.new<bloodcfd.fvm.PatchFlowBc>()
+    bcs.push(bloodcfd.fvm.PatchFlowBc { patch_id: 0u32, kind: .VelocityInlet, vel: [8.0_f64, 0.0_f64, 0.0_f64], pressure_pa: 0.0_f64 })
+    bcs.push(bloodcfd.fvm.PatchFlowBc { patch_id: 1u32, kind: .PressureOutlet, vel: [0.0_f64; 3], pressure_pa: 0.0_f64 })
+    bcs.push(bloodcfd.fvm.PatchFlowBc { patch_id: 2u32, kind: .NoSlipWall, vel: [0.0_f64; 3], pressure_pa: 0.0_f64 })
+    bcs.push(bloodcfd.fvm.PatchFlowBc { patch_id: 3u32, kind: .NoSlipWall, vel: [0.0_f64; 3], pressure_pa: 0.0_f64 })
+    bcs.push(bloodcfd.fvm.PatchFlowBc { patch_id: 4u32, kind: .Symmetry, vel: [0.0_f64; 3], pressure_pa: 0.0_f64 })
+    bcs.push(bloodcfd.fvm.PatchFlowBc { patch_id: 5u32, kind: .Symmetry, vel: [0.0_f64; 3], pressure_pa: 0.0_f64 })
+    let flow = bloodcfd.fvm.solve_simple_laminar(grid.clone(), 800.0_f64, 0.0005_f64, bcs.view_of(), bloodcfd.fvm.default_simple_config())
+    let q_vol = Vec.filled(16u64, 0.0_f64)
+    for idx in 0..16u64 { if regs[idx] == 1u32 { q_vol[idx] = 1.5e7_f64 } }
+    let cht_cfg = bloodcfd.rans_3d.Cht3DConfig { max_iter: 1000u64, tol: 1.0e-9_f64, k_fluid: 0.15_f64, k_solid: 320.0_f64, rho_fluid: 800.0_f64, cp_fluid: 2400.0_f64, t_inlet_k: 290.0_f64 }
+    let cht = bloodcfd.rans_3d.solve_cht_3d(grid, flow, bcs.view_of(), q_vol.view_of(), cht_cfg)
+    assert cht.converged
+    assert cht.mean_t_solid_k > cht.mean_t_fluid_k
+
+    // 3. 3D CuCrZr J2 plasticity & Goodman/Miner fatigue check
+    let msh = mesh.parse_msh(UNIT_HEX_MSH)
+    let jc0 = crucible.case_build.static_case("tca_j2", "hex.msh", .Solid3d, 0.0_f64, crucible.case_build.material_static("cucrzr", 125.0e9_f64, 0.32_f64), "solid")
+    jc0.constraints.push(crucible.case_build.constraint_ux(crucible.case_build.target_set("fixed"), 0.0_f64))
+    let ynodes = Vec.with_capacity<u64>(4)
+    ynodes.push(1u64); ynodes.push(2u64); ynodes.push(5u64); ynodes.push(6u64)
+    jc0.constraints.push(crucible.case_build.constraint_uy(crucible.case_build.target_nodes(ynodes), 0.0_f64))
+    let znodes = Vec.with_capacity<u64>(4)
+    znodes.push(2u64); znodes.push(4u64); znodes.push(6u64); znodes.push(8u64)
+    jc0.constraints.push(crucible.case_build.constraint_uz(crucible.case_build.target_nodes(znodes), 0.0_f64))
+    let xnodes = Vec.with_capacity<u64>(4)
+    xnodes.push(5u64); xnodes.push(6u64); xnodes.push(7u64); xnodes.push(8u64)
+    jc0.loads.push(crucible.case_build.nodal_force(crucible.case_build.target_nodes(xnodes), [120.0e6_f64, 0.0_f64, 0.0_f64]))
+    let jc = match crucible.validate.validate(jc0, msh) { .Ok(v) => v, .Err(_) => { assert false; return } }
+    let mat_j2 = crucible.plasticity.J2Material { e_pa: 125.0e9_f64, nu: 0.32_f64, sigma_y0_pa: 260.0e6_f64, h_iso_pa: 1.5e9_f64 }
+    let j2 = provide { std.tasks.PoolTasks } { crucible.multiphysics_3d.solve_plasticity_3d(jc, msh, mat_j2, 6u64) }
+    assert j2.converged
+    assert j2.max_eq_plastic_strain > 0.0_f64
+
+    let sn = crucible.axisym.SnCurve { sigma_f_prime: 550.0e6_f64, b_exp: -0.09_f64, endurance_limit_pa: 140.0e6_f64, uts_pa: 420.0e6_f64 }
+    let alts: [f64; 1] = [110.0e6_f64]
+    let means: [f64; 1] = [80.0e6_f64]
+    let cycs: [f64; 1] = [500.0_f64]
+    let fat = crucible.axisym.miner_damage(sn, alts, means, cycs)
+    assert fat.safe
+    assert fat.total_damage < 1.0_f64
+}

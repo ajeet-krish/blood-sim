@@ -95,6 +95,7 @@ docs/                  roadmap, contract, verification, flagship benchmarks, sta
 - `docs/contract-v2.md`: signed-off Crucible v2 contract.
 - `docs/verification.md`: measured evidence and 205k DOF benchmark history.
 - `docs/flagship-coldplate-benchmark.md`: Flagship #1 avionics liquid cold-plate CAD benchmark and parity report.
+- `docs/flagship-benchmarks.md`: All 5 flagship CAD benchmarks, ParaView VTU meshes, and engineering plots.
 - `docs/implementation-status.md`: current implemented scope and open items.
 - `docs/agent-usage.md`: agent workflow and case format.
 - `docs/limitations.md`: known limitations register.
