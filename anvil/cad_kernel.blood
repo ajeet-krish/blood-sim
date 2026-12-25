@@ -1,0 +1,208 @@
+namespace anvil.cad
+
+// Stage 2 pure-Blood CAD kernel: STEP AP214/AP242 ASCII parser and
+// Cox-de Boor rational NURBS curve and surface evaluator.
+
+pub struct StepSummary {
+    pub schema: str
+    pub units_inferred: str
+    pub entity_count: u64
+    pub cartesian_points: Vec<[f64; 3]>
+    pub bspline_curves: u64
+    pub bspline_surfaces: u64
+    pub advanced_faces: u64
+    pub closed_shells: u64
+    pub bbox_lo: [f64; 3]
+    pub bbox_hi: [f64; 3]
+    pub ok: bool
+}
+
+pub struct NurbsCurve {
+    pub degree: u64
+    pub knots: Vec<f64>
+    pub ctrl_pts: Vec<[f64; 3]>
+    pub weights: Vec<f64>
+}
+
+pub struct NurbsSurface {
+    pub deg_u: u64
+    pub deg_v: u64
+    pub nu: u64
+    pub nv: u64
+    pub knots_u: Vec<f64>
+    pub knots_v: Vec<f64>
+    pub ctrl_pts: Vec<[f64; 3]>
+    pub weights: Vec<f64>
+}
+
+fn parse_step_point(line: str) -> Option<[f64; 3]> {
+    let start = try { line.find("CARTESIAN_POINT")? } catch { std.NotFound { .. } => return .None }
+    let tail = line[start..]
+    let p_open = try { tail.find("(")? } catch { std.NotFound { .. } => return .None }
+    let inner = tail[(p_open + 1u64)..]
+    let p2_open = try { inner.find("(")? } catch { std.NotFound { .. } => return .None }
+    let after = inner[(p2_open + 1u64)..]
+    let p2_close = try { after.find(")")? } catch { std.NotFound { .. } => return .None }
+    let coords_str = after[0..p2_close].clone()
+    let parts = coords_str.split(",")
+    if parts.len() < 3u64 { return .None }
+    let x = try { std.num.parse_f64(parts[0].trim())? } catch { std.Malformed { .. } => return .None }
+    let y = try { std.num.parse_f64(parts[1].trim())? } catch { std.Malformed { .. } => return .None }
+    let z = try { std.num.parse_f64(parts[2].trim())? } catch { std.Malformed { .. } => return .None }
+    .Some([x, y, z])
+}
+
+pub fn parse_step_text(text: str) -> StepSummary {
+    let lines = text.lines()
+    let schema = "unknown".clone()
+    let units = "m".clone()
+    let entities: u64 = 0
+    let bsc: u64 = 0
+    let bss: u64 = 0
+    let af: u64 = 0
+    let cs: u64 = 0
+    let pts = Vec.new<[f64; 3]>()
+
+    if text.contains("AUTOMOTIVE_DESIGN") {
+        schema = "AP214".clone()
+    } else if text.contains("AP242") {
+        schema = "AP242".clone()
+    } else if text.contains("CONFIG_CONTROL_DESIGN") {
+        schema = "AP203".clone()
+    }
+
+    if text.contains("SI_UNIT") && text.contains("MILLI") && text.contains("METRE") {
+        units = "mm".clone()
+    } else if text.contains("SI_UNIT") && text.contains("METRE") {
+        units = "m".clone()
+    }
+
+    for i in 0..lines.len() {
+        let ln = lines[i].trim()
+        if ln.starts_with("#") { entities += 1u64 }
+        if ln.contains("B_SPLINE_CURVE") { bsc += 1u64 }
+        if ln.contains("B_SPLINE_SURFACE") { bss += 1u64 }
+        if ln.contains("ADVANCED_FACE") { af += 1u64 }
+        if ln.contains("CLOSED_SHELL") { cs += 1u64 }
+        if ln.contains("CARTESIAN_POINT") {
+            if parse_step_point(ln) is .Some(pt) {
+                pts.push(pt)
+            }
+        }
+    }
+
+    let lo: [f64; 3] = [0.0_f64; 3]
+    let hi: [f64; 3] = [0.0_f64; 3]
+    if pts.len() > 0u64 {
+        for d in 0..3u64 { lo[d] = pts[0][d]; hi[d] = pts[0][d] }
+        for i in 1..pts.len() {
+            for d in 0..3u64 {
+                if pts[i][d] < lo[d] { lo[d] = pts[i][d] }
+                if pts[i][d] > hi[d] { hi[d] = pts[i][d] }
+            }
+        }
+    }
+    let ok = text.contains("ISO-10303-21") && entities > 0u64
+    StepSummary {
+        schema,
+        units_inferred: units,
+        entity_count: entities,
+        cartesian_points: pts,
+        bspline_curves: bsc,
+        bspline_surfaces: bss,
+        advanced_faces: af,
+        closed_shells: cs,
+        bbox_lo: lo,
+        bbox_hi: hi,
+        ok,
+    }
+}
+
+// Cox-de Boor B-spline basis function N_{i,p}(u) with clamped right endpoint.
+pub fn bspline_basis(i: u64, p: u64, u: f64, knots: [f64]) -> f64 {
+    let m = knots.len()
+    if m == 0u64 || i + p + 1u64 >= m { return 0.0_f64 }
+    let u_last = knots[m - 1u64]
+    if p == 0u64 {
+        if u == u_last && knots[i] < u_last && knots[i + 1u64] == u_last {
+            return 1.0_f64
+        }
+        return if u >= knots[i] && u < knots[i + 1u64] { 1.0_f64 } else { 0.0_f64 }
+    }
+    let n = Vec.filled(p + 1u64, 0.0_f64)
+    for j in 0..(p + 1u64) {
+        let idx = i + j
+        if u == u_last && knots[idx] < u_last && knots[idx + 1u64] == u_last {
+            n[j] = 1.0_f64
+        } else if u >= knots[idx] && u < knots[idx + 1u64] {
+            n[j] = 1.0_f64
+        }
+    }
+    for k in 1..(p + 1u64) {
+        let saved = 0.0_f64
+        for j in 0..(p + 1u64 - k) {
+            let idx = i + j
+            let left_d = knots[idx + k] - knots[idx]
+            let right_d = knots[idx + k + 1u64] - knots[idx + 1u64]
+            let t1 = if left_d > 0.0_f64 { ((u - knots[idx]) / left_d) * n[j] } else { 0.0_f64 }
+            let t2 = if right_d > 0.0_f64 { ((knots[idx + k + 1u64] - u) / right_d) * n[j + 1u64] } else { 0.0_f64 }
+            n[j] = t1 + t2
+        }
+        let _ = saved
+    }
+    n[0]
+}
+
+pub fn eval_nurbs_curve(c: NurbsCurve, u: f64) -> [f64; 3] {
+    let npts = c.ctrl_pts.len()
+    let wx = 0.0_f64; let wy = 0.0_f64; let wz = 0.0_f64; let wsum = 0.0_f64
+    for i in 0..npts {
+        let b = bspline_basis(i, c.degree, u, c.knots.view_of())
+        let w = if i < c.weights.len() { c.weights[i] } else { 1.0_f64 }
+        let bw = b * w
+        wx += bw * c.ctrl_pts[i][0]
+        wy += bw * c.ctrl_pts[i][1]
+        wz += bw * c.ctrl_pts[i][2]
+        wsum += bw
+    }
+    if wsum <= 0.0_f64 { return [0.0_f64; 3] }
+    [wx / wsum, wy / wsum, wz / wsum]
+}
+
+pub fn tessellate_nurbs_curve(c: NurbsCurve, n_samples: u64) -> Vec<[f64; 3]> {
+    let out = Vec.with_capacity<[f64; 3]>(n_samples)
+    if n_samples == 0u64 || c.knots.len() == 0u64 { return out }
+    let u0 = c.knots[0]
+    let u1 = c.knots[c.knots.len() - 1u64]
+    if n_samples == 1u64 {
+        out.push(eval_nurbs_curve(c, u0))
+        return out
+    }
+    for s in 0..n_samples {
+        let t = s.to_f64() / (n_samples - 1u64).to_f64()
+        let u = u0 + t * (u1 - u0)
+        out.push(eval_nurbs_curve(c, u))
+    }
+    out
+}
+
+pub fn eval_nurbs_surface(s: NurbsSurface, u: f64, v: f64) -> [f64; 3] {
+    let wx = 0.0_f64; let wy = 0.0_f64; let wz = 0.0_f64; let wsum = 0.0_f64
+    for j in 0..s.nv {
+        let bv = bspline_basis(j, s.deg_v, v, s.knots_v.view_of())
+        if bv == 0.0_f64 { continue }
+        for i in 0..s.nu {
+            let bu = bspline_basis(i, s.deg_u, u, s.knots_u.view_of())
+            if bu == 0.0_f64 { continue }
+            let idx = j * s.nu + i
+            let w = if idx < s.weights.len() { s.weights[idx] } else { 1.0_f64 }
+            let bw = bu * bv * w
+            wx += bw * s.ctrl_pts[idx][0]
+            wy += bw * s.ctrl_pts[idx][1]
+            wz += bw * s.ctrl_pts[idx][2]
+            wsum += bw
+        }
+    }
+    if wsum <= 0.0_f64 { return [0.0_f64; 3] }
+    [wx / wsum, wy / wsum, wz / wsum]
+}

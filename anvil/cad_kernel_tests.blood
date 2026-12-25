@@ -1,0 +1,77 @@
+namespace anvil.cad_tests
+
+const SAMPLE_STEP: str = """
+ISO-10303-21;
+HEADER;
+FILE_SCHEMA(('AUTOMOTIVE_DESIGN { 1 0 10303 214 1 1 1 1 }'));
+ENDSEC;
+DATA;
+#10=(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.));
+#20=CARTESIAN_POINT('',(0.0,0.0,0.0));
+#21=CARTESIAN_POINT('',(100.0,0.0,0.0));
+#22=CARTESIAN_POINT('',(100.0,50.0,0.0));
+#23=CARTESIAN_POINT('',(0.0,50.0,25.0));
+#30=B_SPLINE_SURFACE_WITH_KNOTS('',1,1,((#20,#21),(#23,#22)),.PLANE_SURF.,.F.,.F.,.F.,(2,2),(2,2),(0.,1.),(0.,1.),.UNSPECIFIED.);
+#40=ADVANCED_FACE('',(#30),#30,.T.);
+#50=CLOSED_SHELL('',(#40));
+ENDSEC;
+END-ISO-10303-21;
+"""
+
+test "test_step_ap214_parse_units_and_bbox" {
+    let s = anvil.cad.parse_step_text(SAMPLE_STEP)
+    assert s.ok
+    assert s.schema == "AP214"
+    assert s.units_inferred == "mm"
+    assert s.cartesian_points.len() == 4u64
+    assert s.bspline_surfaces == 1u64
+    assert s.advanced_faces == 1u64
+    assert s.closed_shells == 1u64
+    assert (s.bbox_lo[0] - 0.0_f64).abs() < 1.0e-12_f64
+    assert (s.bbox_hi[0] - 100.0_f64).abs() < 1.0e-12_f64
+    assert (s.bbox_hi[1] - 50.0_f64).abs() < 1.0e-12_f64
+    assert (s.bbox_hi[2] - 25.0_f64).abs() < 1.0e-12_f64
+}
+
+test "test_nurbs_rational_quarter_circle" {
+    let knots = Vec.new<f64>()
+    knots.push(0.0_f64); knots.push(0.0_f64); knots.push(0.0_f64)
+    knots.push(1.0_f64); knots.push(1.0_f64); knots.push(1.0_f64)
+    let pts = Vec.new<[f64; 3]>()
+    pts.push([1.0_f64, 0.0_f64, 0.0_f64])
+    pts.push([1.0_f64, 1.0_f64, 0.0_f64])
+    pts.push([0.0_f64, 1.0_f64, 0.0_f64])
+    let w = Vec.new<f64>()
+    w.push(1.0_f64); w.push(0.5_f64 * 2.0_f64.sqrt()); w.push(1.0_f64)
+
+    let curve = anvil.cad.NurbsCurve { degree: 2u64, knots, ctrl_pts: pts, weights: w }
+    let samples = anvil.cad.tessellate_nurbs_curve(curve, 11u64)
+    assert samples.len() == 11u64
+    for i in 0..samples.len() {
+        let p = samples[i]
+        let r2 = p[0] * p[0] + p[1] * p[1]
+        assert (r2 - 1.0_f64).abs() < 1.0e-12_f64
+        assert p[2].abs() < 1.0e-12_f64
+    }
+}
+
+test "test_nurbs_bilinear_surface_patch" {
+    let ku = Vec.new<f64>()
+    ku.push(0.0_f64); ku.push(0.0_f64); ku.push(1.0_f64); ku.push(1.0_f64)
+    let kv = Vec.new<f64>()
+    kv.push(0.0_f64); kv.push(0.0_f64); kv.push(1.0_f64); kv.push(1.0_f64)
+    let pts = Vec.new<[f64; 3]>()
+    pts.push([0.0_f64, 0.0_f64, 0.0_f64])
+    pts.push([2.0_f64, 0.0_f64, 0.0_f64])
+    pts.push([0.0_f64, 4.0_f64, 0.0_f64])
+    pts.push([2.0_f64, 4.0_f64, 1.0_f64])
+    let w = Vec.filled(4u64, 1.0_f64)
+    let surf = anvil.cad.NurbsSurface {
+        deg_u: 1u64, deg_v: 1u64, nu: 2u64, nv: 2u64,
+        knots_u: ku, knots_v: kv, ctrl_pts: pts, weights: w,
+    }
+    let mid = anvil.cad.eval_nurbs_surface(surf, 0.5_f64, 0.5_f64)
+    assert (mid[0] - 1.0_f64).abs() < 1.0e-12_f64
+    assert (mid[1] - 2.0_f64).abs() < 1.0e-12_f64
+    assert (mid[2] - 0.25_f64).abs() < 1.0e-12_f64
+}
