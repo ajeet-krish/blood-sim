@@ -68,6 +68,7 @@ docs/                  contract, architecture, verification, agent usage, status
 
 ## Documents
 
+- `docs/master-architecture-roadmap.md`: master architecture and phased roadmap across `crucible`, `bloodcfd`, and `anvil`.
 - `docs/contract-v2.md`: signed-off Crucible v2 contract.
 - `docs/architecture.md`: design and roadmap.
 - `docs/verification.md`: measured evidence and open evidence gaps.
