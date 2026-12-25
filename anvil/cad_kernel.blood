@@ -289,6 +289,10 @@ pub fn probe_gmsh_available() -> bool needs { std.sys.Process } {
 }
 
 pub fn mesh_step_via_gmsh(step_path: str, out_msh: str, elem_size: f64, order: u64) -> Result<mesh.Mesh, str> needs { std.sys.Process, std.sys.Fs } {
+    mesh_step_via_gmsh_opts(step_path, out_msh, elem_size, elem_size * 0.25_f64, order, true)
+}
+
+pub fn mesh_step_via_gmsh_opts(step_path: str, out_msh: str, elem_size: f64, min_size: f64, order: u64, optimize: bool) -> Result<mesh.Mesh, str> needs { std.sys.Process, std.sys.Fs } {
     if !probe_gmsh_available() {
         return .Err("gmsh STEP/OCCT bridge is not installed on PATH".clone())
     }
@@ -297,8 +301,21 @@ pub fn mesh_step_via_gmsh(step_path: str, out_msh: str, elem_size: f64, order: u
     std.sys.arg(mut cmd, "-3")
     std.sys.arg(mut cmd, "-order")
     std.sys.arg(mut cmd, "${order}")
+    std.sys.arg(mut cmd, "-clmin")
+    std.sys.arg(mut cmd, "${min_size}")
     std.sys.arg(mut cmd, "-clmax")
     std.sys.arg(mut cmd, "${elem_size}")
+    std.sys.arg(mut cmd, "-setnumber")
+    std.sys.arg(mut cmd, "Mesh.MeshSizeFromCurvature")
+    std.sys.arg(mut cmd, "12")
+    if optimize {
+        std.sys.arg(mut cmd, "-setnumber")
+        std.sys.arg(mut cmd, "Mesh.Optimize")
+        std.sys.arg(mut cmd, "1")
+        std.sys.arg(mut cmd, "-setnumber")
+        std.sys.arg(mut cmd, "Mesh.OptimizeNetgen")
+        std.sys.arg(mut cmd, "1")
+    }
     std.sys.arg(mut cmd, "-format")
     std.sys.arg(mut cmd, "msh41")
     std.sys.arg(mut cmd, "-o")
