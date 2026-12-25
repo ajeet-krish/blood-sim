@@ -97,4 +97,10 @@ endsolid block
     let q = mesh.mesh_quality_summary(m, 3u8)
     assert q.min_scaled_jacobian > 0.05_f64
     let _has_gmsh = provide { std.sys.SystemProcess } { anvil.cad.probe_gmsh_available() }
+
+    let m2 = anvil.mesher.generate_box_tet10(1u64, 1u64, 1u64, 2.0_f64, 2.0_f64, 2.0_f64, "solid".clone())
+    anvil.cad.tag_bbox_physical_groups(mut m2, "body".clone(), 0.02_f64)
+    assert m2.set_index("body") is .Some(_)
+    assert m2.set_index("xmin") is .Some(_)
+    assert m2.set_index("xmax") is .Some(_)
 }

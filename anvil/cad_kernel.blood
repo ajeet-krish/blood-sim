@@ -332,3 +332,53 @@ pub fn mesh_step_via_gmsh_opts(step_path: str, out_msh: str, elem_size: f64, min
     if m.error is .Some(msg) { return .Err("generated msh parse error: ${msg}".clone()) }
     .Ok(m)
 }
+
+pub fn tag_bbox_physical_groups(mut m: mesh.Mesh, domain_name: str, tol_frac: f64) {
+    if m.nodes.len() == 0u64 || m.elements.len() == 0u64 { return }
+    let (lo, hi) = m.bbox()
+    let sx = if hi[0] > lo[0] { hi[0] - lo[0] } else { 1.0_f64 }
+    let sy = if hi[1] > lo[1] { hi[1] - lo[1] } else { 1.0_f64 }
+    let sz = if hi[2] > lo[2] { hi[2] - lo[2] } else { 1.0_f64 }
+    let tx = sx * tol_frac
+    let ty = sy * tol_frac
+    let tz = sz * tol_frac
+
+    let solid_elems = Vec.new<u64>()
+    let xmin_elems = Vec.new<u64>()
+    let xmax_elems = Vec.new<u64>()
+    let ymin_elems = Vec.new<u64>()
+    let ymax_elems = Vec.new<u64>()
+    let zmin_elems = Vec.new<u64>()
+    let zmax_elems = Vec.new<u64>()
+
+    for ei in 0..m.elements.len() {
+        let el = m.elements[ei]
+        if el.dim == 3u8 {
+            solid_elems.push(ei)
+        } else if el.dim == 2u8 {
+            let cx = 0.0_f64; let cy = 0.0_f64; let cz = 0.0_f64
+            let nn = el.nn.to_u64()
+            for a in 0..nn {
+                let p = m.nodes[el.nodes[a]]
+                cx += p[0]; cy += p[1]; cz += p[2]
+            }
+            cx /= nn.to_f64(); cy /= nn.to_f64(); cz /= nn.to_f64()
+            if (cx - lo[0]).abs() <= tx { xmin_elems.push(ei) }
+            else if (cx - hi[0]).abs() <= tx { xmax_elems.push(ei) }
+            else if (cy - lo[1]).abs() <= ty { ymin_elems.push(ei) }
+            else if (cy - hi[1]).abs() <= ty { ymax_elems.push(ei) }
+            else if (cz - lo[2]).abs() <= tz { zmin_elems.push(ei) }
+            else if (cz - hi[2]).abs() <= tz { zmax_elems.push(ei) }
+        }
+    }
+
+    let sets = Vec.new<mesh.SetInfo>()
+    if solid_elems.len() > 0u64 { sets.push(mesh.SetInfo { name: domain_name.clone(), dim: 3u8, elems: solid_elems, nodes: Vec.new<u64>() }) }
+    if xmin_elems.len() > 0u64 { sets.push(mesh.SetInfo { name: "xmin".clone(), dim: 2u8, elems: xmin_elems, nodes: Vec.new<u64>() }) }
+    if xmax_elems.len() > 0u64 { sets.push(mesh.SetInfo { name: "xmax".clone(), dim: 2u8, elems: xmax_elems, nodes: Vec.new<u64>() }) }
+    if ymin_elems.len() > 0u64 { sets.push(mesh.SetInfo { name: "ymin".clone(), dim: 2u8, elems: ymin_elems, nodes: Vec.new<u64>() }) }
+    if ymax_elems.len() > 0u64 { sets.push(mesh.SetInfo { name: "ymax".clone(), dim: 2u8, elems: ymax_elems, nodes: Vec.new<u64>() }) }
+    if zmin_elems.len() > 0u64 { sets.push(mesh.SetInfo { name: "zmin".clone(), dim: 2u8, elems: zmin_elems, nodes: Vec.new<u64>() }) }
+    if zmax_elems.len() > 0u64 { sets.push(mesh.SetInfo { name: "zmax".clone(), dim: 2u8, elems: zmax_elems, nodes: Vec.new<u64>() }) }
+    m.sets = sets
+}

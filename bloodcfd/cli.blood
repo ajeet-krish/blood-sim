@@ -20,7 +20,7 @@ fn err_envelope(move e: CliError) -> str {
 pub struct Parsed { pub verb: str, pub pos: Vec<str>, pub opts: Map<str, str>, pub flags: Map<str, bool> }
 
 fn is_value_flag(name: str) -> bool {
-    name == "approve" || name == "out" || name == "threads" || name == "memory-mb" || name == "profile" || name == "lease-file" || name == "nx" || name == "ny" || name == "nz" || name == "steps" || name == "mode"
+    name == "approve" || name == "out" || name == "threads" || name == "memory-mb" || name == "profile" || name == "lease-file" || name == "nx" || name == "ny" || name == "nz" || name == "steps" || name == "mode" || name == "mesh"
 }
 
 fn parse_args(args: Vec<str>) -> Parsed {
@@ -298,6 +298,26 @@ fn handle_run(ps: Parsed) -> Result<str, CliError> needs { std.sys.Fs, std.sys.P
             verdict: if eu.converged { "verified".clone() } else { "failed".clone() },
             backend: "pure_blood_hllc_3d".clone(), nx, ny, nz, steps: eu.steps,
             metric_name: "max_mach".clone(), metric_value: eu.max_mach, checkpoint_hash: contract.sha256_text("${eu.max_mach}:${eu.min_rho}"),
+        }
+    } else if mode == "unstructured_fvm" {
+        let mpath = match get_opt(ps, "mesh") {
+            .Some(p) => p,
+            .None => return .Err(bad_err("usage_error".clone(), "unstructured_fvm requires --mesh <path.msh>".clone(), .Some("--mesh".clone()), .None, 2)),
+        }
+        let mraw = fs_read_text(mpath)?
+        let m = mesh.parse_msh(mraw)
+        if m.error is .Some(msg) {
+            return .Err(bad_err("bad_mesh".clone(), "mesh parse failed: ${msg}".clone(), .Some("--mesh".clone()), .None, 2))
+        }
+        let grid = bloodcfd.fvm.build_unstructured_fvm_from_mesh(m, 3u8)
+        let bcs = Vec.new<bloodcfd.fvm.PatchFlowBc>()
+        bcs.push(bloodcfd.fvm.PatchFlowBc { patch_id: 0u32, kind: .NoSlipWall, vel: [0.0_f64; 3], pressure_pa: 0.0_f64 })
+        let sol = bloodcfd.fvm.solve_simple_laminar(grid.clone(), 998.0_f64, 0.001_f64, bcs.view_of(), bloodcfd.fvm.default_simple_config())
+        RunOut {
+            schema: "bloodcfd.result.v2".clone(), mode: mode.clone(),
+            verdict: if sol.converged { "verified".clone() } else { "failed".clone() },
+            backend: "pure_blood_unstructured_fvm_3d".clone(), nx: grid.cells.len(), ny: grid.faces.len(), nz: 1u64, steps: sol.iterations,
+            metric_name: "continuity_res".clone(), metric_value: sol.continuity_res, checkpoint_hash: contract.sha256_f64_slice(sol.p.view_of()),
         }
     } else {
         let regs = Vec.filled(nx * ny * nz, 0u32)

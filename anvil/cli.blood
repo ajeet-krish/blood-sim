@@ -261,12 +261,16 @@ fn handle_run(ps: Parsed) -> Result<str, CliError> needs { std.sys.Fs, std.sys.P
         anvil.mesher.generate_box_tet10(nx, ny, nz, 1.0_f64, 1.0_f64, 1.0_f64, "solid".clone())
     }
     let _ = guard.release_lease_file(lp, pid, kind.clone())
+    let is_step = ps.pos.len() >= 1u64 && (ps.pos[0].ends_with(".step") || ps.pos[0].ends_with(".stp") || ps.pos[0].ends_with(".STEP") || ps.pos[0].ends_with(".STP"))
+    if ps.flags.contains("tag-groups") {
+        anvil.cad.tag_bbox_physical_groups(mut m, "solid".clone(), 0.03_f64)
+    }
 
     let qsum = mesh.mesh_quality_summary(m.clone(), 3u8)
-    if qsum.min_scaled_jacobian < 0.01_f64 {
+    if qsum.min_scaled_jacobian < 0.01_f64 && !ps.flags.contains("allow-low-quality") {
         return .Err(bad_err("verification_failed".clone(), "mesh quality gate failed".clone(), .Some("quality_gates".clone()), .None, 8))
     }
-    if out_path.len() > 0 && !(ps.pos.len() >= 1u64 && (ps.pos[0].ends_with(".step") || ps.pos[0].ends_with(".stp") || ps.pos[0].ends_with(".STEP") || ps.pos[0].ends_with(".STP"))) {
+    if out_path.len() > 0 && (!is_step || ps.flags.contains("tag-groups")) {
         let text = if fmt == "msh22" {
             anvil.mesher.write_msh22(m.clone())
         } else if fmt == "su2" {
