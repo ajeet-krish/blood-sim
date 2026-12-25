@@ -1,0 +1,638 @@
+namespace crucible.case
+
+@derive(std.Json, Show)
+pub struct CaseError {
+    pub code: str
+    pub message: str
+    pub field: Option<str>
+    pub hint: Option<str>
+}
+
+@derive(std.Json)
+pub struct AckJson { pub accept: Option<bool>, pub reason: Option<str> }
+
+@derive(std.Json)
+pub struct MeshJson {
+    pub path: str
+    pub format: Option<str>
+    pub quality_acknowledgement: Option<AckJson>
+}
+
+@derive(std.Json)
+pub struct UnitsJson { pub system: Option<str>, pub display: Option<str> }
+
+@derive(std.Json)
+pub struct AnalysisJson {
+    pub type: str
+    pub formulation: Option<str>
+    pub thickness: Option<f64>
+    pub allow_zero_load: Option<bool>
+}
+
+@derive(std.Json)
+pub struct MaterialJson {
+    pub id: str
+    pub E: Option<f64>
+    pub nu: Option<f64>
+    pub rho: Option<f64>
+    pub alpha: Option<f64>
+    pub k: Option<f64>
+    pub cp: Option<f64>
+}
+
+@derive(std.Json)
+pub struct AssignmentJson { pub set: str, pub material: str }
+
+@derive(std.Json)
+pub struct ConstraintJson {
+    pub type: Option<str>
+    pub set: Option<str>
+    pub nodes: Option<Vec<u64>>
+    pub all: Option<bool>
+    pub dofs: Option<Vec<str>>
+    pub value: Option<f64>
+}
+
+@derive(std.Json)
+pub struct LoadJson {
+    pub type: str
+    pub set: Option<str>
+    pub nodes: Option<Vec<u64>>
+    pub all: Option<bool>
+    pub value: Option<f64>
+    pub components: Option<Vec<f64>>
+    pub vector: Option<Vec<f64>>
+}
+
+@derive(std.Json)
+pub struct ThermalJson {
+    pub type: str
+    pub set: Option<str>
+    pub nodes: Option<Vec<u64>>
+    pub all: Option<bool>
+    pub value: Option<f64>
+    pub h: Option<f64>
+    pub t_inf: Option<f64>
+    pub emissivity: Option<f64>
+    pub t_surround: Option<f64>
+}
+
+@derive(std.Json)
+pub struct HeatGenJson { pub set: str, pub value: f64 }
+
+@derive(std.Json)
+pub struct AcceptanceJson {
+    pub metric: str
+    pub op: str
+    pub limit: Option<f64>
+    pub low: Option<f64>
+    pub high: Option<f64>
+    pub source: Option<str>
+}
+
+@derive(std.Json)
+pub struct OutputsJson {
+    pub vtu: Option<bool>
+    pub report: Option<bool>
+    pub plots: Option<bool>
+    pub display_units: Option<str>
+}
+
+@derive(std.Json)
+pub struct ResourcesJson {
+    pub profile: Option<str>
+    pub threads: Option<u64>
+    pub memory_mb: Option<u64>
+    pub timeout_s: Option<u64>
+}
+
+@derive(std.Json)
+pub struct CaseJson {
+    pub schema: Option<str>
+    pub name: str
+    pub mesh: MeshJson
+    pub units: Option<UnitsJson>
+    pub analysis: AnalysisJson
+    pub materials: Vec<MaterialJson>
+    pub assignments: Vec<AssignmentJson>
+    pub constraints: Option<Vec<ConstraintJson>>
+    pub loads: Option<Vec<LoadJson>>
+    pub thermal: Option<Vec<ThermalJson>>
+    pub heat_generation: Option<Vec<HeatGenJson>>
+    pub acceptance: Option<Vec<AcceptanceJson>>
+    pub tolerances: Option<Map<str, f64>>
+    pub outputs: Option<OutputsJson>
+    pub resources: Option<ResourcesJson>
+}
+
+@derive(Show, Copy, Eq)
+pub enum AnalysisKind { StaticLinear, SteadyThermal }
+
+@derive(Show, Copy, Eq)
+pub enum Formulation { Solid3d, PlaneStress, PlaneStrain, Plane2d }
+
+@derive(Show, Copy)
+pub enum TargetKind { Set, Nodes, All }
+
+pub struct Target { pub kind: TargetKind, pub set: str, pub ids: Vec<u64> }
+
+pub struct Material {
+    pub id: str
+    pub E: f64
+    pub nu: f64
+    pub k: f64
+    pub has_static_props: bool
+    pub has_thermal_props: bool
+}
+
+pub struct Assignment { pub set: str, pub material: str }
+
+pub struct Constraint {
+    pub target: Target
+    pub nodes: Vec<u64>
+    pub dofs: [bool; 3]
+    pub value: f64
+}
+
+@derive(Show, Copy, Eq)
+pub enum LoadKind { NodalForce, Pressure, Traction }
+
+pub struct Load {
+    pub kind: LoadKind
+    pub target: Target
+    pub nodes: Vec<u64>
+    pub elems: Vec<u64>
+    pub value: f64
+    pub components: [f64; 3]
+}
+
+@derive(Show, Copy, Eq)
+pub enum ThermalKind { Temperature, HeatFlux, Convection, Radiation }
+
+pub struct ThermalBc {
+    pub kind: ThermalKind
+    pub target: Target
+    pub nodes: Vec<u64>
+    pub elems: Vec<u64>
+    pub value: f64
+    pub h: f64
+    pub t_inf: f64
+    pub emissivity: f64
+    pub t_surround: f64
+}
+
+pub struct HeatGen { pub set: str, pub elems: Vec<u64>, pub value: f64 }
+
+@derive(Show, Copy, Eq)
+pub enum CritOp { Le, Ge, Between }
+
+pub struct Criterion {
+    pub metric: str
+    pub op: CritOp
+    pub limit: f64
+    pub low: f64
+    pub high: f64
+    pub source: str
+}
+
+pub struct Tolerance { pub check: str, pub limit: f64 }
+
+pub struct Outputs { pub vtu: bool, pub report: bool, pub plots: bool, pub display_si: bool }
+
+pub struct Resources { pub profile: str, pub threads: u64, pub memory_mb: u64, pub timeout_s: u64, pub threads_declared: bool }
+
+pub struct AuditEntry { pub field: str, pub declared_unit: str, pub factor_to_si: f64, pub si_value: f64 }
+
+pub struct Confirmation {
+    pub id: str
+    pub severity: str
+    pub field: str
+    pub message: str
+    pub resolution: str
+}
+
+pub struct Ack { pub accept: bool, pub reason: str }
+
+pub struct Case {
+    pub name: str
+    pub mesh_path: str
+    pub mesh_format: str
+    pub mesh_ack: Option<Ack>
+    pub units: contract.Units
+    pub units_declared: bool
+    pub display_units: contract.DisplayUnits
+    pub kind: AnalysisKind
+    pub formulation: Formulation
+    pub thickness: f64
+    pub ndim: u64
+    pub allow_zero_load: bool
+    pub materials: Vec<Material>
+    pub assignments: Vec<Assignment>
+    pub constraints: Vec<Constraint>
+    pub loads: Vec<Load>
+    pub thermal: Vec<ThermalBc>
+    pub heat_generation: Vec<HeatGen>
+    pub acceptance: Vec<Criterion>
+    pub tolerances: Vec<Tolerance>
+    pub outputs: Outputs
+    pub resources: Resources
+    pub audit: Vec<AuditEntry>
+    pub assumptions: Vec<str>
+    pub confirmations: Vec<Confirmation>
+    pub base_caveats: Vec<str>
+}
+
+pub fn case_error(move code: str, move message: str, move field: Option<str>, move hint: Option<str>) -> CaseError {
+    CaseError { code, message, field, hint }
+}
+
+fn spec_err(move message: str, move field: str, move hint: str) -> CaseError {
+    case_error("schema_error", message, .Some(field), .Some(hint))
+}
+
+fn val_err(move code: str, move message: str, move field: str, move hint: str) -> CaseError {
+    case_error(code, message, .Some(field), .Some(hint))
+}
+
+fn parse_units(uj: Option<UnitsJson>) -> (contract.Units, bool, contract.DisplayUnits) {
+    match uj {
+        .None => (.Si, false, .Si),
+        .Some(u) => {
+            let sys = u.system ?? "si".clone()
+            let us = if sys == "mm_t_s" { contract.Units.MmTs } else { contract.Units.Si }
+            let du = if (u.display ?? "si".clone()) == "mm_t_s" { contract.DisplayUnits.MmTs } else { contract.DisplayUnits.Si }
+            (us, true, du)
+        }
+    }
+}
+
+fn target_from(set: Option<str>, nodes: Option<Vec<u64>>, all: Option<bool>, field: str) -> Result<Target, CaseError> {
+    let has_set = set is .Some(_)
+    let has_nodes = nodes is .Some(_)
+    let has_all = all is .Some(true)
+    let count: u64 = (if has_set { 1u64 } else { 0u64 }) + (if has_nodes { 1u64 } else { 0u64 }) + (if has_all { 1u64 } else { 0u64 })
+    if count != 1 {
+        return .Err(spec_err("exactly one of set, nodes or all: true is required", field.clone(), "give a physical set name, explicit node ids, or all: true"))
+    }
+    if has_set {
+        return .Ok(Target { kind: .Set, set: set.clone() ?? "".clone(), ids: Vec.new<u64>() })
+    }
+    if has_nodes {
+        return .Ok(Target { kind: .Nodes, set: "".clone(), ids: nodes.clone() ?? Vec.new<u64>() })
+    }
+    .Ok(Target { kind: .All, set: "".clone(), ids: Vec.new<u64>() })
+}
+
+fn metric_unit_factor(metric: str, units: contract.Units) -> f64 {
+    let sf = units.stress_factor()
+    let lf = units.length_factor()
+    if metric == "max_von_mises_pa" || metric == "min_von_mises_pa" { sf }
+    else if metric == "max_displacement_m" { lf }
+    else if metric == "strain_energy_j" || metric == "external_work_j" { if units is .MmTs { 1.0e-3_f64 } else { 1.0_f64 } }
+    else { 1.0_f64 }
+}
+
+fn audit_push(mut a: Vec<AuditEntry>, field: str, unit: str, factor: f64, si: f64) {
+    a.push(AuditEntry { field: field.clone(), declared_unit: unit.clone(), factor_to_si: factor, si_value: si })
+}
+
+fn decode_case(text: str) -> Result<CaseJson, CaseError> {
+    let r = try { std.json.decode<CaseJson>(text)? } catch { std.json.Bad { .. } => return .Err(case_error("schema_error", "JSON case could not be decoded", .Some("$"), .Some("check JSON syntax, required fields and field types against schema/case-v2.schema.json"))) }
+    .Ok(r)
+}
+
+pub fn parse_case_json(text: str) -> Result<Case, CaseError> {
+    let cj = match decode_case(text) { .Ok(v) => v, .Err(e) => return .Err(e) }
+            if cj.schema is .Some(s) {
+                if s != "crucible.case.v2" {
+                    return .Err(spec_err("schema must be crucible.case.v2", "schema", "set schema to crucible.case.v2"))
+                }
+            }
+            let name = cj.name.clone()
+            // name pattern
+            if name.len() == 0 || name.len() > 64 {
+                return .Err(val_err("validation_error", "case name must be 1 to 64 characters", "name", "use lowercase letters, digits and underscore"))
+            }
+            for ch in name.chars() {
+                let ok = (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '_'
+                if !ok {
+                    return .Err(val_err("validation_error", "case name contains an invalid character", "name", "use only a-z, 0-9 and underscore"))
+                }
+            }
+            let (units, units_declared, display_units) = parse_units(cj.units)
+            let sf = units.stress_factor()
+            let lf = units.length_factor()
+            let df = units.density_factor()
+            let us = units.length_unit()
+            let ss = units.stress_unit()
+            let ds = units.density_unit()
+            let audit = Vec.with_capacity<AuditEntry>(16)
+            audit_push(mut audit, "mesh coordinates", us, lf, lf)
+            // analysis
+            let aj = cj.analysis
+            let kind: AnalysisKind = if aj.type == "static_linear" { .StaticLinear } else if aj.type == "steady_thermal" { .SteadyThermal } else {
+                return .Err(val_err("not_supported", "analysis type '${aj.type}' is not supported in this release", "analysis.type", "supported: static_linear, steady_thermal"))
+            }
+            if kind is .SteadyThermal && units is .MmTs {
+                return .Err(val_err("not_supported", "thermal analysis requires SI units in this release", "units.system", "set units.system to si"))
+            }
+            let fstr = aj.formulation ?? "".clone()
+            let formulation: Formulation = if kind is .StaticLinear {
+                if fstr == "solid_3d" { .Solid3d } else if fstr == "plane_stress" { .PlaneStress } else if fstr == "plane_strain" { .PlaneStrain } else {
+                    return .Err(spec_err("static_linear requires formulation solid_3d, plane_stress or plane_strain", "analysis.formulation", "set formulation explicitly"))
+                }
+            } else {
+                if fstr == "solid_3d" { .Solid3d } else if fstr == "plane" { .Plane2d } else {
+                    return .Err(spec_err("steady_thermal requires formulation solid_3d or plane", "analysis.formulation", "set formulation explicitly"))
+                }
+            }
+            let ndim: u64 = if formulation is .Solid3d { 3 } else { 2 }
+            let thickness_declared = aj.thickness
+            let thickness = if ndim == 2 {
+                match thickness_declared {
+                    .Some(t) => {
+                        if t <= 0.0 { return .Err(val_err("validation_error", "thickness must be positive", "analysis.thickness", "give a positive thickness")) }
+                        audit_push(mut audit, "analysis.thickness", us, lf, t * lf)
+                        t * lf
+                    }
+                    .None => return .Err(spec_err("2D formulation requires analysis.thickness", "analysis.thickness", "give the element thickness"))
+                }
+            } else { 0.0_f64 }
+            let allow_zero = aj.allow_zero_load ?? false
+            // materials
+            let mats = Vec.with_capacity<Material>(cj.materials.len())
+            for i in 0..cj.materials.len() {
+                let mj = cj.materials[i]
+                if mj.id.len() == 0 { return .Err(val_err("validation_error", "material id is empty", "materials[${i}].id", "give a non-empty id")) }
+                for j in 0..mats.len() {
+                    if mats[j].id == mj.id { return .Err(val_err("validation_error", "duplicate material id '${mj.id}'", "materials[${i}].id", "use unique ids")) }
+                }
+                let e0 = mj.E ?? -1.0_f64
+                let nu0 = mj.nu ?? -9.0_f64
+                let k0 = mj.k ?? -1.0_f64
+                let has_s = mj.E is .Some(_) || mj.nu is .Some(_)
+                let has_t = mj.k is .Some(_)
+                if kind is .StaticLinear {
+                    if !(e0 > 0.0) { return .Err(val_err("validation_error", "material E must be present and positive", "materials[${i}].E", "give E in declared stress units")) }
+                    if !(nu0 > -1.0 && nu0 < 0.5) { return .Err(val_err("validation_error", "material nu must be present and in (-1, 0.5)", "materials[${i}].nu", "give Poisson ratio")) }
+                    let e_si = e0 * sf
+                    audit_push(mut audit, "materials[${i}].E", ss, sf, e_si)
+                    mats.push(Material { id: mj.id.clone(), E: e_si, nu: nu0, k: 0.0_f64, has_static_props: true, has_thermal_props: false })
+                } else {
+                    if !(k0 > 0.0) { return .Err(val_err("validation_error", "material k must be present and positive", "materials[${i}].k", "give thermal conductivity in W/(m K)")) }
+                    mats.push(Material { id: mj.id.clone(), E: 0.0_f64, nu: 0.0_f64, k: k0, has_static_props: false, has_thermal_props: true })
+                }
+                if mj.rho is .Some(r) {
+                    if !(r > 0.0) { return .Err(val_err("validation_error", "rho must be positive", "materials[${i}].rho", "give density in declared mass per volume units")) }
+                    let r_si = r * df
+                    audit_push(mut audit, "materials[${i}].rho", ds, df, r_si)
+                }
+                if mj.cp is .Some(a) {
+                    if !(a > 0.0) { return .Err(val_err("validation_error", "cp must be positive", "materials[${i}].cp", "give a positive specific heat")) }
+                }
+                let _hs = has_s
+                let _ht = has_t
+            }
+            if mats.len() == 0 { return .Err(val_err("validation_error", "at least one material is required", "materials", "add a material")) }
+            // assignments
+            let assigns = Vec.with_capacity<Assignment>(cj.assignments.len())
+            for i in 0..cj.assignments.len() {
+                let aj2 = cj.assignments[i]
+                let mut_found = false
+                for k in 0..mats.len() { if mats[k].id == aj2.material { mut_found = true } }
+                if !mut_found { return .Err(val_err("validation_error", "assignment references unknown material '${aj2.material}'", "assignments[${i}].material", "use one of the declared material ids")) }
+                assigns.push(Assignment { set: aj2.set.clone(), material: aj2.material.clone() })
+            }
+            if assigns.len() == 0 { return .Err(val_err("validation_error", "at least one material assignment is required", "assignments", "assign each domain set to a material")) }
+            // mesh ack
+            let ack: Option<Ack> = match cj.mesh.quality_acknowledgement {
+                .None => .None,
+                .Some(a) => .Some(Ack { accept: a.accept ?? false, reason: a.reason ?? "".clone() })
+            }
+            // constraints
+            let constraints = Vec.with_capacity<Constraint>(8)
+            if cj.constraints is .Some(cs) {
+                let cs0 = cj.constraints ?? Vec.new<ConstraintJson>()
+                for i in 0..cs0.len() {
+                    let q = cs0[i]
+                    if q.type is .Some(t) {
+                        if t != "constraint" { return .Err(spec_err("constraints entries must have type 'constraint'", "constraints[${i}].type", "remove type or set it to constraint")) }
+                    }
+                    let tgt = target_from(q.set, q.nodes, q.all, "constraints[${i}]")?
+                    let mut_dofs: [bool; 3] = [false; 3]
+                    match q.dofs {
+                        .None => { mut_dofs[0] = true; mut_dofs[1] = true; mut_dofs[2] = ndim == 3 }
+                        .Some(ds_v) => {
+                            if ds_v.len() == 0 { return .Err(spec_err("dofs must not be empty", "constraints[${i}].dofs", "use [\"all\"] or component names")) }
+                            let mut_all = false
+                            for k in 0..ds_v.len() { if ds_v[k] == "all" { mut_all = true } }
+                            if mut_all {
+                                if ds_v.len() != 1 { return .Err(spec_err("dofs must be [\"all\"] or a component list", "constraints[${i}].dofs", "remove mixed all and names")) }
+                                mut_dofs[0] = true; mut_dofs[1] = true; mut_dofs[2] = ndim == 3
+                            } else {
+                                for k in 0..ds_v.len() {
+                                    let d = ds_v[k]
+                                    if d == "ux" { mut_dofs[0] = true }
+                                    else if d == "uy" { mut_dofs[1] = true }
+                                    else if d == "uz" { mut_dofs[2] = true }
+                                    else { return .Err(spec_err("unknown dof component '${d}'", "constraints[${i}].dofs", "use ux, uy, uz or all")) }
+                                }
+                            }
+                        }
+                    }
+                    if ndim == 2 && mut_dofs[2] {
+                        return .Err(val_err("validation_error", "uz is not valid for a 2D formulation", "constraints[${i}].dofs", "use ux, uy or all"))
+                    }
+                    let v0 = q.value ?? 0.0_f64
+                    let v_si = v0 * lf
+                    if v0 != 0.0 { audit_push(mut audit, "constraints[${i}].value", us, lf, v_si) }
+                    constraints.push(Constraint { target: tgt, nodes: Vec.new<u64>(), dofs: mut_dofs, value: v_si })
+                }
+            }
+            // loads
+            let loads = Vec.with_capacity<Load>(8)
+            if cj.loads is .Some(ls) {
+                let ls0 = cj.loads ?? Vec.new<LoadJson>()
+                for i in 0..ls0.len() {
+                    let q = ls0[i]
+                    let tstr = q.type
+                    if kind is .SteadyThermal {
+                        return .Err(val_err("not_supported", "structural load '${tstr}' is not valid for steady_thermal; use thermal entries", "loads[${i}]", "move structural BCs to thermal or choose static_linear"))
+                    }
+                    if tstr == "nodal_force" {
+                        let tgt = target_from(q.set, q.nodes, q.all, "loads[${i}]")?
+                        let comps = q.components ?? Vec.new<f64>()
+                        if comps.len() != ndim { return .Err(spec_err("nodal_force requires components with one value per dimension", "loads[${i}].components", "give 2 values for 2D or 3 values for 3D")) }
+                        let v: [f64; 3] = [0.0_f64; 3]
+                        for d in 0..ndim { v[d] = comps[d] }
+                        loads.push(Load { kind: .NodalForce, target: tgt, nodes: Vec.new<u64>(), elems: Vec.new<u64>(), value: 0.0_f64, components: v })
+                    } else if tstr == "pressure" {
+                        let tgt = target_from(q.set, q.nodes, q.all, "loads[${i}]")?
+                        let p0 = q.value ?? 0.0_f64
+                        if !p0.is_finite() { return .Err(val_err("validation_error", "pressure value must be finite", "loads[${i}].value", "give pressure in declared stress units")) }
+                        let p_si = p0 * sf
+                        audit_push(mut audit, "loads[${i}].value", ss, sf, p_si)
+                        loads.push(Load { kind: .Pressure, target: tgt, nodes: Vec.new<u64>(), elems: Vec.new<u64>(), value: p_si, components: [0.0_f64; 3] })
+                    } else if tstr == "traction" {
+                        let tgt = target_from(q.set, q.nodes, q.all, "loads[${i}]")?
+                        let vec = q.vector ?? Vec.new<f64>()
+                        if vec.len() != ndim { return .Err(spec_err("traction requires vector with one value per dimension", "loads[${i}].vector", "give 2 values for 2D or 3 values for 3D")) }
+                        let v: [f64; 3] = [0.0_f64; 3]
+                        for d in 0..ndim {
+                            v[d] = vec[d] * sf
+                        }
+                        if vec[0] != 0.0 { audit_push(mut audit, "loads[${i}].vector", ss, sf, v[0]) }
+                        loads.push(Load { kind: .Traction, target: tgt, nodes: Vec.new<u64>(), elems: Vec.new<u64>(), value: 0.0_f64, components: v })
+                    } else {
+                        return .Err(spec_err("unknown structural load type '${tstr}'", "loads[${i}].type", "use nodal_force, pressure or traction"))
+                    }
+                }
+            }
+            // thermal
+            let thermal = Vec.with_capacity<ThermalBc>(8)
+            if cj.thermal is .Some(ts) {
+                let ts0 = cj.thermal ?? Vec.new<ThermalJson>()
+                for i in 0..ts0.len() {
+                    let q = ts0[i]
+                    let tstr = q.type
+                    if kind is .StaticLinear {
+                        return .Err(val_err("not_supported", "thermal boundary condition '${tstr}' is not valid for static_linear", "thermal[${i}]", "move thermal BCs to a steady_thermal case"))
+                    }
+                    if tstr == "temperature" {
+                        let tgt = target_from(q.set, q.nodes, q.all, "thermal[${i}]")?
+                        let tv = q.value ?? -1.0_f64
+                        if !(tv > 0.0) { return .Err(val_err("validation_error", "temperature value must be present and positive kelvin", "thermal[${i}].value", "give absolute temperature in K")) }
+                        thermal.push(ThermalBc { kind: .Temperature, target: tgt, nodes: Vec.new<u64>(), elems: Vec.new<u64>(), value: tv, h: 0.0_f64, t_inf: 0.0_f64, emissivity: 0.0_f64, t_surround: 0.0_f64 })
+                    } else if tstr == "heat_flux" {
+                        let tgt = target_from(q.set, q.nodes, q.all, "thermal[${i}]")?
+                        let qv = q.value ?? 0.0_f64
+                        if !qv.is_finite() { return .Err(val_err("validation_error", "heat_flux value must be finite", "thermal[${i}].value", "give W/m2")) }
+                        thermal.push(ThermalBc { kind: .HeatFlux, target: tgt, nodes: Vec.new<u64>(), elems: Vec.new<u64>(), value: qv, h: 0.0_f64, t_inf: 0.0_f64, emissivity: 0.0_f64, t_surround: 0.0_f64 })
+                    } else if tstr == "convection" {
+                        let tgt = target_from(q.set, q.nodes, q.all, "thermal[${i}]")?
+                        let h0 = q.h ?? -1.0_f64
+                        let tinf = q.t_inf ?? -1.0_f64
+                        if !(h0 > 0.0) { return .Err(val_err("validation_error", "convection requires h > 0", "thermal[${i}].h", "give h in W/(m2 K)")) }
+                        if !(tinf > 0.0) { return .Err(val_err("validation_error", "convection requires t_inf > 0 K", "thermal[${i}].t_inf", "there is no default sink temperature")) }
+                        thermal.push(ThermalBc { kind: .Convection, target: tgt, nodes: Vec.new<u64>(), elems: Vec.new<u64>(), value: 0.0_f64, h: h0, t_inf: tinf, emissivity: 0.0_f64, t_surround: 0.0_f64 })
+                    } else if tstr == "radiation" {
+                        let tgt = target_from(q.set, q.nodes, q.all, "thermal[${i}]")?
+                        let eps = q.emissivity ?? -1.0_f64
+                        let ts = q.t_surround ?? -1.0_f64
+                        if !(eps > 0.0 && eps <= 1.0) { return .Err(val_err("validation_error", "radiation emissivity must be in (0, 1]", "thermal[${i}].emissivity", "give emissivity")) }
+                        if !(ts > 0.0) { return .Err(val_err("validation_error", "radiation requires t_surround > 0 K", "thermal[${i}].t_surround", "give surrounding temperature")) }
+                        thermal.push(ThermalBc { kind: .Radiation, target: tgt, nodes: Vec.new<u64>(), elems: Vec.new<u64>(), value: 0.0_f64, h: 0.0_f64, t_inf: 0.0_f64, emissivity: eps, t_surround: ts })
+                    } else {
+                        return .Err(spec_err("unknown thermal boundary type '${tstr}'", "thermal[${i}].type", "use temperature, heat_flux, convection or radiation"))
+                    }
+                }
+            }
+            // heat generation
+            let heat_gen = Vec.with_capacity<HeatGen>(4)
+            if cj.heat_generation is .Some(hs) {
+                let hs0 = cj.heat_generation ?? Vec.new<HeatGenJson>()
+                for i in 0..hs0.len() {
+                    let q = hs0[i]
+                    if kind is .StaticLinear {
+                        return .Err(val_err("not_supported", "heat_generation is only valid for steady_thermal", "heat_generation[${i}]", "remove it for static_linear"))
+                    }
+                    if !q.value.is_finite() { return .Err(val_err("validation_error", "heat_generation value must be finite", "heat_generation[${i}].value", "give W/m3")) }
+                    heat_gen.push(HeatGen { set: q.set.clone(), elems: Vec.new<u64>(), value: q.value })
+                }
+            }
+            // acceptance
+            let crit = Vec.with_capacity<Criterion>(4)
+            if cj.acceptance is .Some(accs) {
+                let a0 = cj.acceptance ?? Vec.new<AcceptanceJson>()
+                for i in 0..a0.len() {
+                    let q = a0[i]
+                    let allowed = if kind is .StaticLinear { q.metric == "max_displacement_m" || q.metric == "max_von_mises_pa" || q.metric == "min_von_mises_pa" || q.metric == "max_reaction_force_n" || q.metric == "strain_energy_j" || q.metric == "external_work_j" } else { q.metric == "min_temperature_k" || q.metric == "max_temperature_k" || q.metric == "total_heat_input_w" || q.metric == "total_heat_output_w" || q.metric == "max_heat_flux_w_m2" }
+                    if !allowed { return .Err(val_err("validation_error", "metric '${q.metric}' is not available for this analysis", "acceptance[${i}].metric", "see capabilities metrics")) }
+                    let src = q.source.clone() ?? "".clone()
+                    if src.len() == 0 { return .Err(spec_err("acceptance criterion requires a non-empty source", "acceptance[${i}].source", "name the requirement basis")) }
+                    let mf = metric_unit_factor(q.metric, units)
+                    if q.op == "le" || q.op == "ge" {
+                        let lim = q.limit ?? 0.0_f64
+                        if q.limit is .None { return .Err(spec_err("acceptance op '${q.op}' requires limit", "acceptance[${i}].limit", "give limit")) }
+                        let opc: CritOp = if q.op == "le" { .Le } else { .Ge }
+                        crit.push(Criterion { metric: q.metric.clone(), op: opc, limit: lim * mf, low: 0.0_f64, high: 0.0_f64, source: src })
+                    } else if q.op == "between" {
+                        let lo = q.low ?? 0.0_f64
+                        let hi = q.high ?? 0.0_f64
+                        if q.low is .None || q.high is .None || hi < lo { return .Err(spec_err("between requires low and high with low <= high", "acceptance[${i}]", "give low and high")) }
+                        crit.push(Criterion { metric: q.metric.clone(), op: .Between, limit: 0.0_f64, low: lo * mf, high: hi * mf, source: src })
+                    } else {
+                        return .Err(spec_err("acceptance op must be le, ge or between", "acceptance[${i}].op", "use le, ge or between"))
+                    }
+                }
+            }
+            // tolerances
+            let tols = Vec.with_capacity<Tolerance>(4)
+            if cj.tolerances is .Some(tmap) {
+                for k in tmap.keys_view() {
+                    let v = tmap.lookup(k) ?? 0.0_f64
+                    tols.push(Tolerance { check: k.clone(), limit: v })
+                }
+            }
+            // outputs
+            let (vtu, report, plots, disp_si) = match cj.outputs {
+                .None => (true, true, true, true),
+                .Some(o) => {
+                    let du = o.display_units ?? "si".clone()
+                    if du != "si" && du != "mm_t_s" { return .Err(val_err("bad_units", "outputs.display_units must be si or mm_t_s", "outputs.display_units", "use si or mm_t_s")) }
+                    (o.vtu ?? true, o.report ?? true, o.plots ?? true, du == "si")
+                }
+            }
+            // resources
+            let (profile, threads, mem, mtime, tdecl) = match cj.resources {
+                .None => ("balanced".clone(), 4u64, 4096u64, 600u64, false),
+                .Some(r) => {
+                    let prof = r.profile.clone() ?? "balanced".clone()
+                    if prof != "balanced" { return .Err(val_err("not_supported", "resource profile '${prof}' is not supported", "resources.profile", "use balanced")) }
+                    let th = r.threads ?? 4u64
+                    if th < 1 || th > 4096 { return .Err(val_err("validation_error", "threads must be 1 to 4096", "resources.threads", "use a positive thread count")) }
+                    let mm = r.memory_mb ?? 4096u64
+                    if mm < 64 { return .Err(val_err("validation_error", "memory_mb must be at least 64", "resources.memory_mb", "raise memory_mb")) }
+                    let ts = r.timeout_s ?? 600u64
+                    if ts < 1 { return .Err(val_err("validation_error", "timeout_s must be positive", "resources.timeout_s", "raise timeout_s")) }
+                    (prof, th, mm, ts, r.threads is .Some(_))
+                }
+            }
+            let mformat = cj.mesh.format.clone() ?? "msh41".clone()
+            if mformat != "msh41" { return .Err(val_err("not_supported", "mesh format '${mformat}' is not supported", "mesh.format", "use msh41")) }
+            let assumptions = Vec.new<str>()
+            if units_declared { assumptions.push("units declared explicitly as ${units.text()}") } else { assumptions.push("units not declared; SI assumed") }
+            let confirmations = Vec.new<Confirmation>()
+            if !units_declared {
+                confirmations.push(Confirmation { id: "units_defaulted".clone(), severity: "blocking".clone(), field: "units".clone(), message: "units.system was not declared; SI was assumed".clone(), resolution: "declare units.system explicitly as si or mm_t_s".clone() })
+            }
+            let c = Case {
+                name,
+                mesh_path: cj.mesh.path.clone(),
+                mesh_format: mformat,
+                mesh_ack: ack,
+                units,
+                units_declared,
+                display_units,
+                kind,
+                formulation,
+                thickness,
+                ndim,
+                allow_zero_load: allow_zero,
+                materials: mats,
+                assignments: assigns,
+                constraints,
+                loads,
+                thermal,
+                heat_generation: heat_gen,
+                acceptance: crit,
+                tolerances: tols,
+                outputs: Outputs { vtu, report, plots, display_si: disp_si },
+                resources: Resources { profile, threads, memory_mb: mem, timeout_s: mtime, threads_declared: tdecl },
+                audit,
+                assumptions,
+                confirmations,
+                base_caveats: Vec.new<str>(),
+            }
+    return .Ok(c)
+}

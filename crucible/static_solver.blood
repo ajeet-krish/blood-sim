@@ -1,0 +1,557 @@
+namespace crucible.static_solver
+
+fn fmax(a: f64, b: f64) -> f64 { if a > b { a } else { b } }
+fn fmin(a: f64, b: f64) -> f64 { if a < b { a } else { b } }
+
+pub struct StaticResult {
+    pub failure_code: str
+    pub failure_message: str
+    pub method: str
+    pub preconditioner: str
+    pub iterations: u64
+    pub rel_residual: f64
+    pub linear_residual_rel: f64
+    pub converged: bool
+    pub n_dof: u64
+    pub n_free: u64
+    pub u: Vec<f64>
+    pub f_ext: Vec<f64>
+    pub reactions: Vec<f64>
+    pub elem_vm: Vec<f64>
+    pub elem_sxx: Vec<f64>
+    pub elem_syy: Vec<f64>
+    pub elem_szz: Vec<f64>
+    pub elem_sxy: Vec<f64>
+    pub elem_syz: Vec<f64>
+    pub elem_sxz: Vec<f64>
+    pub max_displacement_m: f64
+    pub max_von_mises_pa: f64
+    pub min_von_mises_pa: f64
+    pub max_reaction_force_n: f64
+    pub strain_energy_j: f64
+    pub external_work_j: f64
+    pub equilibrium_rel: f64
+    pub reaction_balance_rel: f64
+    pub energy_balance_rel: f64
+    pub finite_ok: bool
+    pub min_detj: f64
+    pub applied_force_norm_n: f64
+}
+
+fn zero_result(m: mesh.Mesh, ndim: u64, code: str, msg: str) -> StaticResult {
+    let total = m.nodes.len() * ndim
+    let ne = m.elements.len()
+    StaticResult {
+        failure_code: code.clone(),
+        failure_message: msg.clone(),
+        method: "none".clone(),
+        preconditioner: "none".clone(),
+        iterations: 0,
+        rel_residual: 0.0_f64,
+        linear_residual_rel: 0.0_f64,
+        converged: false,
+        n_dof: total,
+        n_free: 0,
+        u: Vec.filled(total, 0.0_f64),
+        f_ext: Vec.new<f64>(),
+        reactions: Vec.new<f64>(),
+        elem_vm: Vec.filled(ne, 0.0_f64),
+        elem_sxx: Vec.filled(ne, 0.0_f64),
+        elem_syy: Vec.filled(ne, 0.0_f64),
+        elem_szz: Vec.filled(ne, 0.0_f64),
+        elem_sxy: Vec.filled(ne, 0.0_f64),
+        elem_syz: Vec.filled(ne, 0.0_f64),
+        elem_sxz: Vec.filled(ne, 0.0_f64),
+        max_displacement_m: 0.0_f64,
+        max_von_mises_pa: 0.0_f64,
+        min_von_mises_pa: 0.0_f64,
+        max_reaction_force_n: 0.0_f64,
+        strain_energy_j: 0.0_f64,
+        external_work_j: 0.0_f64,
+        equilibrium_rel: 0.0_f64,
+        reaction_balance_rel: 0.0_f64,
+        energy_balance_rel: 0.0_f64,
+        finite_ok: false,
+        min_detj: 0.0_f64,
+        applied_force_norm_n: 0.0_f64,
+    }
+}
+
+fn integrate_face_3d(m: mesh.Mesh, el: mesh.Element, parent: u64, lf: f64, c: crucible.case.Case, li: u64, mut fext: Vec<f64>) -> bool {
+    let code = crucible.common.face_kind_code(el.kind)
+    let fnn = el.nn.to_u64()
+    let coords = crucible.common.face_coords(m, el, lf)
+    let pc = crucible.common.parent_center(m, parent, lf)
+    let (ngp, us, vs, ws) = crucible.common.face_rule(code)
+    let load = c.loads[li]
+    for g in 0..ngp {
+        let fe = crucible.elements.face_eval(code, fnn, coords, us[g], vs[g])
+        let dx = fe.pos[0] - pc[0]
+        let dy = fe.pos[1] - pc[1]
+        let dz = fe.pos[2] - pc[2]
+        let dt = dx * fe.normal[0] + dy * fe.normal[1] + dz * fe.normal[2]
+        let sn = if dt >= 0.0_f64 { 1.0_f64 } else { -1.0_f64 }
+        let fv: [f64; 3] = [0.0_f64; 3]
+        match load.kind {
+            .Pressure => {
+                fv[0] = -load.value * sn * fe.normal[0]
+                fv[1] = -load.value * sn * fe.normal[1]
+                fv[2] = -load.value * sn * fe.normal[2]
+            }
+            _ => {
+                fv[0] = load.components[0]; fv[1] = load.components[1]; fv[2] = load.components[2]
+            }
+        }
+        let wt = ws[g] * fe.dA
+        for t in 0..fnn {
+            let node = el.nodes[t]
+            let nval = fe.n[t]
+            for d in 0..3u64 {
+                fext[node * 3 + d] += wt * nval * fv[d]
+            }
+        }
+    }
+    true
+}
+
+fn integrate_edge_2d(m: mesh.Mesh, el: mesh.Element, parent: u64, lf: f64, c: crucible.case.Case, li: u64, mut fext: Vec<f64>) -> bool {
+    let code = crucible.common.edge_kind_code(el.kind)
+    let enn = el.nn.to_u64()
+    let coords = crucible.common.edge_coords(m, el, lf)
+    let pc = crucible.common.parent_center(m, parent, lf)
+    let (ngp, ss, ws) = crucible.common.edge_rule(code)
+    let load = c.loads[li]
+    for g in 0..ngp {
+        let ee = crucible.elements.edge_eval(code, enn, coords, ss[g])
+        let dx = ee.pos[0] - pc[0]
+        let dy = ee.pos[1] - pc[1]
+        let dt = dx * ee.normal[0] + dy * ee.normal[1]
+        let sn = if dt >= 0.0_f64 { 1.0_f64 } else { -1.0_f64 }
+        let fv: [f64; 3] = [0.0_f64; 3]
+        match load.kind {
+            .Pressure => {
+                fv[0] = -load.value * sn * ee.normal[0]
+                fv[1] = -load.value * sn * ee.normal[1]
+            }
+            _ => {
+                fv[0] = load.components[0]; fv[1] = load.components[1]
+            }
+        }
+        let wt = ws[g] * ee.ds * c.thickness
+        for t in 0..enn {
+            let node = el.nodes[t]
+            let nval = ee.n[t]
+            for d in 0..2u64 {
+                fext[node * 2 + d] += wt * nval * fv[d]
+            }
+        }
+    }
+    true
+}
+
+pub fn solve_static(c: crucible.case.Case, m: mesh.Mesh) -> StaticResult {
+    let ndim = c.ndim
+    let lf = c.units.length_factor()
+    let nnode = m.nodes.len()
+    let total = nnode * ndim
+    let ne = m.elements.len()
+    let mm = crucible.common.element_materials(c, m)
+    let domain = crucible.common.domain_elements(m, mm)
+    if domain.len() == 0 {
+        return zero_result(m, ndim, "mesh_invalid", "no domain elements")
+    }
+    // DOF constraints
+    let presc_flag = Vec.filled(total, false)
+    let presc_val = Vec.filled(total, 0.0_f64)
+    for i in 0..c.constraints.len() {
+        let cn = c.constraints[i]
+        for k in 0..cn.nodes.len() {
+            let n = cn.nodes[k]
+            for d in 0..ndim {
+                if cn.dofs[d] {
+                    let g = n * ndim + d
+                    presc_flag[g] = true
+                    presc_val[g] = cn.value
+                }
+            }
+        }
+    }
+    let dof_map = Vec.filled(total, -1i64)
+    let n_free: u64 = 0
+    for g in 0..total {
+        if !presc_flag[g] {
+            dof_map[g] = n_free.to_i64()
+            n_free += 1
+        }
+    }
+    // external loads
+    let fext = Vec.filled(total, 0.0_f64)
+    let parents = crucible.common.build_parents(m, c.formulation)
+    let mut_bad_parent = false
+    for li in 0..c.loads.len() {
+        let load = c.loads[li]
+        match load.kind {
+            .NodalForce => {
+                for k in 0..load.nodes.len() {
+                    let n = load.nodes[k]
+                    for d in 0..ndim {
+                        fext[n * ndim + d] += load.components[d]
+                    }
+                }
+            }
+            .Pressure => {
+                for k in 0..load.elems.len() {
+                    let e = load.elems[k]
+                    let el = m.elements[e]
+                    let (key, _cnt) = crucible.common.boundary_parent_key(el)
+                    if parents.map.lookup(key) is .Some(pidx) {
+                        if ndim == 3 { let _ok = integrate_face_3d(m, el, pidx, lf, c, li, mut fext) }
+                        else { let _ok = integrate_edge_2d(m, el, pidx, lf, c, li, mut fext) }
+                    } else { mut_bad_parent = true }
+                }
+            }
+            .Traction => {
+                for k in 0..load.elems.len() {
+                    let e = load.elems[k]
+                    let el = m.elements[e]
+                    let (key, _cnt) = crucible.common.boundary_parent_key(el)
+                    if parents.map.lookup(key) is .Some(pidx) {
+                        if ndim == 3 { let _ok = integrate_face_3d(m, el, pidx, lf, c, li, mut fext) }
+                        else { let _ok = integrate_edge_2d(m, el, pidx, lf, c, li, mut fext) }
+                    } else { mut_bad_parent = true }
+                }
+            }
+        }
+    }
+    if mut_bad_parent {
+        return zero_result(m, ndim, "mesh_invalid", "boundary load element has no parent domain element")
+    }
+    let rhs = Vec.filled(n_free, 0.0_f64)
+    for g in 0..total {
+        if dof_map[g] >= 0 { rhs[dof_map[g].to_u64()] = fext[g] }
+    }
+    // capacity estimate
+    let mut_cap: u64 = 0
+    for di in 0..domain.len() {
+        let el = m.elements[domain[di]]
+        let nd = ndim * el.nn.to_u64()
+        mut_cap += nd * nd
+    }
+    let triplets = Vec.with_capacity<linalg.Triplet>(mut_cap)
+    let ok_mesh = true
+    let min_detj = 1.0e30_f64
+    // assembly
+    for di in 0..domain.len() {
+        let e = domain[di]
+        let el = m.elements[e]
+        let mat = c.materials[mm[e].to_u64()]
+        let ndof = ndim * el.nn.to_u64()
+        let gdof: [u64; 30] = [0u64; 30]
+        for a in 0..el.nn.to_u64() {
+            for d in 0..ndim {
+                gdof[a * ndim + d] = el.nodes[a] * ndim + d
+            }
+        }
+        if ndim == 3 {
+            let coords = crucible.common.solid_coords(m, el, lf)
+            let ke: [f64; 900] = [0.0_f64; 900]
+            let kcode: u64 = if el.kind is .Tet10 { 10 } else { 5 }
+            let (ok, det) = crucible.elements.solid_stiffness(kcode, el.nn.to_u64(), coords, mat.E, mat.nu, mut ke)
+            let _ = ok
+            if det < min_detj { min_detj = det }
+            for a in 0..ndof {
+                let ga = gdof[a]
+                let ra = dof_map[ga]
+                for b in 0..ndof {
+                    let val = ke[a * ndof + b]
+                    let gb = gdof[b]
+                    let rb = dof_map[gb]
+                    if ra >= 0 {
+                        if rb >= 0 {
+                            triplets.push(linalg.Triplet { row: ra.to_u64(), col: rb.to_u64(), val })
+                        } else {
+                            rhs[ra.to_u64()] -= val * presc_val[gb]
+                        }
+                    }
+                }
+            }
+        } else {
+            let coords = crucible.common.plane_coords(m, el, lf)
+            let ke: [f64; 256] = [0.0_f64; 256]
+            let ps = c.formulation is .PlaneStress
+            let pcode: u64 = if el.kind is .Quad4 { 4 } else { 8 }
+            let (ok, det) = crucible.elements.plane_stiffness(pcode, el.nn.to_u64(), coords, mat.E, mat.nu, ps, c.thickness, mut ke)
+            let _ = ok
+            if det < min_detj { min_detj = det }
+            for a in 0..ndof {
+                let ga = gdof[a]
+                let ra = dof_map[ga]
+                for b in 0..ndof {
+                    let val = ke[a * ndof + b]
+                    let gb = gdof[b]
+                    let rb = dof_map[gb]
+                    if ra >= 0 {
+                        if rb >= 0 {
+                            triplets.push(linalg.Triplet { row: ra.to_u64(), col: rb.to_u64(), val })
+                        } else {
+                            rhs[ra.to_u64()] -= val * presc_val[gb]
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let _ = ok_mesh
+    let amat = linalg.build_csr(n_free, mut triplets)
+    let xred = Vec.filled(n_free, 0.0_f64)
+    let method = "dense_cholesky".clone()
+    let precond = "none".clone()
+    let iterations: u64 = 0
+    let converged = true
+    let mut_fail_code = "".clone()
+    let mut_fail_msg = "".clone()
+    if n_free > 0 {
+        if n_free <= 800 {
+            match linalg.dense_cholesky(amat, rhs.view_of()) {
+                .Some(x) => { for i in 0..n_free { xred[i] = x[i] } }
+                .None => {
+                    mut_fail_code = "singular_system".clone()
+                    mut_fail_msg = "stiffness matrix is not positive definite; check constraints and mesh".clone()
+                }
+            }
+        } else {
+            let opts = linalg.SolveOptions { max_iter: 4000, tol: 1.0e-10_f64, precond: .Ic0 }
+            let out = linalg.solve_pcg(amat, rhs.view_of(), opts)
+            method = out.method.clone()
+            precond = "ic0".clone()
+            iterations = out.iterations
+            if out.nonfinite {
+                mut_fail_code = "nonfinite".clone(); mut_fail_msg = "solver produced non-finite values".clone()
+            } else if out.singular {
+                mut_fail_code = "singular_system".clone(); mut_fail_msg = "system is singular or not positive definite".clone()
+            } else if !out.converged {
+                mut_fail_code = "nonconverged".clone(); mut_fail_msg = "pcg did not reach tolerance within iteration cap".clone()
+            } else {
+                for i in 0..n_free { xred[i] = out.x[i] }
+            }
+        }
+    }
+    if mut_fail_code.len() > 0 {
+        let mut_r = zero_result(m, ndim, mut_fail_code.clone(), mut_fail_msg.clone())
+        mut_r.method = method
+        mut_r.preconditioner = precond
+        mut_r.iterations = iterations
+        mut_r.n_free = n_free
+        return mut_r
+    }
+    // expand u
+    let u = Vec.filled(total, 0.0_f64)
+    for g in 0..total {
+        if dof_map[g] >= 0 { u[g] = xred[dof_map[g].to_u64()] } else { u[g] = presc_val[g] }
+    }
+    // linear residual on the reduced system
+    let ax = linalg.matvec(amat, xred.view_of())
+    let rn_res = 0.0_f64
+    for i in 0..n_free { rn_res += (ax[i] - rhs[i]) * (ax[i] - rhs[i]) }
+    let bn_res = 0.0_f64
+    for i in 0..n_free { bn_res += rhs[i] * rhs[i] }
+    let linear_rel = if bn_res > 0.0 { (rn_res / bn_res).sqrt() } else { rn_res.sqrt() }
+    // internal forces and stress recovery
+    let fint = Vec.filled(total, 0.0_f64)
+    let elem_vm = Vec.filled(ne, 0.0_f64)
+    let elem_sxx = Vec.filled(ne, 0.0_f64)
+    let elem_syy = Vec.filled(ne, 0.0_f64)
+    let elem_szz = Vec.filled(ne, 0.0_f64)
+    let elem_sxy = Vec.filled(ne, 0.0_f64)
+    let elem_syz = Vec.filled(ne, 0.0_f64)
+    let elem_sxz = Vec.filled(ne, 0.0_f64)
+    let se = 0.0_f64
+    let max_vm = 0.0_f64
+    let min_vm = 1.0e300_f64
+    let mut_bad = false
+    for di in 0..domain.len() {
+        let e = domain[di]
+        let el = m.elements[e]
+        let mat = c.materials[mm[e].to_u64()]
+        let ndof = ndim * el.nn.to_u64()
+        let ue: [f64; 30] = [0.0_f64; 30]
+        for a in 0..el.nn.to_u64() {
+            for d in 0..ndim {
+                ue[a * ndim + d] = u[el.nodes[a] * ndim + d]
+            }
+        }
+        let gdof: [u64; 30] = [0u64; 30]
+        for a in 0..el.nn.to_u64() {
+            for d in 0..ndim {
+                gdof[a * ndim + d] = el.nodes[a] * ndim + d
+            }
+        }
+        if ndim == 3 {
+            let coords = crucible.common.solid_coords(m, el, lf)
+            let ke: [f64; 900] = [0.0_f64; 900]
+            let kcode: u64 = if el.kind is .Tet10 { 10 } else { 5 }
+            let (ok, _det) = crucible.elements.solid_stiffness(kcode, el.nn.to_u64(), coords, mat.E, mat.nu, mut ke)
+            if !ok { mut_bad = true }
+            for a in 0..ndof {
+                let fa = 0.0_f64
+                for b in 0..ndof { fa += ke[a * ndof + b] * ue[b] }
+                fint[gdof[a]] += fa
+                se += 0.5_f64 * ue[a] * fa
+            }
+            let sc = crucible.elements.solid_stress(kcode, el.nn.to_u64(), coords, mat.E, mat.nu, ue)
+            if !sc.ok { mut_bad = true }
+            elem_vm[e] = sc.vm
+            elem_sxx[e] = sc.sxx; elem_syy[e] = sc.syy; elem_szz[e] = sc.szz
+            elem_sxy[e] = sc.sxy; elem_syz[e] = sc.syz; elem_sxz[e] = sc.sxz
+            max_vm = fmax(max_vm, sc.vm_max)
+            min_vm = fmin(min_vm, sc.vm)
+        } else {
+            let coords = crucible.common.plane_coords(m, el, lf)
+            let ke: [f64; 256] = [0.0_f64; 256]
+            let ps = c.formulation is .PlaneStress
+            let pcode: u64 = if el.kind is .Quad4 { 4 } else { 8 }
+            let (ok, _det) = crucible.elements.plane_stiffness(pcode, el.nn.to_u64(), coords, mat.E, mat.nu, ps, c.thickness, mut ke)
+            if !ok { mut_bad = true }
+            for a in 0..ndof {
+                let fa = 0.0_f64
+                for b in 0..ndof { fa += ke[a * ndof + b] * ue[b] }
+                fint[gdof[a]] += fa
+                se += 0.5_f64 * ue[a] * fa
+            }
+            let ue2: [f64; 16] = [0.0_f64; 16]
+            for a in 0..ndof { ue2[a] = ue[a] }
+            let sc = crucible.elements.plane_stress_eval(pcode, el.nn.to_u64(), coords, mat.E, mat.nu, ps, ue2)
+            if !sc.ok { mut_bad = true }
+            elem_vm[e] = sc.vm
+            elem_sxx[e] = sc.sxx; elem_syy[e] = sc.syy; elem_szz[e] = sc.szz
+            elem_sxy[e] = sc.sxy
+            max_vm = fmax(max_vm, sc.vm_max)
+            min_vm = fmin(min_vm, sc.vm)
+        }
+    }
+    if mut_bad {
+        return zero_result(m, ndim, "mesh_invalid", "element Jacobian or stress recovery failed")
+    }
+    let reactions = Vec.filled(total, 0.0_f64)
+        for g in 0..total {
+        reactions[g] = fint[g] - fext[g]
+    }
+    let mut_rr_sq = 0.0_f64
+    let mut_fe_sq = 0.0_f64
+    let mut_int_sq = 0.0_f64
+    let mut_free_res_sq = 0.0_f64
+    for g in 0..total {
+        mut_fe_sq += fext[g] * fext[g]
+        mut_int_sq += fint[g] * fint[g]
+        mut_rr_sq += reactions[g] * reactions[g]
+        if dof_map[g] >= 0 { mut_free_res_sq += reactions[g] * reactions[g] }
+    }
+    let fscale = fmax(fmax(mut_fe_sq.sqrt(), mut_int_sq.sqrt()), 1.0e-30_f64)
+    // global force and moment balance
+    let total_app: [f64; 3] = [0.0_f64; 3]
+    let total_react: [f64; 3] = [0.0_f64; 3]
+    // centroid
+    let cen: [f64; 3] = [0.0_f64; 3]
+    for i in 0..nnode {
+        let p = crucible.common.node_xyz(m, i, lf)
+        cen[0] += p[0]; cen[1] += p[1]; cen[2] += p[2]
+    }
+    let invn = 1.0_f64 / nnode.to_f64()
+    cen[0] *= invn; cen[1] *= invn; cen[2] *= invn
+    let mut_char = 0.0_f64
+    let mom: [f64; 3] = [0.0_f64; 3]
+    for i in 0..nnode {
+        let p = crucible.common.node_xyz(m, i, lf)
+        let rx = p[0] - cen[0]
+        let ry = p[1] - cen[1]
+        let rz = p[2] - cen[2]
+        let dist = (rx * rx + ry * ry + rz * rz).sqrt()
+        if dist > mut_char { mut_char = dist }
+        let fx = fext[i * ndim]
+        let fy = fext[i * ndim + 1]
+        let fz = if ndim == 3 { fext[i * 3 + 2] } else { 0.0_f64 }
+        let qx = reactions[i * ndim]
+        let qy = reactions[i * ndim + 1]
+        let qz = if ndim == 3 { reactions[i * 3 + 2] } else { 0.0_f64 }
+        if presc_flag[i * ndim] || presc_flag[i * ndim + 1] || (ndim == 3 && presc_flag[i * 3 + 2]) {
+                    }
+        // include reactions only at prescribed DOFs (free residuals are numerical noise)
+        let rp0 = if presc_flag[i * ndim] { qx } else { 0.0_f64 }
+        let rp1 = if presc_flag[i * ndim + 1] { qy } else { 0.0_f64 }
+        let rp2 = if ndim == 3 && presc_flag[i * 3 + 2] { qz } else { 0.0_f64 }
+        total_app[0] += fx; total_app[1] += fy; total_app[2] += fz
+        total_react[0] += rp0; total_react[1] += rp1; total_react[2] += rp2
+        let tx = fx + rp0
+        let ty = fy + rp1
+        let tz = fz + rp2
+        if ndim == 3 {
+            mom[0] += ry * tz - rz * ty
+            mom[1] += rz * tx - rx * tz
+            mom[2] += rx * ty - ry * tx
+        } else {
+            mom[2] += rx * ty - ry * tx
+        }
+    }
+    let imb_f = ((total_app[0] + total_react[0]) * (total_app[0] + total_react[0])
+        + (total_app[1] + total_react[1]) * (total_app[1] + total_react[1])
+        + (total_app[2] + total_react[2]) * (total_app[2] + total_react[2])).sqrt()
+    let mom_norm = (mom[0] * mom[0] + mom[1] * mom[1] + mom[2] * mom[2]).sqrt()
+    let mscale = fmax(fscale * fmax(mut_char, 1.0e-12_f64), 1.0e-30_f64)
+    let rb_rel = fmax(imb_f / fscale, mom_norm / mscale)
+    let eq_rel = mut_free_res_sq.sqrt() / fscale
+    // external work, reaction magnitudes, displacement
+    let ew = 0.0_f64
+    let max_rf = 0.0_f64
+    let max_disp = 0.0_f64
+    for i in 0..nnode {
+        let d2 = u[i * ndim] * u[i * ndim] + u[i * ndim + 1] * u[i * ndim + 1]
+        let d = if ndim == 3 { (d2 + u[i * 3 + 2] * u[i * 3 + 2]).sqrt() } else { d2.sqrt() }
+        if d > max_disp { max_disp = d }
+                        let r_norm = if ndim == 3 {
+            (reactions[i * 3] * reactions[i * 3] + reactions[i * 3 + 1] * reactions[i * 3 + 1] + reactions[i * 3 + 2] * reactions[i * 3 + 2]).sqrt()
+        } else {
+            (reactions[i * 2] * reactions[i * 2] + reactions[i * 2 + 1] * reactions[i * 2 + 1]).sqrt()
+        }
+        if r_norm > max_rf { max_rf = r_norm }
+        for d in 0..ndim {
+            let g = i * ndim + d
+            ew += 0.5_f64 * u[g] * (fext[g] + reactions[g])
+        }
+    }
+    let eb_rel = (if (se - ew).abs() <= 0.0_f64 { 0.0_f64 } else { (se - ew).abs() / fmax(fmax(se.abs(), ew.abs()), 1.0e-30_f64) })
+    let finite_ok = linear_rel.is_finite() && se.is_finite() && max_vm.is_finite()
+    StaticResult {
+        failure_code: "".clone(),
+        failure_message: "".clone(),
+        method,
+        preconditioner: precond,
+        iterations,
+        rel_residual: linear_rel,
+        linear_residual_rel: linear_rel,
+        converged,
+        n_dof: total,
+        n_free,
+        u,
+        f_ext: fext,
+        reactions,
+        elem_vm,
+        elem_sxx,
+        elem_syy,
+        elem_szz,
+        elem_sxy,
+        elem_syz,
+        elem_sxz,
+        max_displacement_m: max_disp,
+        max_von_mises_pa: max_vm,
+        min_von_mises_pa: if min_vm > 1.0e299_f64 { 0.0_f64 } else { min_vm },
+        max_reaction_force_n: max_rf,
+        strain_energy_j: se,
+        external_work_j: ew,
+        equilibrium_rel: eq_rel,
+        reaction_balance_rel: rb_rel,
+        energy_balance_rel: eb_rel,
+        finite_ok,
+        min_detj,
+        applied_force_norm_n: mut_fe_sq.sqrt(),
+    }
+}

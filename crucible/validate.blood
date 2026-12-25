@@ -1,0 +1,287 @@
+namespace crucible.validate
+
+fn err(move code: str, move message: str, move field: str, move hint: str) -> crucible.case.CaseError {
+    crucible.case.case_error(code, message, .Some(field), .Some(hint))
+}
+
+pub fn default_limit_for(check: str) -> f64 {
+    if check == "linear_residual" { 1.0e-8_f64 }
+    else if check == "reaction_balance" { 1.0e-6_f64 }
+    else if check == "equilibrium" { 1.0e-6_f64 }
+    else if check == "energy_balance" { 1.0e-6_f64 }
+    else { -1.0_f64 }
+}
+
+pub fn check_overridable(analysis: crucible.case.AnalysisKind, check: str) -> bool {
+    match analysis {
+        .StaticLinear => check == "linear_residual" || check == "reaction_balance" || check == "equilibrium" || check == "energy_balance",
+        .SteadyThermal => check == "linear_residual" || check == "energy_balance",
+    }
+}
+
+fn is_domain_kind(kind: mesh.ElemKind, f: crucible.case.Formulation) -> bool {
+    match f {
+        .Solid3d => kind is .Tet10 || kind is .Hex8,
+        _ => kind is .Quad4 || kind is .Quad8,
+    }
+}
+
+fn is_face_kind(kind: mesh.ElemKind) -> bool {
+    kind is .Tri3 || kind is .Tri6 || kind is .Quad4 || kind is .Quad8
+}
+
+fn is_edge_kind(kind: mesh.ElemKind) -> bool {
+    kind is .Line2 || kind is .Line3
+}
+
+fn material_index(c: crucible.case.Case, id: str) -> i64 {
+    for i in 0..c.materials.len() {
+        if c.materials[i].id == id { return i.to_i64() }
+    }
+    -1i64
+}
+
+fn resolve_nodes(m: mesh.Mesh, t: crucible.case.Target, ndim: u64, field: str) -> Result<Vec<u64>, crucible.case.CaseError> {
+    let _ = ndim
+    match t.kind {
+        .Set => {
+            if m.set_index(t.set) is .Some(si) {
+                let ns = m.sets[si].nodes.clone()
+                if ns.len() == 0 {
+                    return .Err(err("validation_error", "selector set '${t.set}' resolves to no nodes", "${field}.set", "pick a non-empty physical set from inspect"))
+                }
+                .Ok(ns)
+            } else {
+                .Err(err("validation_error", "selector set '${t.set}' was not found in the mesh", "${field}.set", "run inspect on the mesh to list physical sets"))
+            }
+        }
+        .Nodes => {
+            if t.ids.len() == 0 {
+                return .Err(err("validation_error", "nodes selector is empty", "${field}.nodes", "give at least one mesh node id"))
+            }
+            let out = Vec.with_capacity<u64>(t.ids.len())
+            for i in 0..t.ids.len() {
+                let id = t.ids[i]
+                if m.node_map.lookup(id) is .Some(ni) { out.push(ni) } else {
+                    return .Err(err("validation_error", "node id ${id} does not exist in the mesh", "${field}.nodes", "inspect lists node id range and physical sets"))
+                }
+            }
+            .Ok(out)
+        }
+        .All => {
+            let out = Vec.filled(m.nodes.len(), 0u64)
+            for i in 0..m.nodes.len() { out[i] = i }
+            .Ok(out)
+        }
+    }
+}
+
+fn resolve_boundary(m: mesh.Mesh, t: crucible.case.Target, ndim: u64, field: str) -> Result<Vec<u64>, crucible.case.CaseError> {
+    match t.kind {
+        .Set => {
+            if m.set_index(t.set) is .Some(si) {
+                let s = m.sets[si]
+                if s.elems.len() == 0 {
+                    return .Err(err("validation_error", "boundary set '${s.name}' contains no elements", "${field}.set", "pick a surface (3D) or edge (2D) physical set"))
+                }
+                for k in 0..s.elems.len() {
+                    let el = m.elements[s.elems[k]]
+                    let okd = if ndim == 3 { el.dim == 2 && is_face_kind(el.kind) } else { el.dim == 1 && is_edge_kind(el.kind) }
+                    if !okd {
+                        return .Err(err("validation_error", "set '${s.name}' is not a boundary set of the required dimension", "${field}.set", if ndim == 3 { "use a triangular or quad surface physical set" } else { "use a 2-node or 3-node edge physical set" }))
+                    }
+                }
+                .Ok(s.elems.clone())
+            } else {
+                .Err(err("validation_error", "boundary set '${t.set}' was not found in the mesh", "${field}.set", "run inspect on the mesh to list physical sets"))
+            }
+        }
+        _ => .Err(err("validation_error", "this condition requires a boundary set selector, not nodes or all", "${field}.set", "give a physical surface (3D) or edge (2D) set name")),
+    }
+}
+
+fn domain_elems_of_set(m: mesh.Mesh, set_name: str, f: crucible.case.Formulation, field: str) -> Result<Vec<u64>, crucible.case.CaseError> {
+    if m.set_index(set_name) is .Some(si) {
+        let s = m.sets[si]
+        if s.elems.len() == 0 {
+            return .Err(err("validation_error", "domain set '${set_name}' contains no elements", "${field}", "assign a volume (3D) or surface (2D) physical set"))
+        }
+        for k in 0..s.elems.len() {
+            let el = m.elements[s.elems[k]]
+            let okdim = if f is .Solid3d { el.dim == 3 } else { el.dim == 2 }
+            if !okdim || !is_domain_kind(el.kind, f) {
+                return .Err(err("validation_error", "set '${set_name}' is not a compatible domain set for this formulation", "${field}", "use a volume set of T10/H8 elements for solid_3d or a surface set of Q4/Q8 elements for 2D"))
+            }
+        }
+        .Ok(s.elems.clone())
+    } else {
+        .Err(err("validation_error", "domain set '${set_name}' was not found in the mesh", "${field}", "run inspect on the mesh to list physical sets"))
+    }
+}
+
+pub fn validate(move c: crucible.case.Case, m: mesh.Mesh) -> Result<crucible.case.Case, crucible.case.CaseError> {
+    if m.error is .Some(msg) {
+        return .Err(err("bad_mesh", "mesh could not be parsed: ${msg}", "mesh.path", "export ASCII MSH 4.1 from the mesher and re-run inspect"))
+    }
+    if m.unsupported.len() > 0 {
+        return .Err(err("not_supported", "mesh contains unsupported element types", "mesh.path", "supported: T10, H8, Q4, Q8 domain elements with Tri3/Tri6/Quad4/Quad8 faces or Line2/Line3 edges"))
+    }
+    if c.mesh_ack is .Some(a) {
+        if !a.accept || a.reason.len() == 0 {
+            return .Err(err("validation_error", "mesh.quality_acknowledgement requires accept true and a non-empty reason", "mesh.quality_acknowledgement", "set accept true and explain why the quality warning is accepted"))
+        }
+    }
+    // dimension compatibility of mesh physical sets and assignment coverage
+    let assigned = Vec.filled(m.elements.len(), -1i32)
+    let ack_idx = Vec.filled(m.elements.len(), 0u64)
+    let _ = ack_idx
+    for i in 0..c.assignments.len() {
+        let set_name = c.assignments[i].set.clone()
+        let mat_id = c.assignments[i].material.clone()
+        let mi = material_index(c, mat_id)
+        if mi < 0 {
+            return .Err(err("validation_error", "assignment references unknown material '${mat_id}'", "assignments[${i}].material", "use one of the declared material ids"))
+        }
+        let elems = domain_elems_of_set(m, set_name, c.formulation, "assignments[${i}].set")?
+        for k in 0..elems.len() {
+            let e = elems[k]
+            if assigned[e] >= 0 {
+                return .Err(err("validation_error", "element belongs to more than one material assignment", "assignments[${i}].set", "each domain element must be assigned exactly once"))
+            }
+            assigned[e] = mi.to_i32()
+        }
+    }
+    let mut_count: u64 = 0
+    for e in 0..m.elements.len() {
+        if is_domain_kind(m.elements[e].kind, c.formulation) {
+            if assigned[e] < 0 {
+                return .Err(err("validation_error", "a domain element is not assigned to any material", "assignments", "assign every volume or surface domain set to exactly one material"))
+            }
+            mut_count += 1
+        }
+    }
+    if mut_count == 0 {
+        return .Err(err("validation_error", "no domain elements match the selected formulation", "analysis.formulation", "check the mesh element types and the formulation"))
+    }
+
+    // static presence and cross analysis rules
+    if c.kind is .SteadyThermal {
+        if c.constraints.len() > 0 {
+            return .Err(err("not_supported", "constraints are not valid for steady_thermal", "constraints", "use thermal boundary conditions"))
+        }
+    }
+
+    // constraints: resolve nodes and check conflicting prescribed values
+    let total_dofs = m.nodes.len() * c.ndim
+    let dof_set = Vec.filled(total_dofs, false)
+    let dof_val = Vec.filled(total_dofs, 0.0_f64)
+    let mut_load_drive = false
+    for i in 0..c.constraints.len() {
+        let nodes = resolve_nodes(m, c.constraints[i].target, c.ndim, "constraints[${i}]")?
+        if nodes.len() == 0 {
+            return .Err(err("validation_error", "constraint resolves to no nodes", "constraints[${i}]", "select a non-empty node set"))
+        }
+        let val = c.constraints[i].value
+        if val != 0.0 { mut_load_drive = true }
+        for k in 0..nodes.len() {
+            let n = nodes[k]
+            for d in 0..c.ndim {
+                if c.constraints[i].dofs[d] {
+                    let g = n * c.ndim + d
+                    if dof_set[g] && (dof_val[g] - val).abs() > 1.0e-12_f64 * (1.0_f64 + val.abs()) {
+                        return .Err(err("validation_error", "conflicting prescribed values on the same degree of freedom", "constraints", "remove one of the overlapping constraints or use equal values"))
+                    }
+                    dof_set[g] = true
+                    dof_val[g] = val
+                }
+            }
+        }
+        c.constraints[i].nodes = nodes
+    }
+    // loads
+    for i in 0..c.loads.len() {
+        let kind = c.loads[i].kind
+        match kind {
+            .NodalForce => {
+                let nodes = resolve_nodes(m, c.loads[i].target, c.ndim, "loads[${i}]")?
+                if nodes.len() == 0 {
+                    return .Err(err("validation_error", "nodal_force resolves to no nodes", "loads[${i}]", "select a non-empty node set"))
+                }
+                c.loads[i].nodes = nodes
+                mut_load_drive = true
+            }
+            .Pressure => {
+                let elems = resolve_boundary(m, c.loads[i].target, c.ndim, "loads[${i}]")?
+                c.loads[i].elems = elems
+                mut_load_drive = true
+            }
+            .Traction => {
+                let elems = resolve_boundary(m, c.loads[i].target, c.ndim, "loads[${i}]")?
+                c.loads[i].elems = elems
+                mut_load_drive = true
+            }
+        }
+    }
+    // thermal
+    let mut_drive = false
+    for i in 0..c.thermal.len() {
+        let kind = c.thermal[i].kind
+        match kind {
+            .Temperature => {
+                let nodes = resolve_nodes(m, c.thermal[i].target, c.ndim, "thermal[${i}]")?
+                if nodes.len() == 0 {
+                    return .Err(err("validation_error", "temperature resolves to no nodes", "thermal[${i}]", "select a non-empty node set"))
+                }
+                c.thermal[i].nodes = nodes
+                mut_drive = true
+            }
+            .HeatFlux => {
+                let elems = resolve_boundary(m, c.thermal[i].target, c.ndim, "thermal[${i}]")?
+                c.thermal[i].elems = elems
+                mut_drive = true
+            }
+            .Convection => {
+                let elems = resolve_boundary(m, c.thermal[i].target, c.ndim, "thermal[${i}]")?
+                c.thermal[i].elems = elems
+            }
+            .Radiation => {
+                let elems = resolve_boundary(m, c.thermal[i].target, c.ndim, "thermal[${i}]")?
+                c.thermal[i].elems = elems
+            }
+        }
+    }
+    for i in 0..c.heat_generation.len() {
+        let elems = domain_elems_of_set(m, c.heat_generation[i].set.clone(), c.formulation, "heat_generation[${i}].set")?
+        c.heat_generation[i].elems = elems
+        mut_drive = true
+    }
+    if c.kind is .StaticLinear {
+        if !mut_load_drive {
+            if c.allow_zero_load {
+                c.base_caveats.push("zero_load".clone())
+            } else {
+                return .Err(err("validation_error", "static case has no applied load or nonzero prescribed displacement", "loads", "add a load, set allow_zero_load true, or prescribe a nonzero displacement"))
+            }
+        }
+    } else {
+        if !mut_drive {
+            return .Err(err("validation_error", "thermal case needs at least one temperature, heat_flux or heat_generation driving input", "thermal", "add a temperature, boundary heat flux or volumetric heat generation"))
+        }
+    }
+    // tolerance validation
+    for i in 0..c.tolerances.len() {
+        let chk = c.tolerances[i].check.clone()
+        let lim = c.tolerances[i].limit
+        if !check_overridable(c.kind, chk) {
+            return .Err(err("validation_error", "tolerance key '${chk}' is not an overridable check for this analysis", "tolerances.${chk}", "see capabilities checks and overridable limits"))
+        }
+        let dflt = default_limit_for(chk)
+        if !(lim > 0.0) || lim.is_nan() {
+            return .Err(err("validation_error", "tolerance limit must be positive", "tolerances.${chk}", "give a positive tightening limit"))
+        }
+        if lim > dflt {
+            return .Err(err("validation_error", "tolerance for '${chk}' is looser than the solver-owned limit ${dflt}", "tolerances.${chk}", "cases may only tighten thresholds"))
+        }
+    }
+    return .Ok(c)
+}

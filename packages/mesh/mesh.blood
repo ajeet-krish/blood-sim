@@ -221,6 +221,7 @@ pub fn parse_msh(text: str) -> Mesh {
                     for _ in 0..cnt {
                         if li >= nl { break }
                         let parts = toks(lines[li])
+                        if btype == 15 { li += 1; continue }
                         if code == 0 {
                             let ukey = btype.to_u32()
                             let mut_found = false

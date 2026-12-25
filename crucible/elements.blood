@@ -1,0 +1,892 @@
+namespace crucible.elements
+
+// Element kind codes used by this module:
+// solid: 10 = T10, 5 = H8
+// plane: 4 = Q4, 8 = Q8
+// faces: 3 = Tri3, 6 = Tri6, 4 = Quad4, 8 = Quad8
+// edges: 2 = Line2, 3 = Line3
+
+pub struct Stress3D {
+    pub sxx: f64
+    pub syy: f64
+    pub szz: f64
+    pub sxy: f64
+    pub syz: f64
+    pub sxz: f64
+    pub vm: f64
+    pub vm_max: f64
+    pub ok: bool
+}
+
+pub struct Stress2D {
+    pub sxx: f64
+    pub syy: f64
+    pub szz: f64
+    pub sxy: f64
+    pub vm: f64
+    pub vm_max: f64
+    pub ok: bool
+}
+
+pub struct FaceEval {
+    pub n: [f64; 8]
+    pub nn: u64
+    pub pos: [f64; 3]
+    pub normal: [f64; 3]
+    pub dA: f64
+}
+
+pub struct EdgeEval {
+    pub n: [f64; 3]
+    pub nn: u64
+    pub pos: [f64; 3]
+    pub normal: [f64; 3]
+    pub ds: f64
+}
+
+fn det3(j: [f64; 9]) -> f64 {
+    j[0] * (j[4] * j[8] - j[5] * j[7])
+        - j[1] * (j[3] * j[8] - j[5] * j[6])
+        + j[2] * (j[3] * j[7] - j[4] * j[6])
+}
+
+fn inv3(j: [f64; 9], det: f64) -> [f64; 9] {
+    let inv: [f64; 9] = [0.0_f64; 9]
+    let id = 1.0_f64 / det
+    inv[0] = (j[4] * j[8] - j[5] * j[7]) * id
+    inv[1] = -(j[1] * j[8] - j[2] * j[7]) * id
+    inv[2] = (j[1] * j[5] - j[2] * j[4]) * id
+    inv[3] = -(j[3] * j[8] - j[5] * j[6]) * id
+    inv[4] = (j[0] * j[8] - j[2] * j[6]) * id
+    inv[5] = -(j[0] * j[5] - j[2] * j[3]) * id
+    inv[6] = (j[3] * j[7] - j[4] * j[6]) * id
+    inv[7] = -(j[0] * j[7] - j[1] * j[6]) * id
+    inv[8] = (j[0] * j[4] - j[1] * j[3]) * id
+    inv
+}
+
+fn elastic_d3(E: f64, nu: f64) -> [f64; 36] {
+    let d: [f64; 36] = [0.0_f64; 36]
+    let f = E / ((1.0_f64 + nu) * (1.0_f64 - 2.0_f64 * nu))
+    let c1 = f * (1.0_f64 - nu)
+    let c2 = f * nu
+    let c3 = f * (1.0_f64 - 2.0_f64 * nu) / 2.0_f64
+    d[0] = c1; d[1] = c2; d[2] = c2
+    d[6] = c2; d[7] = c1; d[8] = c2
+    d[12] = c2; d[13] = c2; d[14] = c1
+    d[21] = c3; d[28] = c3; d[35] = c3
+    d
+}
+
+fn elastic_d2(E: f64, nu: f64, plane_stress: bool) -> [f64; 9] {
+    let d: [f64; 9] = [0.0_f64; 9]
+    if plane_stress {
+        let f = E / (1.0_f64 - nu * nu)
+        d[0] = f; d[1] = f * nu
+        d[3] = f * nu; d[4] = f
+        d[8] = f * (1.0_f64 - nu) / 2.0_f64
+    } else {
+        let f = E / ((1.0_f64 + nu) * (1.0_f64 - 2.0_f64 * nu))
+        d[0] = f * (1.0_f64 - nu); d[1] = f * nu
+        d[3] = f * nu; d[4] = f * (1.0_f64 - nu)
+        d[8] = f * (1.0_f64 - 2.0_f64 * nu) / 2.0_f64
+    }
+    d
+}
+
+fn shape_solid(kind: u64, xi: f64, eta: f64, zeta: f64, mut n: [f64; 10], mut dn: [f64; 30]) {
+    for i in 0..10u64 { n[i] = 0.0_f64 }
+    for i in 0..30u64 { dn[i] = 0.0_f64 }
+    if kind == 5 {
+        // H8 trilinear
+        let xs: [f64; 8] = [-1.0_f64, 1.0, 1.0, -1.0, -1.0, 1.0, 1.0, -1.0]
+        let es: [f64; 8] = [-1.0_f64, -1.0, 1.0, 1.0, -1.0, -1.0, 1.0, 1.0]
+        let zs: [f64; 8] = [-1.0_f64, -1.0, -1.0, -1.0, 1.0, 1.0, 1.0, 1.0]
+        for i in 0..8u64 {
+            n[i] = 0.125_f64 * (1.0_f64 + xs[i] * xi) * (1.0_f64 + es[i] * eta) * (1.0_f64 + zs[i] * zeta)
+            dn[i * 3] = 0.125_f64 * xs[i] * (1.0_f64 + es[i] * eta) * (1.0_f64 + zs[i] * zeta)
+            dn[i * 3 + 1] = 0.125_f64 * (1.0_f64 + xs[i] * xi) * es[i] * (1.0_f64 + zs[i] * zeta)
+            dn[i * 3 + 2] = 0.125_f64 * (1.0_f64 + xs[i] * xi) * (1.0_f64 + es[i] * eta) * zs[i]
+        }
+    } else {
+        // T10 quadratic tetrahedron
+        let l1 = 1.0_f64 - xi - eta - zeta
+        let l2 = xi
+        let l3 = eta
+        let l4 = zeta
+        n[0] = l1 * (2.0_f64 * l1 - 1.0_f64)
+        n[1] = l2 * (2.0_f64 * l2 - 1.0_f64)
+        n[2] = l3 * (2.0_f64 * l3 - 1.0_f64)
+        n[3] = l4 * (2.0_f64 * l4 - 1.0_f64)
+        n[4] = 4.0_f64 * l1 * l2
+        n[5] = 4.0_f64 * l2 * l3
+        n[6] = 4.0_f64 * l3 * l1
+        n[7] = 4.0_f64 * l1 * l4
+        n[8] = 4.0_f64 * l2 * l4
+        n[9] = 4.0_f64 * l3 * l4
+        let g1 = 4.0_f64 * l1 - 1.0_f64
+        let g2 = 4.0_f64 * l2 - 1.0_f64
+        let g3 = 4.0_f64 * l3 - 1.0_f64
+        let g4 = 4.0_f64 * l4 - 1.0_f64
+        dn[0] = -g1; dn[1] = -g1; dn[2] = -g1
+        dn[3] = g2; dn[4] = 0.0_f64; dn[5] = 0.0_f64
+        dn[6] = 0.0_f64; dn[7] = g3; dn[8] = 0.0_f64
+        dn[9] = 0.0_f64; dn[10] = 0.0_f64; dn[11] = g4
+        dn[12] = 4.0_f64 * (l1 - l2); dn[13] = -4.0_f64 * l2; dn[14] = -4.0_f64 * l2
+        dn[15] = 4.0_f64 * l3; dn[16] = 4.0_f64 * l2; dn[17] = 0.0_f64
+        dn[18] = -4.0_f64 * l3; dn[19] = 4.0_f64 * (l1 - l3); dn[20] = -4.0_f64 * l3
+        dn[21] = -4.0_f64 * l4; dn[22] = -4.0_f64 * l4; dn[23] = 4.0_f64 * (l1 - l4)
+        dn[24] = 4.0_f64 * l4; dn[25] = 0.0_f64; dn[26] = 4.0_f64 * l2
+        dn[27] = 0.0_f64; dn[28] = 4.0_f64 * l4; dn[29] = 4.0_f64 * l3
+    }
+}
+
+fn plane_rule(kind: u64) -> (u64, [f64; 9], [f64; 9], [f64; 9], [f64; 9]) {
+    // returns (num points, xi, eta, weights, unused)
+    let xs: [f64; 9] = [0.0_f64; 9]
+    let es: [f64; 9] = [0.0_f64; 9]
+    let ws: [f64; 9] = [0.0_f64; 9]
+    let pad: [f64; 9] = [0.0_f64; 9]
+    if kind == 4 {
+        let g = 0.5773502691896257_f64
+        xs[0] = -g; es[0] = -g; ws[0] = 1.0
+        xs[1] = g; es[1] = -g; ws[1] = 1.0
+        xs[2] = g; es[2] = g; ws[2] = 1.0
+        xs[3] = -g; es[3] = g; ws[3] = 1.0
+        (4, xs, es, ws, pad)
+    } else {
+        let a = 0.7745966692414834_f64
+        let gp: [f64; 3] = [-a, 0.0, a]
+        let gw: [f64; 3] = [0.5555555555555556, 0.8888888888888888, 0.5555555555555556]
+        for i in 0..3u64 {
+            for j in 0..3u64 {
+                let k = i * 3 + j
+                xs[k] = gp[i]
+                es[k] = gp[j]
+                ws[k] = gw[i] * gw[j]
+            }
+        }
+        (9, xs, es, ws, pad)
+    }
+}
+
+fn shape_plane(kind: u64, xi: f64, eta: f64, mut n: [f64; 8], mut dn: [f64; 16]) {
+    for i in 0..8u64 { n[i] = 0.0_f64 }
+    for i in 0..16u64 { dn[i] = 0.0_f64 }
+    if kind == 4 {
+        let xs: [f64; 4] = [-1.0_f64, 1.0, 1.0, -1.0]
+        let es: [f64; 4] = [-1.0_f64, -1.0, 1.0, 1.0]
+        for i in 0..4u64 {
+            n[i] = 0.25_f64 * (1.0_f64 + xs[i] * xi) * (1.0_f64 + es[i] * eta)
+            dn[i * 2] = 0.25_f64 * xs[i] * (1.0_f64 + es[i] * eta)
+            dn[i * 2 + 1] = 0.25_f64 * (1.0_f64 + xs[i] * xi) * es[i]
+        }
+    } else {
+        let xs: [f64; 8] = [-1.0_f64, 1.0, 1.0, -1.0, 0.0, 1.0, 0.0, -1.0]
+        let es: [f64; 8] = [-1.0_f64, -1.0, 1.0, 1.0, -1.0, 0.0, 1.0, 0.0]
+        for i in 0..4u64 {
+            let xi_i = xs[i]
+            let eta_i = es[i]
+            let a = 1.0_f64 + xi_i * xi
+            let b = 1.0_f64 + eta_i * eta
+            n[i] = 0.25_f64 * a * b * (xi_i * xi + eta_i * eta - 1.0_f64)
+            dn[i * 2] = 0.25_f64 * xi_i * b * (2.0_f64 * xi_i * xi + eta_i * eta)
+            dn[i * 2 + 1] = 0.25_f64 * eta_i * a * (xi_i * xi + 2.0_f64 * eta_i * eta)
+        }
+        let xi2 = xi * xi
+        let eta2 = eta * eta
+        n[4] = 0.5_f64 * (1.0_f64 - xi2) * (1.0_f64 - eta)
+        dn[8] = -xi * (1.0_f64 - eta)
+        dn[9] = -0.5_f64 * (1.0_f64 - xi2)
+        n[5] = 0.5_f64 * (1.0_f64 + xi) * (1.0_f64 - eta2)
+        dn[10] = 0.5_f64 * (1.0_f64 - eta2)
+        dn[11] = -eta * (1.0_f64 + xi)
+        n[6] = 0.5_f64 * (1.0_f64 - xi2) * (1.0_f64 + eta)
+        dn[12] = -xi * (1.0_f64 + eta)
+        dn[13] = 0.5_f64 * (1.0_f64 - xi2)
+        n[7] = 0.5_f64 * (1.0_f64 - xi) * (1.0_f64 - eta2)
+        dn[14] = -0.5_f64 * (1.0_f64 - eta2)
+        dn[15] = -eta * (1.0_f64 - xi)
+    }
+}
+
+fn shape_tri(kind: u64, u: f64, v: f64, mut n: [f64; 6], mut dn: [f64; 12]) {
+    for i in 0..6u64 { n[i] = 0.0_f64 }
+    for i in 0..12u64 { dn[i] = 0.0_f64 }
+    let l1 = 1.0_f64 - u - v
+    let l2 = u
+    let l3 = v
+    if kind == 3 {
+        n[0] = l1; n[1] = l2; n[2] = l3
+        dn[0] = -1.0_f64; dn[1] = -1.0_f64
+        dn[2] = 1.0_f64; dn[3] = 0.0_f64
+        dn[4] = 0.0_f64; dn[5] = 1.0_f64
+    } else {
+        n[0] = l1 * (2.0_f64 * l1 - 1.0_f64)
+        n[1] = l2 * (2.0_f64 * l2 - 1.0_f64)
+        n[2] = l3 * (2.0_f64 * l3 - 1.0_f64)
+        n[3] = 4.0_f64 * l1 * l2
+        n[4] = 4.0_f64 * l2 * l3
+        n[5] = 4.0_f64 * l3 * l1
+        let g1 = 4.0_f64 * l1 - 1.0_f64
+        let g2 = 4.0_f64 * l2 - 1.0_f64
+        let g3 = 4.0_f64 * l3 - 1.0_f64
+        // dN/du: L1=-1, L2=1, L3=0; dN/dv: L1=-1, L2=0, L3=1
+        dn[0] = -g1; dn[1] = -g1
+        dn[2] = g2; dn[3] = 0.0_f64
+        dn[4] = 0.0_f64; dn[5] = g3
+        dn[6] = 4.0_f64 * (l1 - l2); dn[7] = -4.0_f64 * l2
+        dn[8] = 4.0_f64 * l3; dn[9] = 4.0_f64 * l2
+        dn[10] = -4.0_f64 * l3; dn[11] = 4.0_f64 * (l1 - l3)
+    }
+}
+
+fn shape_edge(kind: u64, s: f64, mut n: [f64; 3], mut dn: [f64; 3]) {
+    for i in 0..3u64 { n[i] = 0.0_f64; dn[i] = 0.0_f64 }
+    if kind == 2 {
+        n[0] = 0.5_f64 * (1.0_f64 - s); n[1] = 0.5_f64 * (1.0_f64 + s)
+        dn[0] = -0.5_f64; dn[1] = 0.5_f64
+    } else {
+        n[0] = 0.5_f64 * s * (s - 1.0_f64)
+        n[1] = 0.5_f64 * s * (s + 1.0_f64)
+        n[2] = 1.0_f64 - s * s
+        dn[0] = s - 0.5_f64
+        dn[1] = s + 0.5_f64
+        dn[2] = -2.0_f64 * s
+    }
+}
+
+// 3D solid stiffness for T10 (kind 10, nn 10) or H8 (kind 5, nn 8).
+// coords is padded to 30 entries (node*3 + comp). ke is filled with stride ndof = 3*nn.
+pub fn solid_stiffness(kind: u64, nn: u64, coords: [f64; 30], E: f64, nu: f64, mut ke: [f64; 900]) -> (bool, f64) {
+    let ndof = 3 * nn
+    for i in 0..(ndof * ndof) { ke[i] = 0.0_f64 }
+    let dmat = elastic_d3(E, nu)
+    let ok = true
+    let min_det = 1.0e30_f64
+    let gp: [f64; 24] = [0.0_f64; 24]
+    let gw: [f64; 8] = [0.0_f64; 8]
+    let ngp: u64 = if kind == 10 { 4 } else { 8 }
+    if kind == 10 {
+        let alpha = 0.5854101966249685_f64
+        let beta = 0.13819660112501052_f64
+        let pts: [f64; 12] = [beta, beta, beta, alpha, beta, beta, beta, alpha, beta, beta, beta, alpha]
+        for g in 0..4u64 {
+            gp[g * 3] = pts[g * 3]; gp[g * 3 + 1] = pts[g * 3 + 1]; gp[g * 3 + 2] = pts[g * 3 + 2]
+            gw[g] = 1.0_f64 / 24.0_f64
+        }
+    } else {
+        let g = 0.5773502691896257_f64
+        let p: [f64; 2] = [-g, g]
+        let mut_k: u64 = 0
+        for i in 0..2u64 {
+            for j in 0..2u64 {
+                for k in 0..2u64 {
+                    gp[mut_k * 3] = p[i]; gp[mut_k * 3 + 1] = p[j]; gp[mut_k * 3 + 2] = p[k]
+                    gw[mut_k] = 1.0
+                    mut_k += 1
+                }
+            }
+        }
+    }
+    let n: [f64; 10] = [0.0_f64; 10]
+    let dn: [f64; 30] = [0.0_f64; 30]
+    let dndx: [f64; 10] = [0.0_f64; 10]
+    let dndy: [f64; 10] = [0.0_f64; 10]
+    let dndz: [f64; 10] = [0.0_f64; 10]
+    let bcol: [f64; 180] = [0.0_f64; 180]
+    let dbcol: [f64; 180] = [0.0_f64; 180]
+    for g in 0..ngp {
+        shape_solid(kind, gp[g * 3], gp[g * 3 + 1], gp[g * 3 + 2], mut n, mut dn)
+        let j: [f64; 9] = [0.0_f64; 9]
+        for i in 0..nn {
+            let gi = i * 3
+            j[0] += dn[gi] * coords[gi]; j[1] += dn[gi] * coords[gi + 1]; j[2] += dn[gi] * coords[gi + 2]
+            j[3] += dn[gi + 1] * coords[gi]; j[4] += dn[gi + 1] * coords[gi + 1]; j[5] += dn[gi + 1] * coords[gi + 2]
+            j[6] += dn[gi + 2] * coords[gi]; j[7] += dn[gi + 2] * coords[gi + 1]; j[8] += dn[gi + 2] * coords[gi + 2]
+        }
+        let det = det3(j)
+        if det <= 1.0e-20_f64 || !det.is_finite() { ok = false }
+        if det < min_det { min_det = det }
+        let inv = inv3(j, det)
+        for i in 0..nn {
+            let gi = i * 3
+            dndx[i] = inv[0] * dn[gi] + inv[1] * dn[gi + 1] + inv[2] * dn[gi + 2]
+            dndy[i] = inv[3] * dn[gi] + inv[4] * dn[gi + 1] + inv[5] * dn[gi + 2]
+            dndz[i] = inv[6] * dn[gi] + inv[7] * dn[gi + 1] + inv[8] * dn[gi + 2]
+        }
+        for i in 0..(ndof * 6) { bcol[i] = 0.0_f64; dbcol[i] = 0.0_f64 }
+        for i in 0..nn {
+            let gx = dndx[i]; let gy = dndy[i]; let gz = dndz[i]
+            let b = i * 18
+            // ux
+            bcol[b] = gx; bcol[b + 4] = gz; bcol[b + 5] = gy
+            // uy
+            bcol[b + 6 + 1] = gy; bcol[b + 6 + 3] = gz; bcol[b + 6 + 5] = gx
+            // uz
+            bcol[b + 12 + 2] = gz; bcol[b + 12 + 3] = gy; bcol[b + 12 + 4] = gx
+        }
+        for a in 0..ndof {
+            for k in 0..6u64 {
+                let s = dmat[k * 6] * bcol[a * 6] + dmat[k * 6 + 1] * bcol[a * 6 + 1] + dmat[k * 6 + 2] * bcol[a * 6 + 2]
+                    + dmat[k * 6 + 3] * bcol[a * 6 + 3] + dmat[k * 6 + 4] * bcol[a * 6 + 4] + dmat[k * 6 + 5] * bcol[a * 6 + 5]
+                dbcol[a * 6 + k] = s
+            }
+        }
+        let wdet = gw[g] * det
+        for a in 0..ndof {
+            for b in 0..ndof {
+                let s = bcol[a * 6] * dbcol[b * 6] + bcol[a * 6 + 1] * dbcol[b * 6 + 1] + bcol[a * 6 + 2] * dbcol[b * 6 + 2]
+                    + bcol[a * 6 + 3] * dbcol[b * 6 + 3] + bcol[a * 6 + 4] * dbcol[b * 6 + 4] + bcol[a * 6 + 5] * dbcol[b * 6 + 5]
+                ke[a * ndof + b] += wdet * s
+            }
+        }
+    }
+    (ok, min_det)
+}
+
+// 2D plane stiffness for Q4 (kind 4, nn 4) or Q8 (kind 8, nn 8).
+// coords padded to 16 entries (node*2 + comp). ke stride ndof = 2*nn.
+pub fn plane_stiffness(kind: u64, nn: u64, coords: [f64; 16], E: f64, nu: f64, plane_stress: bool, thickness: f64, mut ke: [f64; 256]) -> (bool, f64) {
+    let ndof = 2 * nn
+    for i in 0..(ndof * ndof) { ke[i] = 0.0_f64 }
+    let dmat = elastic_d2(E, nu, plane_stress)
+    let ok = true
+    let min_det = 1.0e30_f64
+    let (ngp, xs, es, ws, _pad) = plane_rule(kind)
+    let n: [f64; 8] = [0.0_f64; 8]
+    let dn: [f64; 16] = [0.0_f64; 16]
+    let dndx: [f64; 8] = [0.0_f64; 8]
+    let dndy: [f64; 8] = [0.0_f64; 8]
+    let bcol: [f64; 48] = [0.0_f64; 48]
+    let dbcol: [f64; 48] = [0.0_f64; 48]
+    for g in 0..ngp {
+        shape_plane(kind, xs[g], es[g], mut n, mut dn)
+        let j: [f64; 4] = [0.0_f64; 4]
+        for i in 0..nn {
+            let gi = i * 2
+            j[0] += dn[gi] * coords[gi]; j[1] += dn[gi] * coords[gi + 1]
+            j[2] += dn[gi + 1] * coords[gi]; j[3] += dn[gi + 1] * coords[gi + 1]
+        }
+        let det = j[0] * j[3] - j[1] * j[2]
+        if det.abs() <= 1.0e-20_f64 || !det.is_finite() { ok = false }
+        if det.abs() < min_det { min_det = det.abs() }
+        let id = 1.0_f64 / det
+        let i00 = j[3] * id; let i01 = -j[1] * id; let i10 = -j[2] * id; let i11 = j[0] * id
+        for i in 0..nn {
+            let gi = i * 2
+            dndx[i] = i00 * dn[gi] + i01 * dn[gi + 1]
+            dndy[i] = i10 * dn[gi] + i11 * dn[gi + 1]
+        }
+        for i in 0..(ndof * 3) { bcol[i] = 0.0_f64; dbcol[i] = 0.0_f64 }
+        for i in 0..nn {
+            let b = i * 6
+            bcol[b] = dndx[i]
+            bcol[b + 2] = dndy[i]
+            bcol[b + 3 + 1] = dndy[i]
+            bcol[b + 3 + 2] = dndx[i]
+        }
+        for a in 0..ndof {
+            for k in 0..3u64 {
+                let s = dmat[k * 3] * bcol[a * 3] + dmat[k * 3 + 1] * bcol[a * 3 + 1] + dmat[k * 3 + 2] * bcol[a * 3 + 2]
+                dbcol[a * 3 + k] = s
+            }
+        }
+        let wdet = ws[g] * det.abs() * thickness
+        for a in 0..ndof {
+            for b in 0..ndof {
+                let s = bcol[a * 3] * dbcol[b * 3] + bcol[a * 3 + 1] * dbcol[b * 3 + 1] + bcol[a * 3 + 2] * dbcol[b * 3 + 2]
+                ke[a * ndof + b] += wdet * s
+            }
+        }
+    }
+    (ok, min_det)
+}
+
+// 3D conductivity. ke stride nn.
+pub fn solid_conductivity(kind: u64, nn: u64, coords: [f64; 30], kcond: f64, mut ke: [f64; 100]) -> (bool, f64) {
+    for i in 0..(nn * nn) { ke[i] = 0.0_f64 }
+    let ok = true
+    let min_det = 1.0e30_f64
+    let gp: [f64; 24] = [0.0_f64; 24]
+    let gw: [f64; 8] = [0.0_f64; 8]
+    let ngp: u64 = if kind == 10 { 4 } else { 8 }
+    if kind == 10 {
+        let alpha = 0.5854101966249685_f64
+        let beta = 0.13819660112501052_f64
+        let pts: [f64; 12] = [beta, beta, beta, alpha, beta, beta, beta, alpha, beta, beta, beta, alpha]
+        for g in 0..4u64 {
+            gp[g * 3] = pts[g * 3]; gp[g * 3 + 1] = pts[g * 3 + 1]; gp[g * 3 + 2] = pts[g * 3 + 2]
+            gw[g] = 1.0_f64 / 24.0_f64
+        }
+    } else {
+        let g = 0.5773502691896257_f64
+        let p: [f64; 2] = [-g, g]
+        let mk: u64 = 0
+        for i in 0..2u64 {
+            for j in 0..2u64 {
+                for k in 0..2u64 {
+                    gp[mk * 3] = p[i]; gp[mk * 3 + 1] = p[j]; gp[mk * 3 + 2] = p[k]
+                    gw[mk] = 1.0
+                    mk += 1
+                }
+            }
+        }
+    }
+    let n: [f64; 10] = [0.0_f64; 10]
+    let dn: [f64; 30] = [0.0_f64; 30]
+    let dndx: [f64; 10] = [0.0_f64; 10]
+    let dndy: [f64; 10] = [0.0_f64; 10]
+    let dndz: [f64; 10] = [0.0_f64; 10]
+    for g in 0..ngp {
+        shape_solid(kind, gp[g * 3], gp[g * 3 + 1], gp[g * 3 + 2], mut n, mut dn)
+        let j: [f64; 9] = [0.0_f64; 9]
+        for i in 0..nn {
+            let gi = i * 3
+            j[0] += dn[gi] * coords[gi]; j[1] += dn[gi] * coords[gi + 1]; j[2] += dn[gi] * coords[gi + 2]
+            j[3] += dn[gi + 1] * coords[gi]; j[4] += dn[gi + 1] * coords[gi + 1]; j[5] += dn[gi + 1] * coords[gi + 2]
+            j[6] += dn[gi + 2] * coords[gi]; j[7] += dn[gi + 2] * coords[gi + 1]; j[8] += dn[gi + 2] * coords[gi + 2]
+        }
+        let det = det3(j)
+        if det <= 1.0e-20_f64 || !det.is_finite() { ok = false }
+        if det < min_det { min_det = det }
+        let inv = inv3(j, det)
+        for i in 0..nn {
+            let gi = i * 3
+            dndx[i] = inv[0] * dn[gi] + inv[1] * dn[gi + 1] + inv[2] * dn[gi + 2]
+            dndy[i] = inv[3] * dn[gi] + inv[4] * dn[gi + 1] + inv[5] * dn[gi + 2]
+            dndz[i] = inv[6] * dn[gi] + inv[7] * dn[gi + 1] + inv[8] * dn[gi + 2]
+        }
+        let wdet = gw[g] * det * kcond
+        for i in 0..nn {
+            for j2 in 0..nn {
+                let s = dndx[i] * dndx[j2] + dndy[i] * dndy[j2] + dndz[i] * dndz[j2]
+                ke[i * nn + j2] += wdet * s
+            }
+        }
+    }
+    (ok, min_det)
+}
+
+// 2D conductivity. ke stride nn.
+pub fn plane_conductivity(kind: u64, nn: u64, coords: [f64; 16], kcond: f64, thickness: f64, mut ke: [f64; 64]) -> (bool, f64) {
+    for i in 0..(nn * nn) { ke[i] = 0.0_f64 }
+    let ok = true
+    let min_det = 1.0e30_f64
+    let (ngp, xs, es, ws, _pad) = plane_rule(kind)
+    let n: [f64; 8] = [0.0_f64; 8]
+    let dn: [f64; 16] = [0.0_f64; 16]
+    let dndx: [f64; 8] = [0.0_f64; 8]
+    let dndy: [f64; 8] = [0.0_f64; 8]
+    for g in 0..ngp {
+        shape_plane(kind, xs[g], es[g], mut n, mut dn)
+        let j: [f64; 4] = [0.0_f64; 4]
+        for i in 0..nn {
+            let gi = i * 2
+            j[0] += dn[gi] * coords[gi]; j[1] += dn[gi] * coords[gi + 1]
+            j[2] += dn[gi + 1] * coords[gi]; j[3] += dn[gi + 1] * coords[gi + 1]
+        }
+        let det = j[0] * j[3] - j[1] * j[2]
+        if det.abs() <= 1.0e-20_f64 || !det.is_finite() { ok = false }
+        if det.abs() < min_det { min_det = det.abs() }
+        let id = 1.0_f64 / det
+        let i00 = j[3] * id; let i01 = -j[1] * id; let i10 = -j[2] * id; let i11 = j[0] * id
+        for i in 0..nn {
+            let gi = i * 2
+            dndx[i] = i00 * dn[gi] + i01 * dn[gi + 1]
+            dndy[i] = i10 * dn[gi] + i11 * dn[gi + 1]
+        }
+        let wdet = ws[g] * det.abs() * thickness * kcond
+        for i in 0..nn {
+            for j2 in 0..nn {
+                let s = dndx[i] * dndx[j2] + dndy[i] * dndy[j2]
+                ke[i * nn + j2] += wdet * s
+            }
+        }
+    }
+    (ok, min_det)
+}
+
+pub fn solid_stress(kind: u64, nn: u64, coords: [f64; 30], E: f64, nu: f64, u: [f64; 30]) -> Stress3D {
+    let dmat = elastic_d3(E, nu)
+    let gp: [f64; 24] = [0.0_f64; 24]
+    let gw: [f64; 8] = [0.0_f64; 8]
+    let ngp: u64 = if kind == 10 { 4 } else { 8 }
+    if kind == 10 {
+        let alpha = 0.5854101966249685_f64
+        let beta = 0.13819660112501052_f64
+        let pts: [f64; 12] = [beta, beta, beta, alpha, beta, beta, beta, alpha, beta, beta, beta, alpha]
+        for g in 0..4u64 {
+            gp[g * 3] = pts[g * 3]; gp[g * 3 + 1] = pts[g * 3 + 1]; gp[g * 3 + 2] = pts[g * 3 + 2]
+            gw[g] = 1.0_f64 / 24.0_f64
+        }
+    } else {
+        let g = 0.5773502691896257_f64
+        let p: [f64; 2] = [-g, g]
+        let mk: u64 = 0
+        for i in 0..2u64 {
+            for j in 0..2u64 {
+                for k in 0..2u64 {
+                    gp[mk * 3] = p[i]; gp[mk * 3 + 1] = p[j]; gp[mk * 3 + 2] = p[k]
+                    gw[mk] = 1.0
+                    mk += 1
+                }
+            }
+        }
+    }
+    let n: [f64; 10] = [0.0_f64; 10]
+    let dn: [f64; 30] = [0.0_f64; 30]
+    let dndx: [f64; 10] = [0.0_f64; 10]
+    let dndy: [f64; 10] = [0.0_f64; 10]
+    let dndz: [f64; 10] = [0.0_f64; 10]
+    let ok = true
+    let mut_s0 = 0.0_f64; let mut_s1 = 0.0_f64; let mut_s2 = 0.0_f64
+    let mut_s3 = 0.0_f64; let mut_s4 = 0.0_f64; let mut_s5 = 0.0_f64
+    let mut_wsum = 0.0_f64
+    let mut_vmax = 0.0_f64
+    for g in 0..ngp {
+        shape_solid(kind, gp[g * 3], gp[g * 3 + 1], gp[g * 3 + 2], mut n, mut dn)
+        let j: [f64; 9] = [0.0_f64; 9]
+        for i in 0..nn {
+            let gi = i * 3
+            j[0] += dn[gi] * coords[gi]; j[1] += dn[gi] * coords[gi + 1]; j[2] += dn[gi] * coords[gi + 2]
+            j[3] += dn[gi + 1] * coords[gi]; j[4] += dn[gi + 1] * coords[gi + 1]; j[5] += dn[gi + 1] * coords[gi + 2]
+            j[6] += dn[gi + 2] * coords[gi]; j[7] += dn[gi + 2] * coords[gi + 1]; j[8] += dn[gi + 2] * coords[gi + 2]
+        }
+        let det = det3(j)
+        if det <= 1.0e-20_f64 || !det.is_finite() { ok = false; continue }
+        let inv = inv3(j, det)
+        for i in 0..nn {
+            let gi = i * 3
+            dndx[i] = inv[0] * dn[gi] + inv[1] * dn[gi + 1] + inv[2] * dn[gi + 2]
+            dndy[i] = inv[3] * dn[gi] + inv[4] * dn[gi + 1] + inv[5] * dn[gi + 2]
+            dndz[i] = inv[6] * dn[gi] + inv[7] * dn[gi + 1] + inv[8] * dn[gi + 2]
+        }
+        let e0 = 0.0_f64; let e1 = 0.0_f64; let e2 = 0.0_f64
+        let e3 = 0.0_f64; let e4 = 0.0_f64; let e5 = 0.0_f64
+        for i in 0..nn {
+            let ux = u[i * 3]; let uy = u[i * 3 + 1]; let uz = u[i * 3 + 2]
+            let gx = dndx[i]; let gy = dndy[i]; let gz = dndz[i]
+            e0 += gx * ux; e1 += gy * uy; e2 += gz * uz
+            e3 += gy * uz + gz * uy
+            e4 += gx * uz + gz * ux
+            e5 += gx * uy + gy * ux
+        }
+        let eps: [f64; 6] = [e0, e1, e2, e3, e4, e5]
+        let s: [f64; 6] = [0.0_f64; 6]
+        for k in 0..6u64 {
+            let acc = dmat[k * 6] * eps[0] + dmat[k * 6 + 1] * eps[1] + dmat[k * 6 + 2] * eps[2]
+                + dmat[k * 6 + 3] * eps[3] + dmat[k * 6 + 4] * eps[4] + dmat[k * 6 + 5] * eps[5]
+            s[k] = acc
+        }
+        let vm = (0.5_f64 * ((s[0] - s[1]) * (s[0] - s[1]) + (s[1] - s[2]) * (s[1] - s[2]) + (s[2] - s[0]) * (s[2] - s[0]))
+            + 3.0_f64 * (s[3] * s[3] + s[4] * s[4] + s[5] * s[5])).max(0.0_f64).sqrt()
+        if vm > mut_vmax { mut_vmax = vm }
+        mut_s0 += s[0] * gw[g]; mut_s1 += s[1] * gw[g]; mut_s2 += s[2] * gw[g]
+        mut_s3 += s[3] * gw[g]; mut_s4 += s[4] * gw[g]; mut_s5 += s[5] * gw[g]
+        mut_wsum += gw[g]
+    }
+    let invw = if mut_wsum > 0.0 { 1.0_f64 / mut_wsum } else { 0.0_f64 }
+    let sxx = mut_s0 * invw; let syy = mut_s1 * invw; let szz = mut_s2 * invw
+    let sxy = mut_s3 * invw; let syz = mut_s4 * invw; let sxz = mut_s5 * invw
+    let vm = (0.5_f64 * ((sxx - syy) * (sxx - syy) + (syy - szz) * (syy - szz) + (szz - sxx) * (szz - sxx))
+        + 3.0_f64 * (sxy * sxy + syz * syz + sxz * sxz)).max(0.0_f64).sqrt()
+    Stress3D { sxx, syy, szz, sxy, syz, sxz, vm, vm_max: mut_vmax, ok }
+}
+
+pub fn plane_stress_eval(kind: u64, nn: u64, coords: [f64; 16], E: f64, nu: f64, plane_stress: bool, u: [f64; 16]) -> Stress2D {
+    let dmat = elastic_d2(E, nu, plane_stress)
+    let (ngp, xs, es, _ws, _pad) = plane_rule(kind)
+    let n: [f64; 8] = [0.0_f64; 8]
+    let dn: [f64; 16] = [0.0_f64; 16]
+    let dndx: [f64; 8] = [0.0_f64; 8]
+    let dndy: [f64; 8] = [0.0_f64; 8]
+    let ok = true
+    let mut_s0 = 0.0_f64; let mut_s1 = 0.0_f64; let mut_s2 = 0.0_f64
+    let mut_vmax = 0.0_f64
+    for g in 0..ngp {
+        shape_plane(kind, xs[g], es[g], mut n, mut dn)
+        let j: [f64; 4] = [0.0_f64; 4]
+        for i in 0..nn {
+            let gi = i * 2
+            j[0] += dn[gi] * coords[gi]; j[1] += dn[gi] * coords[gi + 1]
+            j[2] += dn[gi + 1] * coords[gi]; j[3] += dn[gi + 1] * coords[gi + 1]
+        }
+        let det = j[0] * j[3] - j[1] * j[2]
+        if det.abs() <= 1.0e-20_f64 || !det.is_finite() { ok = false; continue }
+        let id = 1.0_f64 / det
+        let i00 = j[3] * id; let i01 = -j[1] * id; let i10 = -j[2] * id; let i11 = j[0] * id
+        for i in 0..nn {
+            let gi = i * 2
+            dndx[i] = i00 * dn[gi] + i01 * dn[gi + 1]
+            dndy[i] = i10 * dn[gi] + i11 * dn[gi + 1]
+        }
+        let e0 = 0.0_f64; let e1 = 0.0_f64; let e2 = 0.0_f64
+        for i in 0..nn {
+            let ux = u[i * 2]; let uy = u[i * 2 + 1]
+            let gx = dndx[i]; let gy = dndy[i]
+            e0 += gx * ux; e1 += gy * uy; e2 += gy * ux + gx * uy
+        }
+        let s0 = dmat[0] * e0 + dmat[1] * e1
+        let s1 = dmat[3] * e0 + dmat[4] * e1
+        let s2 = dmat[8] * e2
+        let szz = if plane_stress { 0.0_f64 } else { nu * (s0 + s1) }
+        let vm = (0.5_f64 * ((s0 - s1) * (s0 - s1) + (s1 - szz) * (s1 - szz) + (szz - s0) * (szz - s0)) + 3.0_f64 * s2 * s2).max(0.0_f64).sqrt()
+        if vm > mut_vmax { mut_vmax = vm }
+        mut_s0 += s0; mut_s1 += s1; mut_s2 += s2
+    }
+    let invn = 1.0_f64 / ngp.to_f64()
+    let sxx = mut_s0 * invn; let syy = mut_s1 * invn; let sxy = mut_s2 * invn
+    let szz = if plane_stress { 0.0_f64 } else { nu * (sxx + syy) }
+    let vm = (0.5_f64 * ((sxx - syy) * (sxx - syy) + (syy - szz) * (syy - szz) + (szz - sxx) * (szz - sxx)) + 3.0_f64 * sxy * sxy).max(0.0_f64).sqrt()
+    Stress2D { sxx, syy, szz, sxy, vm, vm_max: mut_vmax, ok }
+}
+
+// Face evaluation for 3D boundary faces. kind is 3 (Tri3), 6 (Tri6), 4 (Quad4), 8 (Quad8).
+// coords: face node coordinates flattened (node*3 + comp), padded with zeros.
+pub fn face_eval(kind: u64, nn: u64, coords: [f64; 24], u: f64, v: f64) -> FaceEval {
+    let n: [f64; 8] = [0.0_f64; 8]
+    let dn: [f64; 16] = [0.0_f64; 16]
+    if kind == 3 || kind == 6 {
+        let nt = if kind == 3 { 3u64 } else { 6u64 }
+        let mut_nt_n: [f64; 6] = [0.0_f64; 6]
+        let mut_nt_d: [f64; 12] = [0.0_f64; 12]
+        shape_tri(kind, u, v, mut mut_nt_n, mut mut_nt_d)
+        for i in 0..nt { n[i] = mut_nt_n[i]; dn[i * 2] = mut_nt_d[i * 2]; dn[i * 2 + 1] = mut_nt_d[i * 2 + 1] }
+    } else {
+        let mut_pn: [f64; 8] = [0.0_f64; 8]
+        let mut_pd: [f64; 16] = [0.0_f64; 16]
+        shape_plane(kind, u, v, mut mut_pn, mut mut_pd)
+        for i in 0..nn { n[i] = mut_pn[i]; dn[i * 2] = mut_pd[i * 2]; dn[i * 2 + 1] = mut_pd[i * 2 + 1] }
+    }
+    let pos: [f64; 3] = [0.0_f64; 3]
+    let tu: [f64; 3] = [0.0_f64; 3]
+    let tv: [f64; 3] = [0.0_f64; 3]
+    for i in 0..nn {
+        let g = i * 3
+        pos[0] += n[i] * coords[g]; pos[1] += n[i] * coords[g + 1]; pos[2] += n[i] * coords[g + 2]
+        tu[0] += dn[i * 2] * coords[g]; tu[1] += dn[i * 2] * coords[g + 1]; tu[2] += dn[i * 2] * coords[g + 2]
+        tv[0] += dn[i * 2 + 1] * coords[g]; tv[1] += dn[i * 2 + 1] * coords[g + 1]; tv[2] += dn[i * 2 + 1] * coords[g + 2]
+    }
+    let cx = tu[1] * tv[2] - tu[2] * tv[1]
+    let cy = tu[2] * tv[0] - tu[0] * tv[2]
+    let cz = tu[0] * tv[1] - tu[1] * tv[0]
+    let mag = (cx * cx + cy * cy + cz * cz).sqrt()
+    let normal: [f64; 3] = if mag > 0.0 { [cx / mag, cy / mag, cz / mag] } else { [0.0_f64; 3] }
+    FaceEval { n, nn, pos, normal, dA: mag }
+}
+
+// 2D boundary edge evaluation. kind is 2 (Line2) or 3 (Line3).
+pub fn edge_eval(kind: u64, nn: u64, coords: [f64; 12], s: f64) -> EdgeEval {
+    let n: [f64; 3] = [0.0_f64; 3]
+    let dnds: [f64; 3] = [0.0_f64; 3]
+    shape_edge(kind, s, mut n, mut dnds)
+    let pos: [f64; 3] = [coords[0], coords[1], coords[2]]
+    let tx = 0.0_f64; let ty = 0.0_f64
+    let px = 0.0_f64; let py = 0.0_f64
+    for i in 0..nn {
+        let g = i * 3
+        px += n[i] * coords[g]; py += n[i] * coords[g + 1]
+        tx += dnds[i] * coords[g]; ty += dnds[i] * coords[g + 1]
+    }
+    pos[0] = px; pos[1] = py; pos[2] = 0.0_f64
+    let ds = (tx * tx + ty * ty).sqrt()
+    let normal: [f64; 3] = if ds > 0.0 { [-ty / ds, tx / ds, 0.0_f64] } else { [0.0_f64; 3] }
+    EdgeEval { n, nn, pos, normal, ds }
+}
+
+fn tet10_stiffness_wrap(coords: [f64; 30], E: f64, nu: f64) -> [f64; 900] {
+    let ke: [f64; 900] = [0.0_f64; 900]
+    let _r = solid_stiffness(10, 10, coords, E, nu, mut ke)
+    ke
+}
+
+test "test_t10_rigid_body_and_symmetry" {
+    let c: [f64; 30] = [
+        0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0,
+        0.5, 0.0, 0.0, 0.5, 0.5, 0.0, 0.0, 0.5, 0.0,
+        0.0, 0.0, 0.5, 0.5, 0.0, 0.5, 0.0, 0.5, 0.5,
+    ]
+    let ke = tet10_stiffness_wrap(c, 1000.0, 0.3)
+    // symmetry
+    for i in 0..30u64 {
+        for j in 0..30u64 {
+            assert (ke[i * 30 + j] - ke[j * 30 + i]).abs() < 1.0e-9
+        }
+    }
+    // rigid translation in x: sum over ux columns per row should vanish
+    for i in 0..30u64 {
+        let s = ke[i * 30] + ke[i * 30 + 3] + ke[i * 30 + 6] + ke[i * 30 + 9] + ke[i * 30 + 12]
+            + ke[i * 30 + 15] + ke[i * 30 + 18] + ke[i * 30 + 21] + ke[i * 30 + 24] + ke[i * 30 + 27]
+        assert s.abs() < 1.0e-7
+    }
+}
+
+test "test_q4_patch_constant_strain" {
+    // unit square Q4, plane stress, u = (0.001 x, 0) gives eps_xx = 0.001
+    let c: [f64; 16] = [0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    let u: [f64; 16] = [0.0, 0.0, 0.001, 0.0, 0.001, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    let s = plane_stress_eval(4, 4, c, 210.0e9, 0.3, true, u)
+    assert s.ok
+    let exx = 0.001_f64
+    let expected = 210.0e9 / (1.0_f64 - 0.09_f64) * exx
+    assert (s.sxx - expected).abs() / expected < 1.0e-10
+    assert s.vm_max > 0.0
+}
+
+test "test_q8_rigid_translation" {
+    let c: [f64; 16] = [
+        0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0,
+        0.5, 0.0, 1.0, 0.5, 0.5, 1.0, 0.0, 0.5,
+    ]
+    let ke: [f64; 256] = [0.0_f64; 256]
+    let (ok, _d) = plane_stiffness(8, 8, c, 1000.0, 0.3, true, 1.0, mut ke)
+    assert ok
+    for i in 0..16u64 {
+        let s = ke[i * 16] + ke[i * 16 + 2] + ke[i * 16 + 4] + ke[i * 16 + 6] + ke[i * 16 + 8]
+            + ke[i * 16 + 10] + ke[i * 16 + 12] + ke[i * 16 + 14]
+        assert s.abs() < 1.0e-6
+    }
+}
+
+test "test_h8_heat_row_sums_zero" {
+    let c: [f64; 30] = [
+        0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0, 0.0,
+        0.0, 0.0, 1.0, 1.0, 0.0, 1.0, 1.0, 1.0, 1.0, 0.0, 1.0, 1.0,
+        0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+    ]
+    let ke: [f64; 100] = [0.0_f64; 100]
+    let (ok, _d) = solid_conductivity(5, 8, c, 10.0, mut ke)
+    assert ok
+    for i in 0..8u64 {
+        let s = ke[i * 8] + ke[i * 8 + 1] + ke[i * 8 + 2] + ke[i * 8 + 3] + ke[i * 8 + 4] + ke[i * 8 + 5] + ke[i * 8 + 6] + ke[i * 8 + 7]
+        assert s.abs() < 1.0e-9
+    }
+}
+
+// Consistent body load integral int N_i q dV for T10 (kind 10) or H8 (kind 5).
+pub fn solid_body_load(kind: u64, nn: u64, coords: [f64; 30], q: f64, mut load: [f64; 10]) -> bool {
+    for i in 0..10u64 { load[i] = 0.0_f64 }
+    let gp: [f64; 24] = [0.0_f64; 24]
+    let gw: [f64; 8] = [0.0_f64; 8]
+    let ngp: u64 = if kind == 10 { 4 } else { 8 }
+    if kind == 10 {
+        let alpha = 0.5854101966249685_f64
+        let beta = 0.13819660112501052_f64
+        let pts: [f64; 12] = [beta, beta, beta, alpha, beta, beta, beta, alpha, beta, beta, beta, alpha]
+        for g in 0..4u64 {
+            gp[g * 3] = pts[g * 3]; gp[g * 3 + 1] = pts[g * 3 + 1]; gp[g * 3 + 2] = pts[g * 3 + 2]
+            gw[g] = 1.0_f64 / 24.0_f64
+        }
+    } else {
+        let g = 0.5773502691896257_f64
+        let p: [f64; 2] = [-g, g]
+        let mk: u64 = 0
+        for i in 0..2u64 {
+            for j in 0..2u64 {
+                for k in 0..2u64 {
+                    gp[mk * 3] = p[i]; gp[mk * 3 + 1] = p[j]; gp[mk * 3 + 2] = p[k]
+                    gw[mk] = 1.0
+                    mk += 1
+                }
+            }
+        }
+    }
+    let n: [f64; 10] = [0.0_f64; 10]
+    let dn: [f64; 30] = [0.0_f64; 30]
+    let ok = true
+    for g in 0..ngp {
+        shape_solid(kind, gp[g * 3], gp[g * 3 + 1], gp[g * 3 + 2], mut n, mut dn)
+        let j: [f64; 9] = [0.0_f64; 9]
+        for i in 0..nn {
+            let gi = i * 3
+            j[0] += dn[gi] * coords[gi]; j[1] += dn[gi] * coords[gi + 1]; j[2] += dn[gi] * coords[gi + 2]
+            j[3] += dn[gi + 1] * coords[gi]; j[4] += dn[gi + 1] * coords[gi + 1]; j[5] += dn[gi + 1] * coords[gi + 2]
+            j[6] += dn[gi + 2] * coords[gi]; j[7] += dn[gi + 2] * coords[gi + 1]; j[8] += dn[gi + 2] * coords[gi + 2]
+        }
+        let det = det3(j)
+        if det <= 1.0e-20_f64 { ok = false; continue }
+        let wdet = gw[g] * det * q
+        for i in 0..nn { load[i] += wdet * n[i] }
+    }
+    ok
+}
+
+pub fn plane_body_load(kind: u64, nn: u64, coords: [f64; 16], q: f64, thickness: f64, mut load: [f64; 8]) -> bool {
+    for i in 0..8u64 { load[i] = 0.0_f64 }
+    let (ngp, xs, es, ws, _pad) = plane_rule(kind)
+    let n: [f64; 8] = [0.0_f64; 8]
+    let dn: [f64; 16] = [0.0_f64; 16]
+    let ok = true
+    for g in 0..ngp {
+        shape_plane(kind, xs[g], es[g], mut n, mut dn)
+        let j: [f64; 4] = [0.0_f64; 4]
+        for i in 0..nn {
+            let gi = i * 2
+            j[0] += dn[gi] * coords[gi]; j[1] += dn[gi] * coords[gi + 1]
+            j[2] += dn[gi + 1] * coords[gi]; j[3] += dn[gi + 1] * coords[gi + 1]
+        }
+        let det = j[0] * j[3] - j[1] * j[2]
+        if det.abs() <= 1.0e-20_f64 { ok = false; continue }
+        let wdet = ws[g] * det.abs() * thickness * q
+        for i in 0..nn { load[i] += wdet * n[i] }
+    }
+    ok
+}
+
+pub fn solid_flux(kind: u64, nn: u64, coords: [f64; 30], kcond: f64, T: [f64; 10], mut q: [f64; 3]) -> bool {
+    q[0] = 0.0_f64; q[1] = 0.0_f64; q[2] = 0.0_f64
+    let n: [f64; 10] = [0.0_f64; 10]
+    let dn: [f64; 30] = [0.0_f64; 30]
+    if kind == 10 {
+        shape_solid(kind, 0.25_f64, 0.25_f64, 0.25_f64, mut n, mut dn)
+    } else {
+        shape_solid(kind, 0.0_f64, 0.0_f64, 0.0_f64, mut n, mut dn)
+    }
+    let j: [f64; 9] = [0.0_f64; 9]
+    for i in 0..nn {
+        let gi = i * 3
+        j[0] += dn[gi] * coords[gi]; j[1] += dn[gi] * coords[gi + 1]; j[2] += dn[gi] * coords[gi + 2]
+        j[3] += dn[gi + 1] * coords[gi]; j[4] += dn[gi + 1] * coords[gi + 1]; j[5] += dn[gi + 1] * coords[gi + 2]
+        j[6] += dn[gi + 2] * coords[gi]; j[7] += dn[gi + 2] * coords[gi + 1]; j[8] += dn[gi + 2] * coords[gi + 2]
+    }
+    let det = det3(j)
+    if det <= 1.0e-20_f64 { return false }
+    let inv = inv3(j, det)
+    let dtx = 0.0_f64; let dty = 0.0_f64; let dtz = 0.0_f64
+    for i in 0..nn {
+        let gi = i * 3
+        let gx = inv[0] * dn[gi] + inv[1] * dn[gi + 1] + inv[2] * dn[gi + 2]
+        let gy = inv[3] * dn[gi] + inv[4] * dn[gi + 1] + inv[5] * dn[gi + 2]
+        let gz = inv[6] * dn[gi] + inv[7] * dn[gi + 1] + inv[8] * dn[gi + 2]
+        dtx += gx * T[i]; dty += gy * T[i]; dtz += gz * T[i]
+    }
+    q[0] = -kcond * dtx; q[1] = -kcond * dty; q[2] = -kcond * dtz
+    true
+}
+
+pub fn plane_flux(kind: u64, nn: u64, coords: [f64; 16], kcond: f64, T: [f64; 8], mut q: [f64; 3]) -> bool {
+    q[0] = 0.0_f64; q[1] = 0.0_f64; q[2] = 0.0_f64
+    let n: [f64; 8] = [0.0_f64; 8]
+    let dn: [f64; 16] = [0.0_f64; 16]
+    shape_plane(kind, 0.0_f64, 0.0_f64, mut n, mut dn)
+    let j: [f64; 4] = [0.0_f64; 4]
+    for i in 0..nn {
+        let gi = i * 2
+        j[0] += dn[gi] * coords[gi]; j[1] += dn[gi] * coords[gi + 1]
+        j[2] += dn[gi + 1] * coords[gi]; j[3] += dn[gi + 1] * coords[gi + 1]
+    }
+    let det = j[0] * j[3] - j[1] * j[2]
+    if det.abs() <= 1.0e-20_f64 { return false }
+    let id = 1.0_f64 / det
+    let i00 = j[3] * id; let i01 = -j[1] * id; let i10 = -j[2] * id; let i11 = j[0] * id
+    let dtx = 0.0_f64; let dty = 0.0_f64
+    for i in 0..nn {
+        let gi = i * 2
+        let gx = i00 * dn[gi] + i01 * dn[gi + 1]
+        let gy = i10 * dn[gi] + i11 * dn[gi + 1]
+        dtx += gx * T[i]; dty += gy * T[i]
+    }
+    q[0] = -kcond * dtx; q[1] = -kcond * dty
+    true
+}
