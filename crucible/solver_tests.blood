@@ -56,7 +56,7 @@ test "test_plate_patch_static" {
     let c = match vr { .Ok(v) => v, .Err(e) => { dbg("validate: ${e.message}"); assert false; return } }
     let res = crucible.static_solver.solve_static(c, msh)
     assert res.failure_code.len() == 0
-    assert res.method == "dense_cholesky"
+    assert res.method == "sparse_ldlt"
     assert (res.max_von_mises_pa - 100.0).abs() < 1.0e-6
     assert res.reaction_balance_rel < 1.0e-9
     assert res.equilibrium_rel < 1.0e-9
@@ -77,7 +77,7 @@ test "test_plate_thermal_linear" {
     let c = match vr { .Ok(v) => v, .Err(e) => { dbg("validate: ${e.message}"); assert false; return } }
     let res = crucible.thermal_solver.solve_thermal(c, msh)
     assert res.failure_code.len() == 0
-    assert res.method == "dense_cholesky"
+    assert res.method == "sparse_ldlt"
     assert res.min_temperature_k > 299.9
     assert res.min_temperature_k < 300.1
     assert res.max_temperature_k > 399.9
@@ -115,4 +115,50 @@ test "test_thermal_radiation" {
     assert res.rad_iterations >= 2
     assert res.min_temperature_k > 300.0 && res.min_temperature_k < 400.0
     assert res.energy_balance_rel < 1.0e-8
+}
+
+fn same_strs(a: Vec<str>, b: Vec<str>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if a[i] != b[i] { return false } }
+    true
+}
+
+fn check_ids(o: crucible.verify.Outcome) -> Vec<str> {
+    let v = Vec.with_capacity<str>(o.checks.len())
+    for i in 0..o.checks.len() { v.push(o.checks[i].id.clone()) }
+    v
+}
+
+fn metric_names(o: crucible.verify.Outcome) -> Vec<str> {
+    let v = Vec.with_capacity<str>(o.metrics.len())
+    for i in 0..o.metrics.len() { v.push(o.metrics[i].name.clone()) }
+    v
+}
+
+test "test_registry_matches_solver" {
+    let msh = mesh.parse_msh(PLATE_MSH)
+    let sc0 = match crucible.case.parse_case_json(PLATE_JSON) { .Ok(v) => v, .Err(_) => { assert false; return } }
+    let sc = match crucible.validate.validate(sc0, msh) { .Ok(v) => v, .Err(_) => { assert false; return } }
+    let so = crucible.verify.verify_static(sc, crucible.static_solver.solve_static(sc, msh))
+    let sreg = match crucible.registry.analysis("static_linear".clone()) { .Some(v) => v, .None => { assert false; return } }
+    assert same_strs(check_ids(so), sreg.checks)
+    assert same_strs(metric_names(so), sreg.metrics)
+
+    let tc0 = match crucible.case.parse_case_json(THERMAL_JSON) { .Ok(v) => v, .Err(_) => { assert false; return } }
+    let tc = match crucible.validate.validate(tc0, msh) { .Ok(v) => v, .Err(_) => { assert false; return } }
+    let to = crucible.verify.verify_thermal(tc, crucible.thermal_solver.solve_thermal(tc, msh))
+    let treg = match crucible.registry.analysis("steady_thermal".clone()) { .Some(v) => v, .None => { assert false; return } }
+    assert same_strs(check_ids(to), treg.checks)
+    assert same_strs(metric_names(to), treg.metrics)
+
+    let rc0 = match crucible.case.parse_case_json(RAD_JSON) { .Ok(v) => v, .Err(_) => { assert false; return } }
+    let rc = match crucible.validate.validate(rc0, msh) { .Ok(v) => v, .Err(_) => { assert false; return } }
+    let ro = crucible.verify.verify_thermal(rc, crucible.thermal_solver.solve_thermal(rc, msh))
+    let expected = treg.checks.clone()
+    // radiation_convergence is inserted before temperature_sanity
+    let rexp = Vec.with_capacity<str>(expected.len() + 1)
+    for i in 0..expected.len() - 1 { rexp.push(expected[i].clone()) }
+    rexp.push(treg.conditional_checks[0].clone())
+    rexp.push(expected[expected.len() - 1].clone())
+    assert same_strs(check_ids(ro), rexp)
 }

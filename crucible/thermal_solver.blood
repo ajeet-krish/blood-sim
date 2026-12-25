@@ -302,6 +302,15 @@ pub fn solve_thermal(c: crucible.case.Case, m: mesh.Mesh) -> ThermalResult {
             }
         }
     }
+    let n_tpresc: u64 = 0
+    for g in 0..nnode { if presc_flag[g] { n_tpresc += 1 } }
+    let mut_has_robin = false
+    for i in 0..c.thermal.len() {
+        if c.thermal[i].kind is .Convection || c.thermal[i].kind is .Radiation { mut_has_robin = true }
+    }
+    if n_tpresc == 0 && !mut_has_robin {
+        return zero_result(m, "singular_system", "thermal system has no prescribed temperature and no convective or radiative boundary; the constant temperature mode is unconstrained")
+    }
     let dof_map = Vec.filled(nnode, -1i64)
     let n_free: u64 = 0
     for g in 0..nnode {
@@ -425,7 +434,7 @@ pub fn solve_thermal(c: crucible.case.Case, m: mesh.Mesh) -> ThermalResult {
     for bi in 0..c.thermal.len() { if c.thermal[bi].kind is .Radiation { mut_has_rad = true } }
 
     let final_T = Vec.filled(nnode, 0.0_f64)
-    let method = "dense_cholesky".clone()
+    let method = "sparse_ldlt".clone()
     let precond = "none".clone()
     let iterations: u64 = 0
     let final_linear_rel = 0.0_f64
@@ -634,19 +643,31 @@ pub fn solve_thermal(c: crucible.case.Case, m: mesh.Mesh) -> ThermalResult {
 
 fn solve_reduced(amat: linalg.Csr, rhs: Vec<f64>, n_free: u64, mut x: Vec<f64>, mut method: str, mut precond: str, mut iterations: u64, mut lin_rel: f64) -> str {
     if n_free == 0 { return "".clone() }
-    if n_free <= 800 {
-        match linalg.dense_cholesky(amat, rhs.view_of()) {
-            .Some(sol) => {
-                for i in 0..n_free { x[i] = sol[i] }
-                let ax = linalg.matvec(amat, x.view_of())
-                let rn = 0.0_f64
-                let bn = 0.0_f64
-                for i in 0..n_free { rn += (ax[i] - rhs[i]) * (ax[i] - rhs[i]); bn += rhs[i] * rhs[i] }
-                lin_rel = if bn > 0.0 { (rn / bn).sqrt() } else { rn.sqrt() }
-                return "".clone()
-            }
-            .None => return "singular_system".clone()
+    if n_free <= 4000 {
+        let sd = linalg.solve_sparse_ldlt(amat, rhs.view_of())
+        if sd.converged && !sd.singular && !sd.nonfinite {
+            method = sd.method.clone()
+            precond = "none".clone()
+            iterations = sd.iterations
+            lin_rel = sd.rel_residual
+            for i in 0..n_free { x[i] = sd.x[i] }
+            return "".clone()
         }
+        if n_free <= 800 {
+            match linalg.dense_cholesky(amat, rhs.view_of()) {
+                .Some(sol) => {
+                    for i in 0..n_free { x[i] = sol[i] }
+                    let ax = linalg.matvec(amat, x.view_of())
+                    let rn = 0.0_f64
+                    let bn = 0.0_f64
+                    for i in 0..n_free { rn += (ax[i] - rhs[i]) * (ax[i] - rhs[i]); bn += rhs[i] * rhs[i] }
+                    lin_rel = if bn > 0.0 { (rn / bn).sqrt() } else { rn.sqrt() }
+                    return "".clone()
+                }
+                .None => return "singular_system".clone()
+            }
+        }
+        return "singular_system".clone()
     } else {
         let opts = linalg.SolveOptions { max_iter: 4000, tol: 1.0e-10_f64, precond: .Ic0 }
         let out0 = linalg.solve_pcg(amat, rhs.view_of(), opts)
@@ -656,6 +677,16 @@ fn solve_reduced(amat: linalg.Csr, rhs: Vec<f64>, n_free: u64, mut x: Vec<f64>, 
             iterations = out0.iterations
             lin_rel = out0.rel_residual
             for i in 0..n_free { x[i] = out0.x[i] }
+            return "".clone()
+        }
+        let opts_amg = linalg.SolveOptions { max_iter: 4000, tol: 1.0e-10_f64, precond: .Amg }
+        let out_amg = linalg.solve_pcg(amat, rhs.view_of(), opts_amg)
+        if out_amg.converged && !out_amg.singular && !out_amg.nonfinite {
+            method = out_amg.method.clone()
+            precond = "amg".clone()
+            iterations = out_amg.iterations
+            lin_rel = out_amg.rel_residual
+            for i in 0..n_free { x[i] = out_amg.x[i] }
             return "".clone()
         }
         let opts2 = linalg.SolveOptions { max_iter: 8000, tol: 1.0e-10_f64, precond: .Jacobi }
