@@ -1,0 +1,14 @@
+Package {
+    name: "sdk"
+    version: "0.2.0"
+    deps: [
+        Dep { name: "contract" },
+        Dep { name: "linalg" },
+        Dep { name: "mesh" },
+        Dep { name: "exchange" },
+        Dep { name: "guard" },
+        Dep { name: "anvil" },
+        Dep { name: "bloodcfd" },
+        Dep { name: "crucible" },
+    ]
+}

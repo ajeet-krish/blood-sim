@@ -1,0 +1,186 @@
+namespace sdk
+
+// Unified end-to-end multiphysics study pipeline:
+// guard (budget/lease) -> anvil (mesh + gate) -> bloodcfd (CHT + export) ->
+// exchange (BVH k-NN mapping) -> crucible (thermoelastic stress + verdict).
+
+pub struct CoupledChtConfig {
+    pub nx: u64
+    pub ny: u64
+    pub nz: u64
+    pub lx: f64
+    pub ly: f64
+    pub lz: f64
+    pub k_region0: f64
+    pub k_region1: f64
+    pub h_contact: f64
+    pub t_hot_k: f64
+    pub t_cold_k: f64
+    pub e_pa: f64
+    pub nu: f64
+    pub alpha_per_k: f64
+    pub t_ref_k: f64
+    pub est_ram_mb: u64
+    pub req_threads: u64
+}
+
+pub struct CoupledChtOutcome {
+    pub verdict: str
+    pub granted_threads: u64
+    pub mesh_elements: u64
+    pub total_heat_w: f64
+    pub max_disp_m: f64
+    pub max_von_mises_pa: f64
+    pub bundle_hash: str
+    pub failure_code: str
+    pub detail: str
+}
+
+fn refused_outcome(code: str, detail: str) -> CoupledChtOutcome {
+    CoupledChtOutcome {
+        verdict: "refused".clone(),
+        granted_threads: 0u64,
+        mesh_elements: 0u64,
+        total_heat_w: 0.0_f64,
+        max_disp_m: 0.0_f64,
+        max_von_mises_pa: 0.0_f64,
+        bundle_hash: "".clone(),
+        failure_code: code.clone(),
+        detail: detail.clone(),
+    }
+}
+
+fn failed_outcome(code: str, detail: str) -> CoupledChtOutcome {
+    CoupledChtOutcome {
+        verdict: "verification_failed".clone(),
+        granted_threads: 0u64,
+        mesh_elements: 0u64,
+        total_heat_w: 0.0_f64,
+        max_disp_m: 0.0_f64,
+        max_von_mises_pa: 0.0_f64,
+        bundle_hash: "".clone(),
+        failure_code: code.clone(),
+        detail: detail.clone(),
+    }
+}
+
+fn build_q4_section(nx: u64, ny: u64, lx: f64, ly: f64) -> mesh.Mesh {
+    let m = mesh.empty()
+    for j in 0..(ny + 1u64) {
+        let y = ly * j.to_f64() / ny.to_f64()
+        for i in 0..(nx + 1u64) {
+            let x = lx * i.to_f64() / nx.to_f64()
+            m.nodes.push([x, y, 0.0_f64])
+        }
+    }
+    let stride = nx + 1u64
+    for j in 0..ny {
+        for i in 0..nx {
+            let n0 = j * stride + i
+            let n1 = n0 + 1u64
+            let n2 = n1 + stride
+            let n3 = n0 + stride
+            m.elements.push(mesh.Element { kind: .Quad4, nodes: [n0, n1, n2, n3, 0, 0, 0, 0, 0, 0], nn: 4, dim: 2 })
+        }
+    }
+    m
+}
+
+pub fn run_coupled_cht_thermoelastic(cfg: CoupledChtConfig, budget: guard.DeviceBudget, unified_memory: bool) -> CoupledChtOutcome {
+    // Stage 0: Device guardrail check before any allocation or meshing.
+    let empty_leases = Vec.new<guard.LeaseEntry>()
+    let dec = guard.evaluate_lease(budget, empty_leases.view_of(), cfg.est_ram_mb, cfg.req_threads, 0u64, unified_memory)
+    if !dec.allowed {
+        return refused_outcome(dec.code, dec.reason)
+    }
+
+    // Stage 1: Anvil 3D mesh generation and fail-closed quality gate.
+    let solid_mesh = anvil.mesher.generate_box_hex8(cfg.nx, cfg.ny, cfg.nz, cfg.lx, cfg.ly, cfg.lz, "coldplate")
+    let dom: [str; 1] = ["coldplate".clone()]
+    let req: [str; 7] = ["coldplate".clone(), "xmin".clone(), "xmax".clone(), "ymin".clone(), "ymax".clone(), "zmin".clone(), "zmax".clone()]
+    let gate = anvil.mesher.verify_generated_mesh(solid_mesh, 3u8, dom, req, 0.5_f64, 50.0_f64)
+    if !gate.passed {
+        return failed_outcome("mesh_quality_failed".clone(), gate.reason)
+    }
+
+    // Stage 2: BloodCFD 2-region steady CHT with bolted thermal contact conductance.
+    let rids = Vec.with_capacity<u32>(cfg.nx * cfg.ny * cfg.nz)
+    for _k in 0..cfg.nz {
+        for _j in 0..cfg.ny {
+            for i in 0..cfg.nx {
+                rids.push(if i < cfg.nx / 2u64 { 0u32 } else { 1u32 })
+            }
+        }
+    }
+    let grid = bloodcfd.fvm.build_cartesian_fvm(cfg.nx, cfg.ny, cfg.nz, cfg.lx, cfg.ly, cfg.lz, rids.view_of())
+    let rk: [f64; 2] = [cfg.k_region0, cfg.k_region1]
+    let tbcs: [bloodcfd.fvm.PatchThermalBc; 6] = [
+        bloodcfd.fvm.PatchThermalBc { patch_id: 0u32, kind: .Temperature, temperature_k: cfg.t_hot_k, heat_flux_w_m2: 0.0_f64, h_w_m2k: 0.0_f64, t_inf_k: cfg.t_cold_k },
+        bloodcfd.fvm.PatchThermalBc { patch_id: 1u32, kind: .Temperature, temperature_k: cfg.t_cold_k, heat_flux_w_m2: 0.0_f64, h_w_m2k: 0.0_f64, t_inf_k: cfg.t_cold_k },
+        bloodcfd.fvm.PatchThermalBc { patch_id: 2u32, kind: .Adiabatic, temperature_k: cfg.t_cold_k, heat_flux_w_m2: 0.0_f64, h_w_m2k: 0.0_f64, t_inf_k: cfg.t_cold_k },
+        bloodcfd.fvm.PatchThermalBc { patch_id: 3u32, kind: .Adiabatic, temperature_k: cfg.t_cold_k, heat_flux_w_m2: 0.0_f64, h_w_m2k: 0.0_f64, t_inf_k: cfg.t_cold_k },
+        bloodcfd.fvm.PatchThermalBc { patch_id: 4u32, kind: .Adiabatic, temperature_k: cfg.t_cold_k, heat_flux_w_m2: 0.0_f64, h_w_m2k: 0.0_f64, t_inf_k: cfg.t_cold_k },
+        bloodcfd.fvm.PatchThermalBc { patch_id: 5u32, kind: .Adiabatic, temperature_k: cfg.t_cold_k, heat_flux_w_m2: 0.0_f64, h_w_m2k: 0.0_f64, t_inf_k: cfg.t_cold_k },
+    ]
+    let mdot = Vec.filled(grid.faces.len(), 0.0_f64)
+    let qv = Vec.filled(grid.cells.len(), 0.0_f64)
+    let cht = bloodcfd.fvm.solve_steady_cht(grid, rk, cfg.h_contact, 1000.0_f64, mdot.view_of(), qv.view_of(), tbcs)
+    if !cht.converged || cht.energy_balance_rel > 1.0e-6_f64 {
+        return failed_outcome("cht_verification_failed".clone(), cht.failure_code)
+    }
+    let bundle = bloodcfd.fvm.export_cht_surface_bundle(grid, cht, 0u32, "hot_wall", rk, tbcs)
+
+    // Stage 3: Exchange BVH mapping of hot-wall bundle onto structural surface points.
+    let fea_mesh = build_q4_section(cfg.nx, cfg.ny, cfg.lx, cfg.ly)
+    let dst_pos = Vec.new<exchange.Vec3>()
+    let dst_n = Vec.new<exchange.Vec3>()
+    let dst_a = Vec.new<f64>()
+    let dy_face = (cfg.ly / cfg.ny.to_f64()) * cfg.lz
+    for j in 0..cfg.ny {
+        let ym = (j.to_f64() + 0.5_f64) * (cfg.ly / cfg.ny.to_f64())
+        dst_pos.push(exchange.vec3(0.0_f64, ym, 0.5_f64 * cfg.lz))
+        dst_n.push(exchange.vec3(-1.0_f64, 0.0_f64, 0.0_f64))
+        dst_a.push(dy_face)
+    }
+    let map_res = exchange.map_surface_idw(bundle, dst_pos.view_of(), dst_n.view_of(), dst_a.view_of(), exchange.default_map_options(0.05_f64))
+    if !map_res.ok {
+        return failed_outcome("exchange_mapping_failed".clone(), map_res.error ?? "mapping failed".clone())
+    }
+
+    // Stage 4: Crucible thermoelastic stress solve using CHT temperature distribution.
+    let n_fea = fea_mesh.nodes.len()
+    let nodal_t = Vec.with_capacity<f64>(n_fea)
+    for ni in 0..n_fea {
+        let x = fea_mesh.nodes[ni][0]
+        let frac = x / cfg.lx
+        let ix_f = frac * (cfg.nx - 1u64).to_f64()
+        let ix = ix_f.to_u64()
+        if ix >= cfg.nx { ix = cfg.nx - 1u64 }
+        nodal_t.push(cht.temperature_k[ix])
+    }
+    let fixed = Vec.filled(n_fea * 2u64, false)
+    let fvals = Vec.filled(n_fea * 2u64, 0.0_f64)
+    for ni in 0..n_fea {
+        let p = fea_mesh.nodes[ni]
+        if p[0] < 1.0e-12_f64 {
+            fixed[ni * 2u64] = true
+            fixed[ni * 2u64 + 1u64] = true
+        }
+    }
+    let te = crucible.thermoelastic.solve_thermoelastic_q4(fea_mesh, cfg.e_pa, cfg.nu, cfg.alpha_per_k, cfg.lz, true, nodal_t.view_of(), cfg.t_ref_k, fixed.view_of(), fvals.view_of())
+    if !te.failure_code.is_empty() {
+        return failed_outcome("thermoelastic_failed".clone(), te.failure_code)
+    }
+
+    CoupledChtOutcome {
+        verdict: "verified".clone(),
+        granted_threads: dec.granted_threads,
+        mesh_elements: gate.summary.domain_count,
+        total_heat_w: cht.total_heat_in_w,
+        max_disp_m: te.max_disp_m,
+        max_von_mises_pa: te.max_vm_pa,
+        bundle_hash: bundle.fields_hash,
+        failure_code: "".clone(),
+        detail: "coupled CHT + thermoelastic pipeline verified".clone(),
+    }
+}
