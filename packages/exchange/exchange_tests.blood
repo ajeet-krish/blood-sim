@@ -1,0 +1,78 @@
+namespace exchange
+
+test "test_idw_constant_and_distance_gate" {
+    let samples = Vec.new<SurfaceSample>()
+    for j in 0..4u64 {
+        for i in 0..4u64 {
+            let x = i.to_f64() * 0.1_f64
+            let y = j.to_f64() * 0.1_f64
+            let s = zero_sample(vec3(x, y, 0.0), vec3(0.0, 0.0, 1.0), 0.01_f64)
+            s.pressure_pa = 1000.0_f64
+            s.heat_flux_w_m2 = 500.0_f64
+            s.temperature_k = 350.0_f64
+            s.htc_w_m2k = 200.0_f64
+            s.t_ref_k = 300.0_f64
+            samples.push(s)
+        }
+    }
+    let bundle = build_bundle("wetted", .ChtThermal, move samples)
+    assert bundle.total_area > 0.159_f64 && bundle.total_area < 0.161_f64
+    assert (bundle.total_heat_w - 80.0_f64).abs() < 1.0e-10_f64
+
+    let dst_pos = Vec.new<Vec3>()
+    let dst_n = Vec.new<Vec3>()
+    let dst_a = Vec.new<f64>()
+    for j in 0..2u64 {
+        for i in 0..2u64 {
+            dst_pos.push(vec3(0.05_f64 + i.to_f64() * 0.2_f64, 0.05_f64 + j.to_f64() * 0.2_f64, 0.005_f64))
+            dst_n.push(vec3(0.0, 0.0, 1.0))
+            dst_a.push(0.04_f64)
+        }
+    }
+    let opts = default_map_options(0.1_f64)
+    let res = map_surface_idw(bundle, dst_pos.view_of(), dst_n.view_of(), dst_a.view_of(), opts)
+    assert res.ok
+    assert res.exceeded_distance_count == 0
+    assert res.heat_rel_error < 1.0e-10_f64
+    for i in 0..res.mapped.len() {
+        assert (res.mapped[i].temperature_k - 350.0_f64).abs() < 1.0e-10_f64
+        assert (res.mapped[i].heat_flux_w_m2 - 500.0_f64).abs() < 1.0e-10_f64
+    }
+
+    let far_pos: [Vec3; 1] = [vec3(5.0, 5.0, 5.0)]
+    let far_n: [Vec3; 1] = [vec3(0.0, 0.0, 1.0)]
+    let far_a: [f64; 1] = [0.01_f64]
+    let fail_res = map_surface_idw(bundle, far_pos, far_n, far_a, opts)
+    assert !fail_res.ok
+    assert fail_res.exceeded_distance_count == 1
+}
+
+test "test_bundle_json_roundtrip_and_tamper" {
+    let samples = Vec.new<SurfaceSample>()
+    let s = zero_sample(vec3(0.0, 0.0, 0.0), vec3(0.0, 0.0, 1.0), 1.0_f64)
+    s.pressure_pa = 250.0_f64
+    samples.push(s)
+    let b = build_bundle("wall", .FsiPressureTraction, move samples)
+    let json = bundle_to_json(b)
+    let rt = match bundle_from_json(json) {
+        .Ok(x) => x,
+        .Err(_) => { assert false; return }
+    }
+    assert rt.fields_hash == b.fields_hash
+    assert (rt.total_force.z - (-250.0_f64)).abs() < 1.0e-10_f64
+
+    let tampered = json.replace("250", "999")
+    assert bundle_from_json(tampered) is .Err(_)
+}
+
+test "test_aitken_relax_bounds" {
+    let pd: [f64; 2] = [0.0, 0.0]
+    let cd: [f64; 2] = [1.0, 2.0]
+    let pr: [f64; 2] = [1.0, 1.0]
+    let cr: [f64; 2] = [0.5, 0.5]
+    let (next_d, omega) = aitken_relax(pd, cd, pr, cr, 0.5_f64)
+    assert omega >= 0.05_f64 && omega <= 1.0_f64
+    assert (omega - 1.0_f64).abs() < 1.0e-12_f64
+    assert (next_d[0] - 1.0_f64).abs() < 1.0e-12_f64
+    assert (next_d[1] - 2.0_f64).abs() < 1.0e-12_f64
+}

@@ -1,0 +1,320 @@
+namespace exchange
+
+// Conservative BVH-accelerated surface exchange (fsi-cht-exchange-v2)
+// and Aitken dynamic under-relaxation for 1-way and 2-way FSI/CHT coupling.
+
+@derive(std.Json, Show, Copy)
+pub struct Vec3 {
+    pub x: f64
+    pub y: f64
+    pub z: f64
+}
+
+pub fn vec3(x: f64, y: f64, z: f64) -> Vec3 { Vec3 { x, y, z } }
+pub fn vec3_zero() -> Vec3 { Vec3 { x: 0.0_f64, y: 0.0_f64, z: 0.0_f64 } }
+
+@derive(std.Json, Show, Eq, Copy)
+pub enum ExchangeKind { FsiPressureTraction, ChtThermal, Displacement }
+
+@derive(std.Json, Show, Copy)
+pub struct SurfaceSample {
+    pub pos: Vec3
+    pub normal: Vec3
+    pub area: f64
+    pub pressure_pa: f64
+    pub traction_pa: Vec3
+    pub temperature_k: f64
+    pub htc_w_m2k: f64
+    pub t_ref_k: f64
+    pub heat_flux_w_m2: f64
+    pub disp_m: Vec3
+}
+
+@derive(std.Json, Show)
+pub struct SurfaceBundle {
+    pub schema: str
+    pub surface: str
+    pub kind: ExchangeKind
+    pub samples: Vec<SurfaceSample>
+    pub fields_hash: str
+    pub total_area: f64
+    pub total_force: Vec3
+    pub total_heat_w: f64
+}
+
+@derive(Show, Copy)
+pub struct MapOptions {
+    pub k_neighbors: u64
+    pub idw_power: f64
+    pub max_distance_m: f64
+    pub rel_conservation_tol: f64
+}
+
+pub struct MapOutcome {
+    pub mapped: Vec<SurfaceSample>
+    pub max_proj_dist_m: f64
+    pub mean_proj_dist_m: f64
+    pub exceeded_distance_count: u64
+    pub force_rel_error: f64
+    pub heat_rel_error: f64
+    pub ok: bool
+    pub error: Option<str>
+}
+
+pub fn zero_sample(pos: Vec3, normal: Vec3, area: f64) -> SurfaceSample {
+    SurfaceSample {
+        pos,
+        normal,
+        area,
+        pressure_pa: 0.0_f64,
+        traction_pa: vec3_zero(),
+        temperature_k: 0.0_f64,
+        htc_w_m2k: 0.0_f64,
+        t_ref_k: 0.0_f64,
+        heat_flux_w_m2: 0.0_f64,
+        disp_m: vec3_zero(),
+    }
+}
+
+pub fn default_map_options(max_distance_m: f64) -> MapOptions {
+    MapOptions {
+        k_neighbors: 4u64,
+        idw_power: 2.0_f64,
+        max_distance_m,
+        rel_conservation_tol: 0.05_f64,
+    }
+}
+
+pub fn compute_fields_hash(samples: [SurfaceSample]) -> str {
+    let flat = Vec.with_capacity<f64>(samples.len() * 18u64)
+    for i in 0..samples.len() {
+        let s = samples[i]
+        flat.push(s.pos.x); flat.push(s.pos.y); flat.push(s.pos.z)
+        flat.push(s.normal.x); flat.push(s.normal.y); flat.push(s.normal.z)
+        flat.push(s.area)
+        flat.push(s.pressure_pa)
+        flat.push(s.traction_pa.x); flat.push(s.traction_pa.y); flat.push(s.traction_pa.z)
+        flat.push(s.temperature_k)
+        flat.push(s.htc_w_m2k)
+        flat.push(s.t_ref_k)
+        flat.push(s.heat_flux_w_m2)
+        flat.push(s.disp_m.x); flat.push(s.disp_m.y); flat.push(s.disp_m.z)
+    }
+    contract.sha256_f64_slice(flat.view_of())
+}
+
+fn integrate_bundle(samples: [SurfaceSample]) -> (f64, Vec3, f64) {
+    let area = 0.0_f64
+    let fx = 0.0_f64
+    let fy = 0.0_f64
+    let fz = 0.0_f64
+    let heat = 0.0_f64
+    for i in 0..samples.len() {
+        let s = samples[i]
+        area += s.area
+        fx += (-s.pressure_pa * s.normal.x + s.traction_pa.x) * s.area
+        fy += (-s.pressure_pa * s.normal.y + s.traction_pa.y) * s.area
+        fz += (-s.pressure_pa * s.normal.z + s.traction_pa.z) * s.area
+        heat += s.heat_flux_w_m2 * s.area
+    }
+    (area, vec3(fx, fy, fz), heat)
+}
+
+pub fn build_bundle(surface: str, kind: ExchangeKind, move samples: Vec<SurfaceSample>) -> SurfaceBundle {
+    let fields_hash = compute_fields_hash(samples.view_of())
+    let (total_area, total_force, total_heat_w) = integrate_bundle(samples.view_of())
+    SurfaceBundle {
+        schema: "fsi-cht-exchange-v2".clone(),
+        surface: surface.clone(),
+        kind,
+        samples,
+        fields_hash,
+        total_area,
+        total_force,
+        total_heat_w,
+    }
+}
+
+fn vec3_norm(v: Vec3) -> f64 {
+    (v.x * v.x + v.y * v.y + v.z * v.z).sqrt()
+}
+
+fn rel_vec3_err(a: Vec3, b: Vec3) -> f64 {
+    let diff = vec3(a.x - b.x, a.y - b.y, a.z - b.z)
+    let ref_n = vec3_norm(a)
+    if ref_n <= 1.0e-15_f64 { vec3_norm(diff) } else { vec3_norm(diff) / ref_n }
+}
+
+fn rel_scalar_err(a: f64, b: f64) -> f64 {
+    let ref_n = a.abs()
+    if ref_n <= 1.0e-15_f64 { (a - b).abs() } else { (a - b).abs() / ref_n }
+}
+
+// Map source surface fields onto destination points via BVH k-NN IDW.
+// Fails closed if any destination exceeds max_distance_m or conservation fails.
+pub fn map_surface_idw(src: SurfaceBundle, dst_pos: [Vec3], dst_normal: [Vec3], dst_area: [f64], opts: MapOptions) -> MapOutcome {
+    let ndst = dst_pos.len()
+    let mapped = Vec.with_capacity<SurfaceSample>(ndst)
+    if src.samples.len() == 0 || ndst == 0 {
+        return MapOutcome {
+            mapped,
+            max_proj_dist_m: 0.0_f64,
+            mean_proj_dist_m: 0.0_f64,
+            exceeded_distance_count: 0,
+            force_rel_error: 0.0_f64,
+            heat_rel_error: 0.0_f64,
+            ok: false,
+            error: .Some("empty source or destination surface".clone()),
+        }
+    }
+    let src_pts = Vec.with_capacity<[f64; 3]>(src.samples.len())
+    for i in 0..src.samples.len() {
+        let p = src.samples[i].pos
+        src_pts.push([p.x, p.y, p.z])
+    }
+    let bvh = mesh.build_point_bvh(src_pts.view_of())
+    let k = if opts.k_neighbors == 0 { 1u64 } else { opts.k_neighbors }
+    let power = if opts.idw_power <= 0.0_f64 { 2.0_f64 } else { opts.idw_power }
+
+    let max_dist = 0.0_f64
+    let sum_dist = 0.0_f64
+    let exceeded: u64 = 0
+    for i in 0..ndst {
+        let dp = dst_pos[i]
+        let dn = if i < dst_normal.len() { dst_normal[i] } else { vec3_zero() }
+        let da = if i < dst_area.len() { dst_area[i] } else { 0.0_f64 }
+        let nbrs = bvh.query_knn_points(src_pts.view_of(), [dp.x, dp.y, dp.z], k)
+        let nearest_d = if nbrs.len() > 0 { nbrs[0].1.sqrt() } else { 1.0e300_f64 }
+        if nearest_d > max_dist { max_dist = nearest_d }
+        sum_dist += nearest_d
+        if opts.max_distance_m > 0.0_f64 && nearest_d > opts.max_distance_m {
+            exceeded += 1
+        }
+        let s_out = zero_sample(dp, dn, da)
+        if nbrs.len() > 0 && nbrs[0].1 < 1.0e-24_f64 {
+            let src_s = src.samples[nbrs[0].0]
+            s_out.pressure_pa = src_s.pressure_pa
+            s_out.traction_pa = src_s.traction_pa
+            s_out.temperature_k = src_s.temperature_k
+            s_out.htc_w_m2k = src_s.htc_w_m2k
+            s_out.t_ref_k = src_s.t_ref_k
+            s_out.heat_flux_w_m2 = src_s.heat_flux_w_m2
+            s_out.disp_m = src_s.disp_m
+        } else {
+            let wsum = 0.0_f64
+            let p_acc = 0.0_f64
+            let trx = 0.0_f64
+            let try_ = 0.0_f64
+            let trz = 0.0_f64
+            let t_acc = 0.0_f64
+            let h_acc = 0.0_f64
+            let tref_acc = 0.0_f64
+            let q_acc = 0.0_f64
+            let dx = 0.0_f64
+            let dy = 0.0_f64
+            let dz = 0.0_f64
+            for ni in 0..nbrs.len() {
+                let sid = nbrs[ni].0
+                let d2 = nbrs[ni].1
+                let dist = d2.sqrt()
+                let w = if power == 2.0_f64 { 1.0_f64 / d2 } else { 1.0_f64 / std.f64.pow(dist, power) }
+                let src_s = src.samples[sid]
+                wsum += w
+                p_acc += w * src_s.pressure_pa
+                trx += w * src_s.traction_pa.x
+                try_ += w * src_s.traction_pa.y
+                trz += w * src_s.traction_pa.z
+                dx += w * src_s.disp_m.x
+                dy += w * src_s.disp_m.y
+                dz += w * src_s.disp_m.z
+                t_acc += w * src_s.temperature_k
+                h_acc += w * src_s.htc_w_m2k
+                tref_acc += w * src_s.t_ref_k
+                q_acc += w * src_s.heat_flux_w_m2
+            }
+            if wsum > 0.0_f64 {
+                s_out.pressure_pa = p_acc / wsum
+                s_out.traction_pa = vec3(trx / wsum, try_ / wsum, trz / wsum)
+                s_out.temperature_k = t_acc / wsum
+                s_out.htc_w_m2k = h_acc / wsum
+                s_out.t_ref_k = tref_acc / wsum
+                s_out.heat_flux_w_m2 = q_acc / wsum
+                s_out.disp_m = vec3(dx / wsum, dy / wsum, dz / wsum)
+            }
+        }
+        mapped.push(s_out)
+    }
+
+    let (_, dst_force, dst_heat) = integrate_bundle(mapped.view_of())
+    let f_err = rel_vec3_err(src.total_force, dst_force)
+    let q_err = rel_scalar_err(src.total_heat_w, dst_heat)
+    let mean_dist = sum_dist / ndst.to_f64()
+
+    let ok = true
+    let err: Option<str> = .None
+    if exceeded > 0 {
+        ok = false
+        err = .Some("projection distance exceeded max_distance_m for ${exceeded} target point(s)".clone())
+    } else if src.kind is .FsiPressureTraction && f_err > opts.rel_conservation_tol {
+        ok = false
+        err = .Some("force conservation error exceeded tolerance".clone())
+    } else if src.kind is .ChtThermal && q_err > opts.rel_conservation_tol {
+        ok = false
+        err = .Some("heat conservation error exceeded tolerance".clone())
+    }
+    MapOutcome {
+        mapped,
+        max_proj_dist_m: max_dist,
+        mean_proj_dist_m: mean_dist,
+        exceeded_distance_count: exceeded,
+        force_rel_error: f_err,
+        heat_rel_error: q_err,
+        ok,
+        error: err,
+    }
+}
+
+// Aitken dynamic under-relaxation for partitioned 2-way FSI/CHT coupling.
+// Returns (relaxed_displacement, next_omega) clamped to [0.05, 1.0].
+pub fn aitken_relax(prev_disp: [f64], cur_disp: [f64], prev_res: [f64], cur_res: [f64], prev_omega: f64) -> (Vec<f64>, f64) {
+    let n = prev_disp.len()
+    let denom = 0.0_f64
+    let numer = 0.0_f64
+    for i in 0..n {
+        let dr = cur_res[i] - prev_res[i]
+        numer += prev_res[i] * dr
+        denom += dr * dr
+    }
+    let omega = if denom > 1.0e-30_f64 && numer.is_finite() && denom.is_finite() {
+        -prev_omega * (numer / denom)
+    } else {
+        prev_omega
+    }
+    if omega < 0.05_f64 || !omega.is_finite() { omega = 0.05_f64 }
+    if omega > 1.0_f64 { omega = 1.0_f64 }
+    let out = Vec.with_capacity<f64>(n)
+    for i in 0..n {
+        out.push(prev_disp[i] + omega * (cur_disp[i] - prev_disp[i]))
+    }
+    (out, omega)
+}
+
+pub fn bundle_to_json(b: SurfaceBundle) -> str {
+    std.json.encode(b)
+}
+
+pub fn bundle_from_json(text: str) -> Result<SurfaceBundle, str> {
+    let b: SurfaceBundle = try {
+        std.json.decode<SurfaceBundle>(text)?
+    } catch {
+        std.json.Bad { .. } => return .Err("invalid SurfaceBundle JSON".clone()),
+    }
+    if b.schema != "fsi-cht-exchange-v2" {
+        return .Err("unsupported exchange schema '${b.schema}'".clone())
+    }
+    let expected = compute_fields_hash(b.samples.view_of())
+    if b.fields_hash != expected {
+        return .Err("fields_hash mismatch: bundle integrity check failed".clone())
+    }
+    .Ok(b)
+}
