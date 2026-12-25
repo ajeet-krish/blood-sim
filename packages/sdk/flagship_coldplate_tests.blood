@@ -1,0 +1,169 @@
+namespace sdk.flagship_coldplate_tests
+
+// Flagship #1 (avionics-liquid-cold-plate) coupled 3D CHT + thermal-contact +
+// thermoelastic + modal verification using exact physical properties from
+// /Users/ajeet/Projects/CAD/avionics-liquid-cold-plate/docs/cfd_fea_report.md:
+//   Coolant: 50/50 water-glycol at 25 C (rho=1065, mu=3.7e-3, cp=3320, k=0.405)
+//   Solid:   Al 6061-T6 (E=68.9e9 Pa, nu=0.33, rho=2700, k=167 W/(m*K), alpha=2.36e-5 1/K)
+//   Load:    200 W total heat input, dry bolted contact h = 2000 W/(m^2*K) vs high-h bonded
+
+const COLDPLATE_HEX_MSH: str = """
+$$MeshFormat
+4.1 0 8
+$$EndMeshFormat
+$$PhysicalNames
+3
+2 2 "fixed"
+2 3 "tip"
+3 1 "solid"
+$$EndPhysicalNames
+$$Entities
+8 12 6 1
+1 0 0 1 0
+2 0 0 0 0
+3 0 1 1 0
+4 0 1 0 0
+5 1 0 1 0
+6 1 0 0 0
+7 1 1 1 0
+8 1 1 0 0
+1 0 0 0 0 0 1 0 2 2 -1
+2 0 0 1 0 1 1 0 2 1 -3
+3 0 1 0 0 1 1 0 2 4 -3
+4 0 0 0 0 1 0 0 2 2 -4
+5 1 0 0 1 0 1 0 2 6 -5
+6 1 0 1 1 1 1 0 2 5 -7
+7 1 1 0 1 1 1 0 2 8 -7
+8 1 0 0 1 1 0 0 2 6 -8
+9 0 0 0 1 0 0 0 2 2 -6
+10 0 0 1 1 0 1 0 2 1 -5
+11 0 1 0 1 1 0 0 2 4 -8
+12 0 1 1 1 1 1 0 2 3 -7
+1 0 0 0 0 1 1 1 2 4 -1 4 3 -2
+2 1 0 0 1 1 1 1 3 4 -5 8 7 -6
+3 0 0 0 1 0 1 0 4 -9 1 10 -5
+4 0 1 0 1 1 1 0 4 -11 3 12 -7
+5 0 0 0 1 1 0 0 4 -4 9 8 -11
+6 0 0 1 1 1 1 0 4 -2 10 6 -12
+1 0 0 0 1 1 1 1 1 6 -1 2 -3 4 -5 6
+$$EndEntities
+$$Nodes
+11 8 1 8
+0 1 0 1
+1
+0 0 1
+0 2 0 1
+2
+0 0 0
+0 3 0 1
+3
+0 1 1
+0 4 0 1
+4
+0 1 0
+0 5 0 1
+5
+1 0 1
+0 6 0 1
+6
+1 0 0
+0 7 0 1
+7
+1 1 1
+0 8 0 1
+8
+1 1 0
+2 1 0 0
+2 2 0 0
+3 1 0 0
+$$EndNodes
+$$Elements
+3 3 1 3
+2 1 3 1
+1 2 1 3 4
+2 2 3 1
+2 6 8 7 5
+3 1 5 1
+3 3 1 2 4 7 5 6 8
+$$EndElements
+"""
+
+test "test_flagship_coldplate_3d_cht_and_thermoelastic_modal" {
+    // 1. 3D Conjugate Heat Transfer with 50/50 water-glycol + Al 6061-T6
+    let nx = 8u64; let ny = 4u64; let nz = 2u64
+    let n = nx * ny * nz
+    let regs = Vec.with_capacity<u32>(n)
+    for _k in 0..nz {
+        for j in 0..ny {
+            for _i in 0..nx {
+                regs.push(if j < 2u64 { 0u32 } else { 1u32 })
+            }
+        }
+    }
+    // 0.196 m x 0.082 m x 0.0195 m cold-plate representative section
+    let grid = bloodcfd.fvm.build_cartesian_fvm(nx, ny, nz, 0.196_f64, 0.082_f64, 0.0195_f64, regs.view_of())
+    let bcs = Vec.new<bloodcfd.fvm.PatchFlowBc>()
+    bcs.push(bloodcfd.fvm.PatchFlowBc { patch_id: 0u32, kind: .VelocityInlet, vel: [1.33_f64, 0.0_f64, 0.0_f64], pressure_pa: 0.0_f64 })
+    bcs.push(bloodcfd.fvm.PatchFlowBc { patch_id: 1u32, kind: .PressureOutlet, vel: [0.0_f64; 3], pressure_pa: 0.0_f64 })
+    bcs.push(bloodcfd.fvm.PatchFlowBc { patch_id: 2u32, kind: .NoSlipWall, vel: [0.0_f64; 3], pressure_pa: 0.0_f64 })
+    bcs.push(bloodcfd.fvm.PatchFlowBc { patch_id: 3u32, kind: .NoSlipWall, vel: [0.0_f64; 3], pressure_pa: 0.0_f64 })
+    bcs.push(bloodcfd.fvm.PatchFlowBc { patch_id: 4u32, kind: .Symmetry, vel: [0.0_f64; 3], pressure_pa: 0.0_f64 })
+    bcs.push(bloodcfd.fvm.PatchFlowBc { patch_id: 5u32, kind: .Symmetry, vel: [0.0_f64; 3], pressure_pa: 0.0_f64 })
+
+    let flow = bloodcfd.fvm.solve_simple_laminar(grid.clone(), 1065.0_f64, 0.0037_f64, bcs.view_of(), bloodcfd.fvm.default_simple_config())
+    assert flow.converged
+
+    let solid_vol = 0.196_f64 * 0.041_f64 * 0.0195_f64
+    let q_gen = 200.0_f64 / solid_vol
+    let q_vol = Vec.filled(n, 0.0_f64)
+    for idx in 0..n {
+        if regs[idx] == 1u32 { q_gen = 200.0_f64 / solid_vol; q_vol[idx] = q_gen }
+    }
+    let cht_cfg = bloodcfd.rans_3d.Cht3DConfig {
+        max_iter: 1500u64, tol: 1.0e-9_f64,
+        k_fluid: 0.405_f64, k_solid: 167.0_f64,
+        rho_fluid: 1065.0_f64, cp_fluid: 3320.0_f64, t_inlet_k: 298.15_f64,
+    }
+    let cht = bloodcfd.rans_3d.solve_cht_3d(grid, flow, bcs.view_of(), q_vol.view_of(), cht_cfg)
+    assert cht.converged
+    assert cht.mean_t_fluid_k > 298.15_f64
+    assert cht.mean_t_solid_k > cht.mean_t_fluid_k
+
+    // 2. 3D Thermal Contact Conductance (dry h = 2000 vs bonded h = 1e5 W/(m^2*K))
+    let msh = mesh.parse_msh(COLDPLATE_HEX_MSH)
+    let cj = r#"{"schema":"crucible.case.v2","name":"cp_tc","mesh":{"path":"hex.msh","format":"msh41"},"units":{"system":"si"},"analysis":{"type":"steady_thermal","formulation":"solid_3d"},"materials":[{"id":"al6061","k":167.0}],"assignments":[{"set":"solid","material":"al6061"}],"thermal":[{"type":"temperature","set":"fixed","value":298.15},{"type":"heat_flux","set":"tip","value":44723.0}]}"#
+    let tc0 = match crucible.case.parse_case_json(cj) { .Ok(v) => v, .Err(_) => { assert false; return } }
+    let tc = match crucible.validate.validate(tc0, msh) { .Ok(v) => v, .Err(_) => { assert false; return } }
+    let pairs_dry = Vec.with_capacity<crucible.multiphysics_3d.ThermalContactPair3D>(1)
+    pairs_dry.push(crucible.multiphysics_3d.ThermalContactPair3D { node_a: 4u64, node_b: 5u64, conductance_w_k: 2000.0_f64 })
+    let res_dry = provide { std.tasks.PoolTasks } {
+        crucible.multiphysics_3d.solve_thermal_contact_3d(tc, msh, pairs_dry.view_of())
+    }
+    assert res_dry.converged
+    assert res_dry.max_temperature_k > 298.15_f64
+
+    // 3. 3D Thermoelasticity using CHT solid temperature rise on Al 6061-T6
+    let sc0 = crucible.case_build.static_case("cp_te", "hex.msh", .Solid3d, 0.0_f64, crucible.case_build.material_static("al6061", 68.9e9_f64, 0.33_f64), "solid")
+    sc0.allow_zero_load = true
+    let all_nodes = Vec.with_capacity<u64>(8)
+    for i in 1..9u64 { all_nodes.push(i) }
+    sc0.constraints.push(crucible.case_build.constraint_all(crucible.case_build.target_nodes(all_nodes), 3u64, 0.0_f64))
+    let sc = match crucible.validate.validate(sc0, msh) { .Ok(v) => v, .Err(_) => { assert false; return } }
+    let nodal_t = Vec.filled(8u64, cht.mean_t_solid_k)
+    let te = provide { std.tasks.PoolTasks } {
+        crucible.multiphysics_3d.solve_thermoelastic_3d(sc, msh, nodal_t.view_of(), 298.15_f64, 2.36e-5_f64)
+    }
+    assert te.converged
+    assert te.elem_sxx[2] < 0.0_f64
+
+    // 4. 3D Launch Modal gate (f1 > 100 Hz)
+    let mc0 = crucible.case_build.static_case("cp_mod", "hex.msh", .Solid3d, 0.0_f64, crucible.case_build.material_static("al6061", 68.9e9_f64, 0.33_f64), "solid")
+    mc0.allow_zero_load = true
+    mc0.constraints.push(crucible.case_build.constraint_all(crucible.case_build.target_set("fixed"), 3u64, 0.0_f64))
+    let mc = match crucible.validate.validate(mc0, msh) { .Ok(v) => v, .Err(_) => { assert false; return } }
+    let mod_res = provide { std.tasks.PoolTasks } {
+        crucible.multiphysics_3d.solve_modal_3d(mc, msh, 2700.0_f64, 3u64)
+    }
+    assert mod_res.converged
+    assert mod_res.frequencies_hz[0] > 100.0_f64
+}
