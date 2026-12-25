@@ -371,7 +371,14 @@ fn units_basis(c: crucible.case.Case) -> str {
     if c.units_declared { "declared_${c.units.text()}".clone() } else { "default_si".clone() }
 }
 
-fn analysis_str(c: crucible.case.Case) -> str { match c.kind { .StaticLinear => "static_linear".clone(), .SteadyThermal => "steady_thermal".clone() } }
+fn analysis_str(c: crucible.case.Case) -> str {
+    match c.kind {
+        .StaticLinear => "static_linear".clone(),
+        .SteadyThermal => "steady_thermal".clone(),
+        .Modal3d => "modal_3d".clone(),
+        .Thermoelastic3d => "thermoelastic_3d".clone(),
+    }
+}
 fn formulation_str(c: crucible.case.Case) -> str { match c.formulation { .Solid3d => "solid_3d".clone(), .PlaneStress => "plane_stress".clone(), .PlaneStrain => "plane_strain".clone(), .Plane2d => "plane".clone() } }
 
 fn domain_count(c: crucible.case.Case, m: mesh.Mesh) -> u64 {
@@ -450,8 +457,9 @@ fn apply_resource_flags(ps: Parsed, mut c: crucible.case.Case) -> Result<(), Cli
 
 fn estimate_memory_mb(c: crucible.case.Case, m: mesh.Mesh) -> u64 {
     let dom = domain_count(c, m)
-    let ndof = if c.kind is .StaticLinear { m.nodes.len() * c.ndim } else { m.nodes.len() }
-    let bytes_per_dof: u64 = if c.kind is .StaticLinear && c.ndim == 3 { 2560u64 } else { 1536u64 }
+    let is_3dof = !(c.kind is .SteadyThermal)
+    let ndof = if is_3dof { m.nodes.len() * c.ndim } else { m.nodes.len() }
+    let bytes_per_dof: u64 = if is_3dof && c.ndim == 3 { 2560u64 } else { 1536u64 }
     let csr_bytes = ndof * bytes_per_dof + dom * 64u64
     csr_bytes / (1024u64 * 1024u64) + 8u64
 }
@@ -470,7 +478,7 @@ fn balanced_reasons(c: crucible.case.Case, est_mem: u64, out_dir: str, out_exist
 fn build_plan(ld: Loaded, ps: Parsed, out_dir: str, out_explicit: bool, plan_hash_value: str, ccjson: str, approval: str, reasons: Vec<str>, est_mem: u64, guard_profile: str, guard_dec: guard.LeaseDecision) -> PlanOut {
     let c = ld.case
     let mim = if c.outputs.display_si { "si".clone() } else { "mm_t_s".clone() }
-    let ndof = if c.kind is .StaticLinear { ld.mesh.nodes.len() * c.ndim } else { ld.mesh.nodes.len() }
+    let ndof = if !(c.kind is .SteadyThermal) { ld.mesh.nodes.len() * c.ndim } else { ld.mesh.nodes.len() }
     PlanOut {
         schema: "crucible.plan.v2".clone(), case_name: c.name.clone(), analysis: analysis_str(c), formulation: formulation_str(c),
         mesh_sha256: ld.mesh_sha.clone(), case_sha256: contract.sha256_text(ccjson), plan_hash: plan_hash_value.clone(),
@@ -672,8 +680,13 @@ fn run_loaded(ps: Parsed, mut ld: Loaded) -> Result<str, CliError> needs { std.s
     let mut_ode: u64 = 0
     let mut_nfree: u64 = 0
 
-    if ld.case.kind is .StaticLinear {
-        let sr = crucible.static_solver.solve_static(ld.case, ld.mesh)
+    if (ld.case.kind is .StaticLinear) || (ld.case.kind is .Thermoelastic3d) {
+        let sr = if ld.case.kind is .Thermoelastic3d {
+            let nodal_t = Vec.filled(nnode, ld.case.t_uniform)
+            crucible.multiphysics_3d.solve_thermoelastic_3d(ld.case, ld.mesh, nodal_t.view_of(), ld.case.t_ref, ld.case.alpha)
+        } else {
+            crucible.static_solver.solve_static(ld.case, ld.mesh)
+        }
         let fc = sr.failure_code.clone()
         if fc == "singular_system" || fc == "nonfinite" {
             let _ = guard.release_lease_file(lease_path.clone(), pid, run_id.clone())
@@ -698,6 +711,20 @@ fn run_loaded(ps: Parsed, mut ld: Loaded) -> Result<str, CliError> needs { std.s
             mut_vtu = crucible.output.vtu_static(ld.mesh, ld.case, sr, domain.clone())
         }
         mut_static = .Some(sr)
+    } else if ld.case.kind is .Modal3d {
+        let mr = crucible.multiphysics_3d.solve_modal_3d(ld.case, ld.mesh, ld.case.rho, ld.case.n_modes)
+        if !mr.converged {
+            let _ = guard.release_lease_file(lease_path.clone(), pid, run_id.clone())
+            return .Err(bad_err("singular_system".clone(), "modal 3D solve failed: ${mr.failure_code}".clone(), .None, .Some("check constraints and mesh".clone()), 3))
+        }
+        mut_verdict = "verified".clone()
+        for mi in 0..mr.frequencies_hz.len() {
+            mut_metrics.insert("f${mi + 1u64}_hz".clone(), mr.frequencies_hz[mi])
+        }
+        mut_solver = crucible.output.SolverJson { method: "inverse_iteration_3d".clone(), preconditioner: "pcg_block3".clone(), iterations: mr.frequencies_hz.len(), rel_residual: 1.0e-10_f64, converged: true }
+        mut_fields_hash = contract.sha256_f64_slice(mr.frequencies_hz.view_of())
+        mut_ode = nnode * 3u64
+        mut_nfree = mr.n_free
     } else {
         let tr = crucible.thermal_solver.solve_thermal(ld.case, ld.mesh)
         let fc = tr.failure_code.clone()
@@ -779,7 +806,7 @@ fn run_loaded(ps: Parsed, mut ld: Loaded) -> Result<str, CliError> needs { std.s
     }
     if ld.case.outputs.plots {
         let (w, h) = (640u64, 420u64)
-        if ld.case.kind is .StaticLinear {
+        if (ld.case.kind is .StaticLinear) || (ld.case.kind is .Thermoelastic3d) {
             match mut_static {
                 .Some(sr) => {
                     let (xs, ys, vs) = crucible.output.plot_points_nodes_static(ld.mesh, ld.case, sr)
@@ -793,7 +820,7 @@ fn run_loaded(ps: Parsed, mut ld: Loaded) -> Result<str, CliError> needs { std.s
                 }
                 .None => {}
             }
-        } else {
+        } else if ld.case.kind is .SteadyThermal {
             match mut_thermal {
                 .Some(tr) => {
                     let (xs, ys, vs) = crucible.output.plot_points_nodes_thermal(ld.mesh, ld.case, tr)

@@ -9,7 +9,7 @@ pub fn default_limit_for(check: str) -> f64 {
 }
 
 pub fn check_overridable(analysis: crucible.case.AnalysisKind, check: str) -> bool {
-    let id = if analysis is .StaticLinear { "static_linear" } else { "steady_thermal" }
+    let id = if analysis is .SteadyThermal { "steady_thermal" } else { "static_linear" }
     crucible.registry.overridable(id.clone(), check)
 }
 
@@ -257,6 +257,8 @@ pub fn validate(move c: crucible.case.Case, m: mesh.Mesh) -> Result<crucible.cas
                 return .Err(err("validation_error", "static case has no applied load or nonzero prescribed displacement", "loads", "add a load, set allow_zero_load true, or prescribe a nonzero displacement"))
             }
         }
+    } else if (c.kind is .Modal3d) || (c.kind is .Thermoelastic3d) {
+        // Modal and thermoelastic 3D analyses are driven by mass/inertia or thermal strain
     } else {
         if !mut_drive {
             return .Err(err("validation_error", "thermal case needs at least one temperature, heat_flux or heat_generation driving input", "thermal", "add a temperature, boundary heat flux or volumetric heat generation"))

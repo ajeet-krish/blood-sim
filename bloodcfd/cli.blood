@@ -251,6 +251,53 @@ fn handle_run(ps: Parsed) -> Result<str, CliError> needs { std.sys.Fs, std.sys.P
             backend: res.backend, nx, ny, nz, steps: res.steps_completed,
             metric_name: "total_mass".clone(), metric_value: res.total_mass, checkpoint_hash: res.checkpoint_hash,
         }
+    } else if mode == "cht_3d" {
+        let n_cells = nx * ny * nz
+        let regs = Vec.with_capacity<u32>(n_cells)
+        for _k in 0..nz {
+            for j in 0..ny {
+                for _i in 0..nx { regs.push(if j < ny / 2u64 { 0u32 } else { 1u32 }) }
+            }
+        }
+        let grid = bloodcfd.fvm.build_cartesian_fvm(nx, ny, nz, 0.196_f64, 0.082_f64, 0.0195_f64, regs.view_of())
+        let bcs = Vec.new<bloodcfd.fvm.PatchFlowBc>()
+        bcs.push(bloodcfd.fvm.PatchFlowBc { patch_id: 0u32, kind: .VelocityInlet, vel: [1.33_f64, 0.0_f64, 0.0_f64], pressure_pa: 0.0_f64 })
+        bcs.push(bloodcfd.fvm.PatchFlowBc { patch_id: 1u32, kind: .PressureOutlet, vel: [0.0_f64; 3], pressure_pa: 0.0_f64 })
+        bcs.push(bloodcfd.fvm.PatchFlowBc { patch_id: 2u32, kind: .NoSlipWall, vel: [0.0_f64; 3], pressure_pa: 0.0_f64 })
+        bcs.push(bloodcfd.fvm.PatchFlowBc { patch_id: 3u32, kind: .NoSlipWall, vel: [0.0_f64; 3], pressure_pa: 0.0_f64 })
+        bcs.push(bloodcfd.fvm.PatchFlowBc { patch_id: 4u32, kind: .Symmetry, vel: [0.0_f64; 3], pressure_pa: 0.0_f64 })
+        bcs.push(bloodcfd.fvm.PatchFlowBc { patch_id: 5u32, kind: .Symmetry, vel: [0.0_f64; 3], pressure_pa: 0.0_f64 })
+        let flow = bloodcfd.fvm.solve_simple_laminar(grid.clone(), 1065.0_f64, 0.0037_f64, bcs.view_of(), bloodcfd.fvm.default_simple_config())
+        let q_vol = Vec.filled(n_cells, 0.0_f64)
+        for idx in 0..n_cells { if regs[idx] == 1u32 { q_vol[idx] = 1.0e6_f64 } }
+        let cht_cfg = bloodcfd.rans_3d.Cht3DConfig { max_iter: 1200u64, tol: 1.0e-9_f64, k_fluid: 0.405_f64, k_solid: 167.0_f64, rho_fluid: 1065.0_f64, cp_fluid: 3320.0_f64, t_inlet_k: 298.15_f64 }
+        let cht = bloodcfd.rans_3d.solve_cht_3d(grid, flow, bcs.view_of(), q_vol.view_of(), cht_cfg)
+        RunOut {
+            schema: "bloodcfd.result.v2".clone(), mode: mode.clone(),
+            verdict: if cht.converged { "verified".clone() } else { "failed".clone() },
+            backend: "pure_blood_cht_3d".clone(), nx, ny, nz, steps: 1u64,
+            metric_name: "max_temp_k".clone(), metric_value: cht.max_t_k, checkpoint_hash: contract.sha256_f64_slice(cht.temp_k.view_of()),
+        }
+    } else if mode == "compressible_3d" {
+        let gas = bloodcfd.compressible.air_ideal()
+        let n_cells = nx * ny * nz
+        let init = Vec.with_capacity<bloodcfd.rans_3d.Cons3D>(n_cells)
+        for _k in 0..nz {
+            for _j in 0..ny {
+                for i in 0..nx {
+                    let p = if i < nx / 2u64 { 1.0e5_f64 } else { 0.1e5_f64 }
+                    let rho = if i < nx / 2u64 { 1.0_f64 } else { 0.125_f64 }
+                    init.push(bloodcfd.rans_3d.Cons3D { rho, rhou: 0.0_f64, rhov: 0.0_f64, rhow: 0.0_f64, e: p / (gas.gamma - 1.0_f64) })
+                }
+            }
+        }
+        let eu = bloodcfd.rans_3d.solve_compressible_3d(nx, ny, nz, 0.01_f64, 0.01_f64, 0.01_f64, init.view_of(), gas, 0.4_f64, steps)
+        RunOut {
+            schema: "bloodcfd.result.v2".clone(), mode: mode.clone(),
+            verdict: if eu.converged { "verified".clone() } else { "failed".clone() },
+            backend: "pure_blood_hllc_3d".clone(), nx, ny, nz, steps: eu.steps,
+            metric_name: "max_mach".clone(), metric_value: eu.max_mach, checkpoint_hash: contract.sha256_text("${eu.max_mach}:${eu.min_rho}"),
+        }
     } else {
         let regs = Vec.filled(nx * ny * nz, 0u32)
         let grid = bloodcfd.fvm.build_cartesian_fvm(nx, ny, nz, 0.04_f64, 0.04_f64, 0.04_f64, regs.view_of())

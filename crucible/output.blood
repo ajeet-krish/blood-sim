@@ -230,7 +230,14 @@ pub struct CanonCase {
     pub solver_policy: str
 }
 
-fn analysis_name(k: crucible.case.AnalysisKind) -> str { match k { .StaticLinear => "static_linear", .SteadyThermal => "steady_thermal" } }
+fn analysis_name(k: crucible.case.AnalysisKind) -> str {
+    match k {
+        .StaticLinear => "static_linear",
+        .SteadyThermal => "steady_thermal",
+        .Modal3d => "modal_3d",
+        .Thermoelastic3d => "thermoelastic_3d",
+    }
+}
 fn formulation_name(f: crucible.case.Formulation) -> str { match f { .Solid3d => "solid_3d", .PlaneStress => "plane_stress", .PlaneStrain => "plane_strain", .Plane2d => "plane" } }
 
 pub fn canonical_case_json(c: crucible.case.Case, mesh_sha: str) -> str {
