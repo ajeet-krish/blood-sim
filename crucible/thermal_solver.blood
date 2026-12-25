@@ -64,14 +64,29 @@ fn zero_result(m: mesh.Mesh, code: str, msg: str) -> ThermalResult {
     }
 }
 
-fn add_entry(mut triplets: Vec<linalg.Triplet>, mut rhs: Vec<f64>, dof_map: Vec<i64>, presc_val: Vec<f64>, ga: u64, gb: u64, val: f64) {
+fn add_entry_csr(mut amat: linalg.Csr, mut rhs: Vec<f64>, dof_map: Vec<i64>, presc_val: Vec<f64>, ga: u64, gb: u64, val: f64) {
     let ra = dof_map[ga]
     let rb = dof_map[gb]
     if ra >= 0 {
         if rb >= 0 {
-            triplets.push(linalg.Triplet { row: ra.to_u64(), col: rb.to_u64(), val })
+            linalg.csr_add(mut amat, ra.to_u64(), rb.to_u64(), val)
         } else {
             rhs[ra.to_u64()] -= val * presc_val[gb]
+        }
+    }
+}
+
+fn add_nodes_to_adj(mut adj: Vec<Vec<u64>>, dof_map: Vec<i64>, nodes: [u64], count: u64) {
+    for a in 0..count {
+        let ra = dof_map[nodes[a]]
+        if ra >= 0 {
+            let rrow = ra.to_u64()
+            for b in 0..count {
+                let rb = dof_map[nodes[b]]
+                if rb >= 0 {
+                    adj[rrow].push(rb.to_u64())
+                }
+            }
         }
     }
 }
@@ -105,7 +120,7 @@ fn add_scalar_boundary_load(m: mesh.Mesh, el: mesh.Element, coef: f64, thickness
     total
 }
 
-fn add_convection_matrix(m: mesh.Mesh, el: mesh.Element, h: f64, thickness: f64, ndim: u64, dof_map: Vec<i64>, presc_val: Vec<f64>, mut trip: Vec<linalg.Triplet>, mut rhs: Vec<f64>) {
+fn add_convection_matrix(m: mesh.Mesh, el: mesh.Element, h: f64, thickness: f64, ndim: u64, dof_map: Vec<i64>, presc_val: Vec<f64>, mut amat: linalg.Csr, mut rhs: Vec<f64>) {
     if ndim == 3 {
         let code = crucible.common.face_kind_code(el.kind)
         let fnn = el.nn.to_u64()
@@ -116,7 +131,7 @@ fn add_convection_matrix(m: mesh.Mesh, el: mesh.Element, h: f64, thickness: f64,
             let wt = ws[g] * fe.dA * h
             for a in 0..fnn {
                 for b in 0..fnn {
-                    add_entry(mut trip, mut rhs, dof_map, presc_val, el.nodes[a], el.nodes[b], wt * fe.n[a] * fe.n[b])
+                    add_entry_csr(mut amat, mut rhs, dof_map, presc_val, el.nodes[a], el.nodes[b], wt * fe.n[a] * fe.n[b])
                 }
             }
         }
@@ -130,14 +145,14 @@ fn add_convection_matrix(m: mesh.Mesh, el: mesh.Element, h: f64, thickness: f64,
             let wt = ws[g] * ee.ds * thickness * h
             for a in 0..enn {
                 for b in 0..enn {
-                    add_entry(mut trip, mut rhs, dof_map, presc_val, el.nodes[a], el.nodes[b], wt * ee.n[a] * ee.n[b])
+                    add_entry_csr(mut amat, mut rhs, dof_map, presc_val, el.nodes[a], el.nodes[b], wt * ee.n[a] * ee.n[b])
                 }
             }
         }
     }
 }
 
-fn add_radiation_system(m: mesh.Mesh, c: crucible.case.Case, tprev: Vec<f64>, dof_map: Vec<i64>, presc_val: Vec<f64>, mut trip: Vec<linalg.Triplet>, mut rhs: Vec<f64>) {
+fn add_radiation_system(m: mesh.Mesh, c: crucible.case.Case, tprev: Vec<f64>, dof_map: Vec<i64>, presc_val: Vec<f64>, mut amat: linalg.Csr, mut rhs: Vec<f64>) {
     for bi in 0..c.thermal.len() {
         let bc = c.thermal[bi]
         if bc.kind is .Radiation {
@@ -160,7 +175,7 @@ fn add_radiation_system(m: mesh.Mesh, c: crucible.case.Case, tprev: Vec<f64>, do
                             let na = fe.n[a]
                             let ga = el.nodes[a]
                             for b in 0..fnn {
-                                add_entry(mut trip, mut rhs, dof_map, presc_val, ga, el.nodes[b], wt * na * fe.n[b])
+                                add_entry_csr(mut amat, mut rhs, dof_map, presc_val, ga, el.nodes[b], wt * na * fe.n[b])
                             }
                             if dof_map[ga] >= 0 { rhs[dof_map[ga].to_u64()] += wt * ts2 * na }
                         }
@@ -182,7 +197,7 @@ fn add_radiation_system(m: mesh.Mesh, c: crucible.case.Case, tprev: Vec<f64>, do
                             let na = ee.n[a]
                             let ga = el.nodes[a]
                             for b in 0..enn {
-                                add_entry(mut trip, mut rhs, dof_map, presc_val, ga, el.nodes[b], wt * na * ee.n[b])
+                                add_entry_csr(mut amat, mut rhs, dof_map, presc_val, ga, el.nodes[b], wt * na * ee.n[b])
                             }
                             if dof_map[ga] >= 0 { rhs[dof_map[ga].to_u64()] += wt * ts2 * na }
                         }
@@ -279,7 +294,7 @@ fn add_rad_residual(m: mesh.Mesh, c: crucible.case.Case, T: Vec<f64>, mut resid:
     rad_in
 }
 
-pub fn solve_thermal(c: crucible.case.Case, m: mesh.Mesh) -> ThermalResult {
+pub fn solve_thermal(c: crucible.case.Case, m: mesh.Mesh) -> ThermalResult needs { std.tasks.Tasks } {
     let lf = 1.0_f64
     let ndim = c.ndim
     let nnode = m.nodes.len()
@@ -379,14 +394,23 @@ pub fn solve_thermal(c: crucible.case.Case, m: mesh.Mesh) -> ThermalResult {
     for g in 0..nnode {
         if dof_map[g] >= 0 { rhs[dof_map[g].to_u64()] = f_base[g] }
     }
-    // base conductivity assembly
-    let cap: u64 = 0
+    // Pass 1: build CSR sparsity pattern directly without intermediate Triplet array
+    let adj = Vec.with_capacity<Vec<u64>>(n_free)
+    for _ in 0..n_free { adj.push(Vec.new<u64>()) }
     for di in 0..domain.len() {
         let el = m.elements[domain[di]]
-        let nn = el.nn.to_u64()
-        cap += nn * nn
+        add_nodes_to_adj(mut adj, dof_map, el.nodes, el.nn.to_u64())
     }
-    let triplets = Vec.with_capacity<linalg.Triplet>(cap)
+    for bi in 0..c.thermal.len() {
+        let bc = c.thermal[bi]
+        if bc.kind is .Convection || bc.kind is .Radiation {
+            for ei in 0..bc.elems.len() {
+                let el = m.elements[bc.elems[ei]]
+                add_nodes_to_adj(mut adj, dof_map, el.nodes, el.nn.to_u64())
+            }
+        }
+    }
+    let amat = linalg.build_csr_from_rows(n_free, n_free, mut adj)
     let min_detj = 1.0e30_f64
     for di in 0..domain.len() {
         let e = domain[di]
@@ -402,7 +426,7 @@ pub fn solve_thermal(c: crucible.case.Case, m: mesh.Mesh) -> ThermalResult {
             if det < min_detj { min_detj = det }
             for a in 0..nn {
                 for b in 0..nn {
-                    add_entry(mut triplets, mut rhs, dof_map, presc_val, el.nodes[a], el.nodes[b], ke[a * nn + b])
+                    add_entry_csr(mut amat, mut rhs, dof_map, presc_val, el.nodes[a], el.nodes[b], ke[a * nn + b])
                 }
             }
         } else {
@@ -415,7 +439,7 @@ pub fn solve_thermal(c: crucible.case.Case, m: mesh.Mesh) -> ThermalResult {
             if det < min_detj { min_detj = det }
             for a in 0..nn {
                 for b in 0..nn {
-                    add_entry(mut triplets, mut rhs, dof_map, presc_val, el.nodes[a], el.nodes[b], ke[a * nn + b])
+                    add_entry_csr(mut amat, mut rhs, dof_map, presc_val, el.nodes[a], el.nodes[b], ke[a * nn + b])
                 }
             }
         }
@@ -426,7 +450,7 @@ pub fn solve_thermal(c: crucible.case.Case, m: mesh.Mesh) -> ThermalResult {
         if bc.kind is .Convection {
             for ei in 0..bc.elems.len() {
                 let el = m.elements[bc.elems[ei]]
-                add_convection_matrix(m, el, bc.h, c.thickness, ndim, dof_map, presc_val, mut triplets, mut rhs)
+                add_convection_matrix(m, el, bc.h, c.thickness, ndim, dof_map, presc_val, mut amat, mut rhs)
             }
         }
     }
@@ -445,7 +469,6 @@ pub fn solve_thermal(c: crucible.case.Case, m: mesh.Mesh) -> ThermalResult {
     let mut_fail_msg = "".clone()
 
     if !mut_has_rad {
-        let amat = linalg.build_csr(n_free, mut triplets.clone())
         let x = Vec.filled(n_free, 0.0_f64)
         let solved = solve_reduced(amat, rhs, n_free, mut x, mut method, mut precond, mut iterations, mut final_linear_rel)
         if solved.len() > 0 { mut_fail_code = solved.clone(); mut_fail_msg = "linear thermal solve failed".clone() }
@@ -458,16 +481,15 @@ pub fn solve_thermal(c: crucible.case.Case, m: mesh.Mesh) -> ThermalResult {
         for g in 0..nnode { if presc_flag[g] { tprev[g] = presc_val[g] } }
         let done = false
         while rad_iters < 50 && !done {
-            let trip = triplets.clone()
+            let amat_iter = amat.clone()
             let rhsr = rhs.clone()
-            add_radiation_system(m, c, tprev, dof_map, presc_val, mut trip, mut rhsr)
-            let amat = linalg.build_csr(n_free, mut trip)
+            add_radiation_system(m, c, tprev, dof_map, presc_val, mut amat_iter, mut rhsr)
             let x = Vec.filled(n_free, 0.0_f64)
             let lr = 0.0_f64
             let itn: u64 = 0
             let mth = "".clone()
             let prc = "".clone()
-            let solved = solve_reduced(amat, rhsr, n_free, mut x, mut mth, mut prc, mut itn, mut lr)
+            let solved = solve_reduced(amat_iter, rhsr, n_free, mut x, mut mth, mut prc, mut itn, mut lr)
             if solved.len() > 0 {
                 mut_fail_code = solved.clone(); mut_fail_msg = "linear solve inside radiation iteration failed".clone()
                 break
@@ -641,7 +663,7 @@ pub fn solve_thermal(c: crucible.case.Case, m: mesh.Mesh) -> ThermalResult {
     }
 }
 
-fn solve_reduced(amat: linalg.Csr, rhs: Vec<f64>, n_free: u64, mut x: Vec<f64>, mut method: str, mut precond: str, mut iterations: u64, mut lin_rel: f64) -> str {
+fn solve_reduced(amat: linalg.Csr, rhs: Vec<f64>, n_free: u64, mut x: Vec<f64>, mut method: str, mut precond: str, mut iterations: u64, mut lin_rel: f64) -> str needs { std.tasks.Tasks } {
     if n_free == 0 { return "".clone() }
     if n_free <= 4000 {
         let sd = linalg.solve_sparse_ldlt(amat, rhs.view_of())
@@ -670,7 +692,7 @@ fn solve_reduced(amat: linalg.Csr, rhs: Vec<f64>, n_free: u64, mut x: Vec<f64>, 
         return "singular_system".clone()
     } else {
         let opts = linalg.SolveOptions { max_iter: 4000, tol: 1.0e-10_f64, precond: .Ic0 }
-        let out0 = linalg.solve_pcg(amat, rhs.view_of(), opts)
+        let out0 = linalg.solve_pcg_par_block(amat, rhs.view_of(), opts, 1u64)
         if out0.converged && !out0.singular && !out0.nonfinite {
             method = out0.method.clone()
             precond = "ic0".clone()
@@ -680,7 +702,7 @@ fn solve_reduced(amat: linalg.Csr, rhs: Vec<f64>, n_free: u64, mut x: Vec<f64>, 
             return "".clone()
         }
         let opts_amg = linalg.SolveOptions { max_iter: 4000, tol: 1.0e-10_f64, precond: .Amg }
-        let out_amg = linalg.solve_pcg(amat, rhs.view_of(), opts_amg)
+        let out_amg = linalg.solve_pcg_par_block(amat, rhs.view_of(), opts_amg, 1u64)
         if out_amg.converged && !out_amg.singular && !out_amg.nonfinite {
             method = out_amg.method.clone()
             precond = "amg".clone()
@@ -690,7 +712,7 @@ fn solve_reduced(amat: linalg.Csr, rhs: Vec<f64>, n_free: u64, mut x: Vec<f64>, 
             return "".clone()
         }
         let opts2 = linalg.SolveOptions { max_iter: 8000, tol: 1.0e-10_f64, precond: .Jacobi }
-        let out = linalg.solve_pcg(amat, rhs.view_of(), opts2)
+        let out = linalg.solve_pcg_par_block(amat, rhs.view_of(), opts2, 1u64)
         method = out.method.clone()
         precond = "jacobi".clone()
         iterations = out.iterations

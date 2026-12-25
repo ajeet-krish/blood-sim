@@ -65,6 +65,7 @@ Built-in `vv` benchmarks (current scope, not the full contract list):
 - Result: `verdict: verified`, acceptance pass, 10/10 mandatory checks pass.
 - Wall time: 15.52 s real (15.07 s user, 0.31 s sys), Linux/macOS max RSS 1,712,783,360 bytes (1.71 GB).
 - Solver: PCG IC(0), 567 iterations, relative residual 2.16e-10.
+- Wave 4B update (direct-to-CSR assembly, `solve_pcg_par_block`, `laptop_safe` guardrails capping at 3 threads): 8.67 s real (18.12 s user, 0.30 s sys), max RSS 777,011,200 bytes (741.0 MB, 3.60 KB/DOF), peak memory footprint 519,537,672 bytes (495.5 MB, 2.41 KB/DOF), 567 iterations, relative residual 2.1166e-10, `verdict: verified`, identical `fields_hash`.
 - max_displacement_m = 5.3722945e-5 m. Euler-Bernoulli tip value is 5.12e-5 m; adding about 2.5e-6 m shear deflection gives 5.37e-5 m, matching the solve.
 - max_von_mises_pa = 3.4475e7 (beam theory root bending stress 24 MPa; peak includes boundary constraint and load introduction effects), min_von_mises_pa = 1.3764e5.
 - All ten mandatory checks pass; reaction balance and equilibrium are below 1e-9 relative.

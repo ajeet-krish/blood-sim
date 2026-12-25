@@ -72,6 +72,44 @@ pub fn build_csr(n: u64, mut triplets: Vec<Triplet>) -> Csr {
     Csr { nrows: n, ncols: n, row_ptr, col_idx: merged_cols, vals: merged_vals }
 }
 
+pub fn build_csr_from_rows(nrows: u64, ncols: u64, mut adj: Vec<Vec<u64>>) -> Csr {
+    let row_ptr = Vec.filled(nrows + 1u64, 0u64)
+    let col_idx = Vec.with_capacity<u64>(nrows * 16u64)
+    for i in 0..nrows {
+        let row_vec = adj[i].clone()
+        row_vec.sort_by { (a: u64, b: u64) -> std.Ordering =>
+            if a < b { .Less } else if a > b { .Greater } else { .Equal }
+        }
+        let prev_len = col_idx.len()
+        for r in 0..row_vec.len() {
+            let v = row_vec[r]
+            if col_idx.len() == prev_len || col_idx[col_idx.len() - 1u64] != v {
+                col_idx.push(v)
+            }
+        }
+        row_ptr[i + 1u64] = col_idx.len()
+    }
+    let vals = Vec.filled(col_idx.len(), 0.0_f64)
+    Csr { nrows, ncols, row_ptr, col_idx, vals }
+}
+
+pub fn csr_add(mut a: Csr, row: u64, col: u64, val: f64) {
+    let lo = a.row_ptr[row]
+    let hi = a.row_ptr[row + 1u64]
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let c = a.col_idx[mid]
+        if c == col {
+            a.vals[mid] += val
+            return
+        } else if c < col {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+}
+
 pub fn Csr.diag(a: Csr) -> Vec<f64> {
     let d = Vec.filled(a.nrows, 0.0_f64)
     for i in 0..a.nrows {

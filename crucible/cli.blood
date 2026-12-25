@@ -55,7 +55,7 @@ fn fs_exists(path: str) -> bool needs { std.sys.Fs } {
     r
 }
 
-pub fn dispatch(args: Vec<str>) -> (str, u8) needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } {
+pub fn dispatch(args: Vec<str>) -> (str, u8) needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.tasks.Tasks } {
     let ps = parse_args(args)
     let res = route(ps)
     match res {
@@ -149,7 +149,7 @@ fn get_opt(ps: Parsed, name: str) -> Option<str> {
     ps.opts.lookup(name).clone()
 }
 
-fn route(ps: Parsed) -> Result<str, CliError> needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } {
+fn route(ps: Parsed) -> Result<str, CliError> needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.tasks.Tasks } {
     let verb = ps.verb
     if verb == "version" { return handle_version() }
     if verb == "capabilities" { return handle_capabilities(ps) }
@@ -581,13 +581,13 @@ fn default_out_dir(ld: Loaded, ph: str, out_opt: Option<str>) -> str {
     match out_opt { .Some(o) => o.clone(), .None => join_path(ld.case_dir.clone(), "runs/${ld.case.name}-${ph[0..12]}") }
 }
 
-fn handle_run(ps: Parsed) -> Result<str, CliError> needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } {
+fn handle_run(ps: Parsed) -> Result<str, CliError> needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.tasks.Tasks } {
     if ps.pos.len() < 1 { return .Err(bad_err("usage_error".clone(), "run requires a case path".clone(), .Some("usage".clone()), .Some("crucible run case.json [--approve hash]".clone()), 2)) }
     let ld = load_json_case(ps.pos[0].clone())?
     run_loaded(ps, mut ld)
 }
 
-fn run_loaded(ps: Parsed, mut ld: Loaded) -> Result<str, CliError> needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } {
+fn run_loaded(ps: Parsed, mut ld: Loaded) -> Result<str, CliError> needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.tasks.Tasks } {
     apply_resource_flags(ps, mut ld.case)?
     let no_vtu = has_flag(ps, "no-vtu")
     if no_vtu { ld.case.outputs.vtu = false }
@@ -958,7 +958,7 @@ struct BatchJobOut { pub case: str, pub exit_code: u8, pub out: str }
 @derive(std.Json)
 struct BatchOut { pub schema: str, pub jobs: Vec<BatchJobOut>, pub passed: u64, pub failed: u64 }
 
-fn handle_batch(ps: Parsed) -> Result<str, CliError> needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } {
+fn handle_batch(ps: Parsed) -> Result<str, CliError> needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.tasks.Tasks } {
     if ps.pos.len() < 1 { return .Err(bad_err("usage_error".clone(), "batch requires a manifest path".clone(), .Some("usage".clone()), .Some("crucible batch manifest.json".clone()), 2)) }
     let mpath = ps.pos[0].clone()
     let raw = fs_read_text(mpath.clone())?
@@ -996,7 +996,7 @@ struct SweepRow { pub case: str, pub verdict: str, pub metrics: Map<str, f64> }
 @derive(std.Json)
 struct SweepOut { pub schema: str, pub rows: Vec<SweepRow>, pub passed: u64, pub failed: u64, pub note: str }
 
-fn handle_sweep(ps: Parsed) -> Result<str, CliError> needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } {
+fn handle_sweep(ps: Parsed) -> Result<str, CliError> needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.tasks.Tasks } {
     if ps.pos.len() < 1 { return .Err(bad_err("usage_error".clone(), "sweep requires a manifest path".clone(), .Some("usage".clone()), .Some("crucible sweep manifest.json [--compare]".clone()), 2)) }
     let mpath = ps.pos[0].clone()
     let raw = fs_read_text(mpath.clone())?
@@ -1176,13 +1176,13 @@ fn handle_case_new(ps: Parsed) -> Result<str, CliError> needs { std.sys.Fs } {
     let form = if solid { "Solid3d".clone() } else { "PlaneStress".clone() }
     let thick = if solid { "0.0_f64".clone() } else { "1.0_f64".clone() }
     let ndim = if solid { "3u64".clone() } else { "2u64".clone() }
-    let src = "namespace case_main\n\npub fn case() -> crucible.case.Case {\n    let c = crucible.case_build.static_case(\"${case_name}\", \"mesh.msh\", .${form}, ${thick}, crucible.case_build.material_static(\"mat\", 1.0_f64, 0.3_f64), \"${domain}\")\n    c.constraints.push(crucible.case_build.constraint_all(crucible.case_build.target_set(\"${fix_set}\"), ${ndim}, 0.0_f64))\n    c.loads.push(crucible.case_build.pressure(\"${load_set}\", 1.0_f64))\n    c.acceptance.push(crucible.case_build.acceptance_le(\"max_von_mises_pa\", 1.0e300_f64, \"scaffold placeholder criterion\"))\n    c\n}\n\npub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process } {\n    crucible.cli.case_main(case())\n}\n".clone()
+    let src = "namespace case_main\n\npub fn case() -> crucible.case.Case {\n    let c = crucible.case_build.static_case(\"${case_name}\", \"mesh.msh\", .${form}, ${thick}, crucible.case_build.material_static(\"mat\", 1.0_f64, 0.3_f64), \"${domain}\")\n    c.constraints.push(crucible.case_build.constraint_all(crucible.case_build.target_set(\"${fix_set}\"), ${ndim}, 0.0_f64))\n    c.loads.push(crucible.case_build.pressure(\"${load_set}\", 1.0_f64))\n    c.acceptance.push(crucible.case_build.acceptance_le(\"max_von_mises_pa\", 1.0e300_f64, \"scaffold placeholder criterion\"))\n    c\n}\n\npub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process } {\n    provide { std.tasks.PoolTasks } { crucible.cli.case_main(case()) }\n}\n".clone()
     fs_write_text(join_path(dir.clone(), "main.blood"), src)?
     .Ok("{\"schema\":\"crucible.case-new.v2\",\"dir\":\"${dir}\",\"mesh\":\"mesh.msh\",\"entry\":\"case_main.main\",\"formulation\":\"${form}\",\"note\":\"run from the case directory: blood run case_main.main with check, plan or run\"}".clone())
 }
 
 
-pub fn case_main(move c: crucible.case.Case) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process } {
+pub fn case_main(move c: crucible.case.Case) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.tasks.Tasks } {
     let args = std.os.args()
     let ps = parse_args(args)
     let res = case_main_inner(ps, c)
@@ -1195,7 +1195,7 @@ pub fn case_main(move c: crucible.case.Case) -> u8 needs { std.sys.Fs, std.sys.S
     code
 }
 
-fn case_main_inner(ps: Parsed, move c: crucible.case.Case) -> Result<str, CliError> needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } {
+fn case_main_inner(ps: Parsed, move c: crucible.case.Case) -> Result<str, CliError> needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.tasks.Tasks } {
     let mtext = fs_read_text(c.mesh_path.clone())?
     let m = mesh.parse_msh(mtext)
     let msha = contract.sha256_text(mtext)

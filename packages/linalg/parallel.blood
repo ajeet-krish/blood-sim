@@ -70,6 +70,10 @@ pub fn matvec_par(a: Csr, x: [f64], chunk_rows: u64) -> Vec<f64> needs { std.tas
 }
 
 pub fn solve_pcg_par(a: Csr, b: [f64], opts: SolveOptions) -> SolveOutcome needs { std.tasks.Tasks } {
+    solve_pcg_par_block(a, b, opts, 1u64)
+}
+
+pub fn solve_pcg_par_block(a: Csr, b: [f64], opts: SolveOptions, block_size: u64) -> SolveOutcome needs { std.tasks.Tasks } {
     let n = a.nrows
     let method = precond_name(opts.precond)
     if n == 0 || b.len() != n {
@@ -90,7 +94,7 @@ pub fn solve_pcg_par(a: Csr, b: [f64], opts: SolveOptions) -> SolveOutcome needs
         return SolveOutcome { x: Vec.filled(n, 0.0_f64), iterations: 0, rel_residual: 1.0, converged: false, singular: true, nonfinite: false, method }
     }
     let amg = match opts.precond {
-        .Amg => build_amg(a, 1u64),
+        .Amg => build_amg(a, block_size),
         _ => empty_amg(),
     }
     if opts.precond is .Amg && !amg.ok {

@@ -149,7 +149,7 @@ fn integrate_edge_2d(m: mesh.Mesh, el: mesh.Element, parent: u64, lf: f64, c: cr
     true
 }
 
-pub fn solve_static(c: crucible.case.Case, m: mesh.Mesh) -> StaticResult {
+pub fn solve_static(c: crucible.case.Case, m: mesh.Mesh) -> StaticResult needs { std.tasks.Tasks } {
     let ndim = c.ndim
     let lf = c.units.length_factor()
     let nnode = m.nodes.len()
@@ -236,17 +236,40 @@ pub fn solve_static(c: crucible.case.Case, m: mesh.Mesh) -> StaticResult {
     for g in 0..total {
         if dof_map[g] >= 0 { rhs[dof_map[g].to_u64()] = fext[g] }
     }
-    // capacity estimate
-    let mut_cap: u64 = 0
+    // Pass 1: build CSR sparsity pattern directly without intermediate Triplet array
+    let adj = Vec.with_capacity<Vec<u64>>(n_free)
+    for _ in 0..n_free { adj.push(Vec.new<u64>()) }
     for di in 0..domain.len() {
         let el = m.elements[domain[di]]
-        let nd = ndim * el.nn.to_u64()
-        mut_cap += nd * nd
+        let ndof = ndim * el.nn.to_u64()
+        let rdof: [i64; 30] = [-1i64; 30]
+        for a in 0..el.nn.to_u64() {
+            for d in 0..ndim {
+                rdof[a * ndim + d] = dof_map[el.nodes[a] * ndim + d]
+            }
+        }
+        for a in 0..ndof {
+            let ra = rdof[a]
+            if ra >= 0 {
+                let rrow = ra.to_u64()
+                for b in 0..ndof {
+                    let rb = rdof[b]
+                    if rb >= 0 {
+                        let col = rb.to_u64()
+                        let exists = false
+                        for k in 0..adj[rrow].len() {
+                            if adj[rrow][k] == col { exists = true; break }
+                        }
+                        if !exists { adj[rrow].push(col) }
+                    }
+                }
+            }
+        }
     }
-    let triplets = Vec.with_capacity<linalg.Triplet>(mut_cap)
+    let amat = linalg.build_csr_from_rows(n_free, n_free, mut adj)
     let ok_mesh = true
     let min_detj = 1.0e30_f64
-    // assembly
+    // Pass 2: assemble element stiffness directly into CSR
     for di in 0..domain.len() {
         let e = domain[di]
         let el = m.elements[e]
@@ -268,15 +291,16 @@ pub fn solve_static(c: crucible.case.Case, m: mesh.Mesh) -> StaticResult {
             for a in 0..ndof {
                 let ga = gdof[a]
                 let ra = dof_map[ga]
-                for b in 0..ndof {
-                    let val = ke[a * ndof + b]
-                    let gb = gdof[b]
-                    let rb = dof_map[gb]
-                    if ra >= 0 {
+                if ra >= 0 {
+                    let rrow = ra.to_u64()
+                    for b in 0..ndof {
+                        let val = ke[a * ndof + b]
+                        let gb = gdof[b]
+                        let rb = dof_map[gb]
                         if rb >= 0 {
-                            triplets.push(linalg.Triplet { row: ra.to_u64(), col: rb.to_u64(), val })
+                            linalg.csr_add(mut amat, rrow, rb.to_u64(), val)
                         } else {
-                            rhs[ra.to_u64()] -= val * presc_val[gb]
+                            rhs[rrow] -= val * presc_val[gb]
                         }
                     }
                 }
@@ -292,15 +316,16 @@ pub fn solve_static(c: crucible.case.Case, m: mesh.Mesh) -> StaticResult {
             for a in 0..ndof {
                 let ga = gdof[a]
                 let ra = dof_map[ga]
-                for b in 0..ndof {
-                    let val = ke[a * ndof + b]
-                    let gb = gdof[b]
-                    let rb = dof_map[gb]
-                    if ra >= 0 {
+                if ra >= 0 {
+                    let rrow = ra.to_u64()
+                    for b in 0..ndof {
+                        let val = ke[a * ndof + b]
+                        let gb = gdof[b]
+                        let rb = dof_map[gb]
                         if rb >= 0 {
-                            triplets.push(linalg.Triplet { row: ra.to_u64(), col: rb.to_u64(), val })
+                            linalg.csr_add(mut amat, rrow, rb.to_u64(), val)
                         } else {
-                            rhs[ra.to_u64()] -= val * presc_val[gb]
+                            rhs[rrow] -= val * presc_val[gb]
                         }
                     }
                 }
@@ -308,7 +333,6 @@ pub fn solve_static(c: crucible.case.Case, m: mesh.Mesh) -> StaticResult {
         }
     }
     let _ = ok_mesh
-    let amat = linalg.build_csr(n_free, mut triplets)
     let xred = Vec.filled(n_free, 0.0_f64)
     let method = "sparse_ldlt".clone()
     let precond = "none".clone()
@@ -338,7 +362,7 @@ pub fn solve_static(c: crucible.case.Case, m: mesh.Mesh) -> StaticResult {
             }
         } else {
             let opts = linalg.SolveOptions { max_iter: 4000, tol: 1.0e-10_f64, precond: .Ic0 }
-            let out0 = linalg.solve_pcg(amat, rhs.view_of(), opts)
+            let out0 = linalg.solve_pcg_par_block(amat, rhs.view_of(), opts, ndim)
             if out0.converged && !out0.singular && !out0.nonfinite {
                 method = out0.method.clone()
                 precond = "ic0".clone()
@@ -346,7 +370,7 @@ pub fn solve_static(c: crucible.case.Case, m: mesh.Mesh) -> StaticResult {
                 for i in 0..n_free { xred[i] = out0.x[i] }
             } else {
                 let opts_amg = linalg.SolveOptions { max_iter: 4000, tol: 1.0e-10_f64, precond: .Amg }
-                let out_amg = linalg.solve_pcg(amat, rhs.view_of(), opts_amg)
+                let out_amg = linalg.solve_pcg_par_block(amat, rhs.view_of(), opts_amg, ndim)
                 if out_amg.converged && !out_amg.singular && !out_amg.nonfinite {
                     method = out_amg.method.clone()
                     precond = "amg".clone()
@@ -354,7 +378,7 @@ pub fn solve_static(c: crucible.case.Case, m: mesh.Mesh) -> StaticResult {
                     for i in 0..n_free { xred[i] = out_amg.x[i] }
                 } else {
                     let opts2 = linalg.SolveOptions { max_iter: 8000, tol: 1.0e-10_f64, precond: .Jacobi }
-                    let out1 = linalg.solve_pcg(amat, rhs.view_of(), opts2)
+                    let out1 = linalg.solve_pcg_par_block(amat, rhs.view_of(), opts2, ndim)
                     method = out1.method.clone()
                     precond = "jacobi".clone()
                     iterations = out1.iterations

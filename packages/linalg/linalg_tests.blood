@@ -143,3 +143,72 @@ test "test_pcg_amg_and_parallel" {
     assert r_par.iterations == r_amg.iterations
     for i in 0..a.nrows { assert (r_par.x[i] - xt[i]).abs() < 1.0e-8_f64 }
 }
+
+test "test_direct_to_csr_and_3dof_block_amg" {
+    let ts = Vec.new<Triplet>()
+    let adj = Vec.with_capacity<Vec<u64>>(6)
+    for _ in 0..6u64 { adj.push(Vec.new<u64>()) }
+    // Build a 6-DOF (two 3-DOF nodes) SPD matrix via triplets and direct-to-CSR
+    for i in 0..6u64 {
+        adj[i].push(i)
+        ts.push(Triplet { row: i, col: i, val: 10.0_f64 })
+        if i + 1u64 < 6u64 {
+            adj[i].push(i + 1u64)
+            adj[i + 1u64].push(i)
+            ts.push(Triplet { row: i, col: i + 1u64, val: -1.5_f64 })
+            ts.push(Triplet { row: i + 1u64, col: i, val: -1.5_f64 })
+        }
+    }
+    let a_trip = build_csr(6u64, mut ts)
+    let a_dir = build_csr_from_rows(6u64, 6u64, mut adj)
+    for i in 0..6u64 {
+        csr_add(mut a_dir, i, i, 10.0_f64)
+        if i + 1u64 < 6u64 {
+            csr_add(mut a_dir, i, i + 1u64, -1.5_f64)
+            csr_add(mut a_dir, i + 1u64, i, -1.5_f64)
+        }
+    }
+    assert a_dir.row_ptr.len() == a_trip.row_ptr.len()
+    for i in 0..a_dir.row_ptr.len() { assert a_dir.row_ptr[i] == a_trip.row_ptr[i] }
+    assert a_dir.col_idx.len() == a_trip.col_idx.len()
+    for k in 0..a_dir.col_idx.len() {
+        assert a_dir.col_idx[k] == a_trip.col_idx[k]
+        assert (a_dir.vals[k] - a_trip.vals[k]).abs() == 0.0_f64
+    }
+
+    // Verify 3-DOF block AMG converges on a 300-DOF (100-node) 3D-like SPD system
+    let n3 = 300u64
+    let adj3 = Vec.with_capacity<Vec<u64>>(n3)
+    for _ in 0..n3 { adj3.push(Vec.new<u64>()) }
+    for node in 0..100u64 {
+        for c in 0..3u64 {
+            let r = node * 3u64 + c
+            adj3[r].push(r)
+            if node + 1u64 < 100u64 {
+                let r2 = (node + 1u64) * 3u64 + c
+                adj3[r].push(r2)
+                adj3[r2].push(r)
+            }
+        }
+    }
+    let a3 = build_csr_from_rows(n3, n3, mut adj3)
+    for node in 0..100u64 {
+        for c in 0..3u64 {
+            let r = node * 3u64 + c
+            csr_add(mut a3, r, r, 4.0_f64)
+            if node + 1u64 < 100u64 {
+                let r2 = (node + 1u64) * 3u64 + c
+                csr_add(mut a3, r, r2, -1.0_f64)
+                csr_add(mut a3, r2, r, -1.0_f64)
+            }
+        }
+    }
+    let xt3 = exact_vec(n3)
+    let b3 = matvec(a3, xt3.view_of())
+    let r3 = provide { std.tasks.PoolTasks } {
+        solve_pcg_par_block(a3, b3.view_of(), SolveOptions { max_iter: 2000u64, tol: 1.0e-10_f64, precond: .Amg }, 3u64)
+    }
+    assert r3.converged
+    assert r3.rel_residual <= 1.0e-10_f64
+    for i in 0..n3 { assert (r3.x[i] - xt3[i]).abs() < 1.0e-8_f64 }
+}

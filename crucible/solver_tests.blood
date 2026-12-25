@@ -54,7 +54,7 @@ test "test_plate_patch_static" {
     let c0 = match case_r { .Ok(v) => v, .Err(e) => { dbg(e.message.clone()); assert false; return } }
     let vr = crucible.validate.validate(c0, msh)
     let c = match vr { .Ok(v) => v, .Err(e) => { dbg("validate: ${e.message}"); assert false; return } }
-    let res = crucible.static_solver.solve_static(c, msh)
+    let res = provide { std.tasks.PoolTasks } { crucible.static_solver.solve_static(c, msh) }
     assert res.failure_code.len() == 0
     assert res.method == "sparse_ldlt"
     assert (res.max_von_mises_pa - 100.0).abs() < 1.0e-6
@@ -75,7 +75,7 @@ test "test_plate_thermal_linear" {
     let c0 = match case_r { .Ok(v) => v, .Err(e) => { dbg(e.message.clone()); assert false; return } }
     let vr = crucible.validate.validate(c0, msh)
     let c = match vr { .Ok(v) => v, .Err(e) => { dbg("validate: ${e.message}"); assert false; return } }
-    let res = crucible.thermal_solver.solve_thermal(c, msh)
+    let res = provide { std.tasks.PoolTasks } { crucible.thermal_solver.solve_thermal(c, msh) }
     assert res.failure_code.len() == 0
     assert res.method == "sparse_ldlt"
     assert res.min_temperature_k > 299.9
@@ -97,7 +97,7 @@ test "test_thermal_convection_robin" {
     let msh = mesh.parse_msh(PLATE_MSH)
     let c0 = match crucible.case.parse_case_json(CONV_JSON) { .Ok(v) => v, .Err(e) => { dbg(e.message.clone()); assert false; return } }
     let c = match crucible.validate.validate(c0, msh) { .Ok(v) => v, .Err(e) => { dbg(e.message.clone()); assert false; return } }
-    let res = crucible.thermal_solver.solve_thermal(c, msh)
+    let res = provide { std.tasks.PoolTasks } { crucible.thermal_solver.solve_thermal(c, msh) }
     assert res.failure_code.len() == 0
     assert res.min_temperature_k > 349.0 && res.min_temperature_k < 351.0
     assert res.max_temperature_k > 399.0 && res.max_temperature_k < 401.0
@@ -109,7 +109,7 @@ test "test_thermal_radiation" {
     let msh = mesh.parse_msh(PLATE_MSH)
     let c0 = match crucible.case.parse_case_json(RAD_JSON) { .Ok(v) => v, .Err(e) => { dbg(e.message.clone()); assert false; return } }
     let c = match crucible.validate.validate(c0, msh) { .Ok(v) => v, .Err(e) => { dbg(e.message.clone()); assert false; return } }
-    let res = crucible.thermal_solver.solve_thermal(c, msh)
+    let res = provide { std.tasks.PoolTasks } { crucible.thermal_solver.solve_thermal(c, msh) }
     assert res.failure_code.len() == 0
     assert res.rad_converged
     assert res.rad_iterations >= 2
@@ -139,21 +139,21 @@ test "test_registry_matches_solver" {
     let msh = mesh.parse_msh(PLATE_MSH)
     let sc0 = match crucible.case.parse_case_json(PLATE_JSON) { .Ok(v) => v, .Err(_) => { assert false; return } }
     let sc = match crucible.validate.validate(sc0, msh) { .Ok(v) => v, .Err(_) => { assert false; return } }
-    let so = crucible.verify.verify_static(sc, crucible.static_solver.solve_static(sc, msh))
+    let so = crucible.verify.verify_static(sc, provide { std.tasks.PoolTasks } { crucible.static_solver.solve_static(sc, msh) })
     let sreg = match crucible.registry.analysis("static_linear".clone()) { .Some(v) => v, .None => { assert false; return } }
     assert same_strs(check_ids(so), sreg.checks)
     assert same_strs(metric_names(so), sreg.metrics)
 
     let tc0 = match crucible.case.parse_case_json(THERMAL_JSON) { .Ok(v) => v, .Err(_) => { assert false; return } }
     let tc = match crucible.validate.validate(tc0, msh) { .Ok(v) => v, .Err(_) => { assert false; return } }
-    let to = crucible.verify.verify_thermal(tc, crucible.thermal_solver.solve_thermal(tc, msh))
+    let to = crucible.verify.verify_thermal(tc, provide { std.tasks.PoolTasks } { crucible.thermal_solver.solve_thermal(tc, msh) })
     let treg = match crucible.registry.analysis("steady_thermal".clone()) { .Some(v) => v, .None => { assert false; return } }
     assert same_strs(check_ids(to), treg.checks)
     assert same_strs(metric_names(to), treg.metrics)
 
     let rc0 = match crucible.case.parse_case_json(RAD_JSON) { .Ok(v) => v, .Err(_) => { assert false; return } }
     let rc = match crucible.validate.validate(rc0, msh) { .Ok(v) => v, .Err(_) => { assert false; return } }
-    let ro = crucible.verify.verify_thermal(rc, crucible.thermal_solver.solve_thermal(rc, msh))
+    let ro = crucible.verify.verify_thermal(rc, provide { std.tasks.PoolTasks } { crucible.thermal_solver.solve_thermal(rc, msh) })
     let expected = treg.checks.clone()
     // radiation_convergence is inserted before temperature_sanity
     let rexp = Vec.with_capacity<str>(expected.len() + 1)
