@@ -1,9 +1,406 @@
 namespace mesh
 
-pub fn hello() -> str {
-    "mesh"
+@derive(Show, Eq, Copy)
+pub enum ElemKind { Line2, Line3, Tri3, Tri6, Quad4, Quad8, Tet4, Tet10, Hex8 }
+
+@derive(Show, Copy)
+pub struct Element {
+    pub kind: ElemKind
+    pub nodes: [u64; 10]
+    pub nn: u8
+    pub dim: u8
 }
 
-test "test_hello" {
-    assert hello() == "mesh"
+pub struct SetInfo {
+    pub name: str
+    pub dim: u8
+    pub elems: Vec<u64>
+    pub nodes: Vec<u64>
+}
+
+pub struct Mesh {
+    pub nodes: Vec<[f64; 3]>
+    pub node_tags: Vec<u64>
+    pub node_map: Map<u64, u64>
+    pub elements: Vec<Element>
+    pub sets: Vec<SetInfo>
+    pub unsupported: Vec<(u32, u64)>
+    pub error: Option<str>
+    pub msgs: Vec<str>
+}
+
+fn key(dim: u64, tag: u64) -> u64 { (dim << 32) | (tag & 0xffffffffu64) }
+
+fn toks(line: str) -> Vec<str> {
+    let raw = line.split(" ")
+    let out = Vec.with_capacity<str>(raw.len())
+    for p in move raw {
+        if !p.is_empty() { out.push(p) }
+    }
+    out
+}
+
+fn parse_u64(s: str) -> u64 { std.num.parse_u64(s.trim()) ?? 0u64 }
+fn parse_i64(s: str) -> i64 { std.num.parse_i64(s.trim()) ?? 0i64 }
+fn parse_f64(s: str) -> f64 { std.num.parse_f64(s.trim()) ?? 0.0_f64 }
+
+fn elem_type_info(btype: u64) -> (u8, u8) {
+    // returns (kind code, node count); kind code 0 means unsupported
+    match btype {
+        1 => (1, 2),
+        2 => (3, 3),
+        3 => (4, 4),
+        5 => (8, 8),
+        8 => (2, 3),
+        9 => (6, 6),
+        11 => (10, 10),
+        16 => (5, 8),
+        _ => (0, 0),
+    }
+}
+
+fn kind_from_code(code: u8) -> ElemKind {
+    match code {
+        1 => .Line2,
+        2 => .Line3,
+        3 => .Tri3,
+        4 => .Quad4,
+        5 => .Quad8,
+        6 => .Tri6,
+        8 => .Hex8,
+        10 => .Tet10,
+        _ => .Line2,
+    }
+}
+
+pub fn empty() -> Mesh {
+    Mesh {
+        nodes: Vec.new<[f64; 3]>(),
+        node_tags: Vec.new<u64>(),
+        node_map: Map.new<u64, u64>(),
+        elements: Vec.new<Element>(),
+        sets: Vec.new<SetInfo>(),
+        unsupported: Vec.new<(u32, u64)>(),
+        error: .None,
+        msgs: Vec.new<str>(),
+    }
+}
+
+fn fail_mesh(move m: Mesh, move msg: str) -> Mesh {
+    m.error = .Some(msg)
+    m
+}
+
+// Parse Gmsh MSH 4.1 ASCII text. Fills Mesh; on structural failure sets error.
+pub fn parse_msh(text: str) -> Mesh {
+    let m = empty()
+    let lines = text.lines()
+    let nl = lines.len()
+    let idx: u64 = 0
+    let fmt_ok = false
+    let phys_tag_map = Map.new<u64, u64>()   // key(dim, physTag) -> set index
+    let entity_sets = Map.new<u64, Vec<u64>>() // key(dim, entityTag) -> set indices
+    while idx < nl {
+        let ln = lines[idx]
+        if ln == "$$MeshFormat" {
+            if idx + 1 < nl {
+                let f = toks(lines[idx + 1])
+                if f.len() >= 2 {
+                    let version = f[0].clone()
+                    let binary = parse_u64(f[1])
+                    if version != "4.1" { return fail_mesh(m, "unsupported mesh format version (need MSH 4.1): ${version}") }
+                    if binary != 0 { return fail_mesh(m, "binary MSH is not supported; export ASCII MSH 4.1") }
+                    fmt_ok = true
+                }
+            }
+            idx += 2
+            while idx < nl && lines[idx] != "$$EndMeshFormat" { idx += 1 }
+        } else if ln == "$$PhysicalNames" {
+            if idx + 1 < nl {
+                let count = parse_u64(toks(lines[idx + 1])[0])
+                for k in 0..count {
+                    let li = idx + 2 + k
+                    if li >= nl { break }
+                    let raw = lines[li]
+                    let q = raw.split("\"")
+                    let head = toks(q[0])
+                    if head.len() >= 2 && q.len() >= 2 {
+                        let dim = parse_u64(head[0])
+                        let ptag = parse_u64(head[1])
+                        let name = q[1].clone()
+                        let si = m.sets.len()
+                        m.sets.push(SetInfo { name, dim: dim.to_u8(), elems: Vec.new<u64>(), nodes: Vec.new<u64>() })
+                        phys_tag_map.insert(key(dim, ptag), si)
+                    }
+                }
+            }
+            idx += 2
+            while idx < nl && lines[idx] != "$$EndPhysicalNames" { idx += 1 }
+        } else if ln == "$$Entities" {
+            if idx + 2 < nl {
+                let counts = toks(lines[idx + 1])
+                let mut_li = idx + 2
+                for dim in 0..4u64 {
+                    let nent = if dim < counts.len() { parse_u64(counts[dim]) } else { 0 }
+                    for _ in 0..nent {
+                        if mut_li >= nl { break }
+                        let parts = toks(lines[mut_li])
+                        if parts.len() > 4 {
+                            let etag = parse_u64(parts[0])
+                            let phys_start = if dim == 0 { 4u64 } else { 7u64 }
+                            let nphys = if phys_start < parts.len() { parse_u64(parts[phys_start]) } else { 0 }
+                            let list = Vec.new<u64>()
+                            for k in 0..nphys {
+                                let pi = phys_start + 1 + k
+                                if pi < parts.len() {
+                                    let ptag = parse_u64(parts[pi])
+                                    if phys_tag_map.lookup(key(dim, ptag)) is .Some(si) {
+                                        list.push(si)
+                                    }
+                                }
+                            }
+                            if list.len() > 0 { entity_sets.insert(key(dim, etag), list) }
+                        }
+                        mut_li += 1
+                    }
+                }
+            }
+            idx += 1
+            while idx < nl && lines[idx] != "$$EndEntities" { idx += 1 }
+        } else if ln == "$$Nodes" {
+            if idx + 1 < nl {
+                let hdr = toks(lines[idx + 1])
+                let nblocks = if hdr.len() > 0 { parse_u64(hdr[0]) } else { 0 }
+                let li = idx + 2
+                for _ in 0..nblocks {
+                    if li >= nl { break }
+                    let bh = toks(lines[li])
+                    let param = if bh.len() > 2 { parse_u64(bh[2]) } else { 0 }
+                    let cnt = if bh.len() > 3 { parse_u64(bh[3]) } else { 0 }
+                    if param != 0 {
+                        return fail_mesh(m, "parametric MSH nodes are not supported")
+                    }
+                    li += 1
+                    let base = m.nodes.len()
+                    for _ in 0..cnt {
+                        if li >= nl { break }
+                        let tag = parse_u64(toks(lines[li])[0])
+                        m.node_tags.push(tag)
+                        m.node_map.insert(tag, base + m.node_tags.len() - 1 - base)
+                        li += 1
+                    }
+                    for _ in 0..cnt {
+                        if li >= nl { break }
+                        let p = toks(lines[li])
+                        let x = if p.len() > 0 { parse_f64(p[0]) } else { 0.0 }
+                        let y = if p.len() > 1 { parse_f64(p[1]) } else { 0.0 }
+                        let z = if p.len() > 2 { parse_f64(p[2]) } else { 0.0 }
+                        m.nodes.push([x, y, z])
+                        li += 1
+                    }
+                }
+                idx = li - 1
+            }
+            while idx < nl && lines[idx] != "$$EndNodes" { idx += 1 }
+        } else if ln == "$$Elements" {
+            if idx + 1 < nl {
+                let hdr = toks(lines[idx + 1])
+                let nblocks = if hdr.len() > 0 { parse_u64(hdr[0]) } else { 0 }
+                let li = idx + 2
+                for _ in 0..nblocks {
+                    if li >= nl { break }
+                    let bh = toks(lines[li])
+                    if bh.len() < 4 { li += 1; continue }
+                    let edim = parse_u64(bh[0])
+                    let etag = parse_u64(bh[1])
+                    let btype = parse_u64(bh[2])
+                    let cnt = parse_u64(bh[3])
+                    let (code, nn) = elem_type_info(btype)
+                    let set_ids = entity_sets.lookup(key(edim, etag)) ?? Vec.new<u64>()
+                    li += 1
+                    for _ in 0..cnt {
+                        if li >= nl { break }
+                        let parts = toks(lines[li])
+                        if code == 0 {
+                            let ukey = btype.to_u32()
+                            let mut_found = false
+                            for ui in 0..m.unsupported.len() {
+                                if m.unsupported[ui].0 == ukey {
+                                    m.unsupported[ui].1 += 1
+                                    mut_found = true
+                                }
+                            }
+                            if !mut_found { m.unsupported.push((ukey, 1)) }
+                            li += 1
+                            continue
+                        }
+                        let mut_nodes: [u64; 10] = [0u64; 10]
+                        let mut_ok = true
+                        for k in 0..nn.to_u64() {
+                            let pi = 1 + k
+                            if pi >= parts.len() {
+                                mut_ok = false
+                            } else {
+                                let ntag = parse_u64(parts[pi])
+                                if m.node_map.lookup(ntag) is .Some(ni) {
+                                    mut_nodes[k] = ni
+                                } else {
+                                    mut_ok = false
+                                }
+                            }
+                        }
+                        if !mut_ok {
+                            return fail_mesh(m, "element references a missing node or has too few nodes")
+                        }
+                        let eidx = m.elements.len()
+                        m.elements.push(Element { kind: kind_from_code(code), nodes: mut_nodes, nn, dim: edim.to_u8() })
+                        for s in 0..set_ids.len() {
+                            let si = set_ids[s]
+                            m.sets[si].elems.push(eidx)
+                        }
+                        li += 1
+                    }
+                }
+                idx = li - 1
+            }
+            while idx < nl && lines[idx] != "$$EndElements" { idx += 1 }
+        }
+        idx += 1
+    }
+    if !fmt_ok { return fail_mesh(m, "missing MeshFormat section") }
+    // derive node lists for each set
+    for si in 0..m.sets.len() {
+        let ns = Vec.new<u64>()
+        for e in 0..m.sets[si].elems.len() {
+            let ei = m.sets[si].elems[e]
+            let el = m.elements[ei]
+            for k in 0..el.nn.to_u64() { ns.push(el.nodes[k]) }
+        }
+        ns.sort()
+        let uniq = Vec.with_capacity<u64>(ns.len())
+        for k in 0..ns.len() {
+            if k == 0 || ns[k] != ns[k - 1] { uniq.push(ns[k]) }
+        }
+        m.sets[si].nodes = uniq
+    }
+    m
+}
+
+pub fn Mesh.set_index(m: Mesh, name: str) -> Option<u64> {
+    for i in 0..m.sets.len() {
+        if m.sets[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+pub fn Mesh.kind_count(m: Mesh, kind: ElemKind) -> u64 {
+    let c: u64 = 0
+    for i in 0..m.elements.len() {
+        match (m.elements[i].kind, kind) {
+            (.Line2, .Line2) => { c += 1 }
+            (.Line3, .Line3) => { c += 1 }
+            (.Tri3, .Tri3) => { c += 1 }
+            (.Tri6, .Tri6) => { c += 1 }
+            (.Quad4, .Quad4) => { c += 1 }
+            (.Quad8, .Quad8) => { c += 1 }
+            (.Tet4, .Tet4) => { c += 1 }
+            (.Tet10, .Tet10) => { c += 1 }
+            (.Hex8, .Hex8) => { c += 1 }
+            _ => {}
+        }
+    }
+    c
+}
+
+pub fn Mesh.bbox(m: Mesh) -> ([f64; 3], [f64; 3]) {
+    let lo: [f64; 3] = [0.0_f64; 3]
+    let hi: [f64; 3] = [0.0_f64; 3]
+    if m.nodes.len() == 0 { return (lo, hi) }
+    for d in 0..3u64 { lo[d] = m.nodes[0][d]; hi[d] = m.nodes[0][d] }
+    for i in 1..m.nodes.len() {
+        for d in 0..3u64 {
+            let v = m.nodes[i][d]
+            if v < lo[d] { lo[d] = v }
+            if v > hi[d] { hi[d] = v }
+        }
+    }
+    (lo, hi)
+}
+
+const SAMPLE_MSH: str = """
+$$MeshFormat
+4.1 0 8
+$$EndMeshFormat
+$$PhysicalNames
+2
+2 2 "fixed"
+3 1 "solid"
+$$EndPhysicalNames
+$$Entities
+4 0 1 1
+1 0 0 0 0
+2 1 0 0 0
+3 0 1 0 0
+4 0 0 1 0
+1 0 0 0 1 1 0 1 2 0 3
+1 0 0 0 1 1 1 1 1 4
+$$EndEntities
+$$Nodes
+1 10 1 10
+3 1 0 10
+1
+2
+3
+4
+5
+6
+7
+8
+9
+10
+0 0 0
+1 0 0
+0 1 0
+0 0 1
+0.5 0 0
+0.5 0.5 0
+0 0.5 0
+0 0 0.5
+0.5 0 0.5
+0 0.5 0.5
+$$EndNodes
+$$Elements
+2 2 1 2
+2 1 9 1
+1 1 2 3 5 6 7
+3 1 11 1
+2 1 2 3 4 5 6 7 8 9 10
+$$EndElements
+"""
+
+test "test_parse_sample_msh" {
+    let m = parse_msh(SAMPLE_MSH)
+    assert m.error is .None
+    assert m.nodes.len() == 10
+    assert m.elements.len() == 2
+    assert m.kind_count(.Tet10) == 1
+    assert m.kind_count(.Tri6) == 1
+    assert m.sets.len() == 2
+    assert m.sets[0].name == "fixed"
+    assert m.sets[0].dim == 2
+    assert m.sets[0].elems.len() == 1
+    assert m.sets[0].nodes.len() == 6
+    assert m.sets[1].name == "solid"
+    assert m.sets[1].elems.len() == 1
+    assert m.sets[1].nodes.len() == 10
+    let (lo, hi) = m.bbox()
+    assert hi[0] == 1.0
+    assert lo[0] == 0.0
+    let si = m.set_index("fixed") ?? 99
+    assert si == 0
+}
+
+test "test_reject_binary_msh" {
+    let m = parse_msh("$$MeshFormat\n4.1 1 8\n$$EndMeshFormat\n")
+    assert m.error is .Some(_)
 }
