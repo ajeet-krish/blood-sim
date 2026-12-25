@@ -1,0 +1,157 @@
+namespace crucible.multiphysics_3d_tests
+
+const HEX_UNIT_MSH: str = """
+$$MeshFormat
+4.1 0 8
+$$EndMeshFormat
+$$PhysicalNames
+3
+2 2 "fixed"
+2 3 "tip"
+3 1 "solid"
+$$EndPhysicalNames
+$$Entities
+8 12 6 1
+1 0 0 1 0
+2 0 0 0 0
+3 0 1 1 0
+4 0 1 0 0
+5 1 0 1 0
+6 1 0 0 0
+7 1 1 1 0
+8 1 1 0 0
+1 0 0 0 0 0 1 0 2 2 -1
+2 0 0 1 0 1 1 0 2 1 -3
+3 0 1 0 0 1 1 0 2 4 -3
+4 0 0 0 0 1 0 0 2 2 -4
+5 1 0 0 1 0 1 0 2 6 -5
+6 1 0 1 1 1 1 0 2 5 -7
+7 1 1 0 1 1 1 0 2 8 -7
+8 1 0 0 1 1 0 0 2 6 -8
+9 0 0 0 1 0 0 0 2 2 -6
+10 0 0 1 1 0 1 0 2 1 -5
+11 0 1 0 1 1 0 0 2 4 -8
+12 0 1 1 1 1 1 0 2 3 -7
+1 0 0 0 0 1 1 1 2 4 -1 4 3 -2
+2 1 0 0 1 1 1 1 3 4 -5 8 7 -6
+3 0 0 0 1 0 1 0 4 -9 1 10 -5
+4 0 1 0 1 1 1 0 4 -11 3 12 -7
+5 0 0 0 1 1 0 0 4 -4 9 8 -11
+6 0 0 1 1 1 1 0 4 -2 10 6 -12
+1 0 0 0 1 1 1 1 1 6 -1 2 -3 4 -5 6
+$$EndEntities
+$$Nodes
+11 8 1 8
+0 1 0 1
+1
+0 0 1
+0 2 0 1
+2
+0 0 0
+0 3 0 1
+3
+0 1 1
+0 4 0 1
+4
+0 1 0
+0 5 0 1
+5
+1 0 1
+0 6 0 1
+6
+1 0 0
+0 7 0 1
+7
+1 1 1
+0 8 0 1
+8
+1 1 0
+2 1 0 0
+2 2 0 0
+3 1 0 0
+$$EndNodes
+$$Elements
+3 3 1 3
+2 1 3 1
+1 2 1 3 4
+2 2 3 1
+2 6 8 7 5
+3 1 5 1
+3 3 1 2 4 7 5 6 8
+$$EndElements
+"""
+
+test "test_3d_thermoelastic_constrained_hex" {
+    let msh = mesh.parse_msh(HEX_UNIT_MSH)
+    assert msh.error is .None
+    let c0 = crucible.case_build.static_case("th3d", "hex.msh", .Solid3d, 0.0_f64, crucible.case_build.material_static("al", 70.0e9_f64, 0.3_f64), "solid")
+    c0.allow_zero_load = true
+    let all_nodes = Vec.with_capacity<u64>(8)
+    for i in 1..9u64 { all_nodes.push(i) }
+    c0.constraints.push(crucible.case_build.constraint_all(crucible.case_build.target_nodes(all_nodes), 3u64, 0.0_f64))
+    let c = match crucible.validate.validate(c0, msh) { .Ok(v) => v, .Err(e) => { dbg(e.message.clone()); assert false; return } }
+    let temps = Vec.filled(8u64, 400.0_f64)
+    let alpha = 2.3e-5_f64
+    let res = provide { std.tasks.PoolTasks } {
+        crucible.multiphysics_3d.solve_thermoelastic_3d(c, msh, temps.view_of(), 300.0_f64, alpha)
+    }
+    assert res.converged
+    assert res.max_displacement_m < 1.0e-12_f64
+    assert (res.elem_sxx[2] + 402.5e6_f64).abs() < 1.0e3_f64
+    assert res.max_von_mises_pa < 1.0e3_f64
+}
+
+test "test_3d_modal_cantilever_hex" {
+    let msh = mesh.parse_msh(HEX_UNIT_MSH)
+    let c0 = crucible.case_build.static_case("mod3d", "hex.msh", .Solid3d, 0.0_f64, crucible.case_build.material_static("steel", 200.0e9_f64, 0.3_f64), "solid")
+    c0.allow_zero_load = true
+    c0.constraints.push(crucible.case_build.constraint_all(crucible.case_build.target_set("fixed"), 3u64, 0.0_f64))
+    let c = match crucible.validate.validate(c0, msh) { .Ok(v) => v, .Err(e) => { dbg(e.message.clone()); assert false; return } }
+    let res = provide { std.tasks.PoolTasks } {
+        crucible.multiphysics_3d.solve_modal_3d(c, msh, 7850.0_f64, 3u64)
+    }
+    assert res.converged
+    assert res.frequencies_hz.len() == 3u64
+    assert res.frequencies_hz[0] > 100.0_f64
+    assert res.frequencies_hz[1] >= res.frequencies_hz[0] * 0.99_f64
+    assert res.frequencies_hz[2] >= res.frequencies_hz[1] * 0.99_f64
+}
+
+test "test_3d_j2_plasticity_hex" {
+    let msh = mesh.parse_msh(HEX_UNIT_MSH)
+    let c0 = crucible.case_build.static_case("j2_3d", "hex.msh", .Solid3d, 0.0_f64, crucible.case_build.material_static("al", 70.0e9_f64, 0.3_f64), "solid")
+    c0.constraints.push(crucible.case_build.constraint_ux(crucible.case_build.target_set("fixed"), 0.0_f64))
+    let ynodes = Vec.with_capacity<u64>(4)
+    ynodes.push(1u64); ynodes.push(2u64); ynodes.push(5u64); ynodes.push(6u64)
+    c0.constraints.push(crucible.case_build.constraint_uy(crucible.case_build.target_nodes(ynodes), 0.0_f64))
+    let znodes = Vec.with_capacity<u64>(4)
+    znodes.push(2u64); znodes.push(4u64); znodes.push(6u64); znodes.push(8u64)
+    c0.constraints.push(crucible.case_build.constraint_uz(crucible.case_build.target_nodes(znodes), 0.0_f64))
+    let xnodes = Vec.with_capacity<u64>(4)
+    xnodes.push(5u64); xnodes.push(6u64); xnodes.push(7u64); xnodes.push(8u64)
+    c0.loads.push(crucible.case_build.nodal_force(crucible.case_build.target_nodes(xnodes), [120.0e6_f64, 0.0_f64, 0.0_f64]))
+    let c = match crucible.validate.validate(c0, msh) { .Ok(v) => v, .Err(e) => { dbg(e.message.clone()); assert false; return } }
+    let mat_j2 = crucible.plasticity.J2Material { e_pa: 70.0e9_f64, nu: 0.3_f64, sigma_y0_pa: 250.0e6_f64, h_iso_pa: 1.0e9_f64 }
+    let res = provide { std.tasks.PoolTasks } {
+        crucible.multiphysics_3d.solve_plasticity_3d(c, msh, mat_j2, 6u64)
+    }
+    assert res.converged
+    assert res.steps_completed == 6u64
+    assert res.max_eq_plastic_strain > 0.0_f64
+    assert res.max_von_mises_pa >= 250.0e6_f64
+}
+
+test "test_3d_thermal_contact_conductance" {
+    let msh = mesh.parse_msh(HEX_UNIT_MSH)
+    let cj = r#"{"schema":"crucible.case.v2","name":"tc3d","mesh":{"path":"hex.msh","format":"msh41"},"units":{"system":"si"},"analysis":{"type":"steady_thermal","formulation":"solid_3d"},"materials":[{"id":"al","k":100.0}],"assignments":[{"set":"solid","material":"al"}],"thermal":[{"type":"temperature","set":"fixed","value":300.0},{"type":"heat_flux","set":"tip","value":10000.0}]}"#
+    let c0 = match crucible.case.parse_case_json(cj) { .Ok(v) => v, .Err(_) => { assert false; return } }
+    let c = match crucible.validate.validate(c0, msh) { .Ok(v) => v, .Err(_) => { assert false; return } }
+    let pairs = Vec.with_capacity<crucible.multiphysics_3d.ThermalContactPair3D>(1)
+    pairs.push(crucible.multiphysics_3d.ThermalContactPair3D { node_a: 4u64, node_b: 5u64, conductance_w_k: 2000.0_f64 })
+    let res = provide { std.tasks.PoolTasks } {
+        crucible.multiphysics_3d.solve_thermal_contact_3d(c, msh, pairs.view_of())
+    }
+    assert res.converged
+    assert res.min_temperature_k >= 299.9_f64
+    assert res.max_temperature_k > 350.0_f64
+}

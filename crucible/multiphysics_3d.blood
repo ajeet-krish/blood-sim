@@ -1,0 +1,684 @@
+namespace crucible.multiphysics_3d
+
+// Full 3D multiphysics solvers (Tet10 / Hex8) using direct-to-CSR assembly
+// and parallel block-3 PCG / sparse LDLt.
+
+pub struct Modal3DResult {
+    pub failure_code: str
+    pub frequencies_hz: Vec<f64>
+    pub n_free: u64
+    pub converged: bool
+}
+
+pub struct Plasticity3DResult {
+    pub failure_code: str
+    pub u: Vec<f64>
+    pub max_displacement_m: f64
+    pub max_von_mises_pa: f64
+    pub max_eq_plastic_strain: f64
+    pub steps_completed: u64
+    pub converged: bool
+}
+
+@derive(Copy, Show)
+pub struct ThermalContactPair3D {
+    pub node_a: u64
+    pub node_b: u64
+    pub conductance_w_k: f64
+}
+
+fn gauss_rule_3d(kcode: u64) -> (u64, [f64; 24], [f64; 8]) {
+    let gp: [f64; 24] = [0.0_f64; 24]
+    let gw: [f64; 8] = [0.0_f64; 8]
+    if kcode == 10u64 {
+        let alpha = 0.5854101966249685_f64
+        let beta = 0.13819660112501052_f64
+        let pts: [f64; 12] = [beta, beta, beta, alpha, beta, beta, beta, alpha, beta, beta, beta, alpha]
+        for g in 0..4u64 {
+            gp[g * 3] = pts[g * 3]; gp[g * 3 + 1] = pts[g * 3 + 1]; gp[g * 3 + 2] = pts[g * 3 + 2]
+            gw[g] = 1.0_f64 / 24.0_f64
+        }
+        return (4u64, gp, gw)
+    }
+    let p_val = 0.5773502691896257_f64
+    let pts1: [f64; 2] = [-p_val, p_val]
+    let idx: u64 = 0
+    for i in 0..2u64 {
+        for j in 0..2u64 {
+            for k in 0..2u64 {
+                gp[idx * 3] = pts1[i]; gp[idx * 3 + 1] = pts1[j]; gp[idx * 3 + 2] = pts1[k]
+                gw[idx] = 1.0_f64
+                idx += 1u64
+            }
+        }
+    }
+    (8u64, gp, gw)
+}
+
+fn build_solid_csr_pattern(m: mesh.Mesh, domain: [u64], dof_map: [i64], n_free: u64) -> linalg.Csr {
+    let adj = Vec.with_capacity<Vec<u64>>(n_free)
+    for _ in 0..n_free { adj.push(Vec.new<u64>()) }
+    for di in 0..domain.len() {
+        let el = m.elements[domain[di]]
+        let nn = el.nn.to_u64()
+        let ndof = 3u64 * nn
+        let rdof: [i64; 30] = [-1i64; 30]
+        for a in 0..nn {
+            for d in 0..3u64 {
+                rdof[a * 3u64 + d] = dof_map[el.nodes[a] * 3u64 + d]
+            }
+        }
+        for a in 0..ndof {
+            let ra = rdof[a]
+            if ra >= 0 {
+                let rrow = ra.to_u64()
+                for b in 0..ndof {
+                    let rb = rdof[b]
+                    if rb >= 0 {
+                        let col = rb.to_u64()
+                        let dup = false
+                        for k in 0..adj[rrow].len() {
+                            if adj[rrow][k] == col { dup = true; break }
+                        }
+                        if !dup { adj[rrow].push(col) }
+                    }
+                }
+            }
+        }
+    }
+    linalg.build_csr_from_rows(n_free, n_free, mut adj)
+}
+
+fn solve_spd_3d(amat: linalg.Csr, rhs: [f64], n_free: u64) -> (Vec<f64>, str, str, u64, f64, bool) needs { std.tasks.Tasks } {
+    if n_free == 0 {
+        return (Vec.new<f64>(), "sparse_ldlt".clone(), "none".clone(), 0u64, 0.0_f64, true)
+    }
+    if n_free <= 4000u64 {
+        let sd = linalg.solve_sparse_ldlt(amat, rhs)
+        return (sd.x, sd.method, "none".clone(), sd.iterations, sd.rel_residual, sd.converged && !sd.singular && !sd.nonfinite)
+    }
+    let opts = linalg.SolveOptions { max_iter: 4000u64, tol: 1.0e-10_f64, precond: .Ic0 }
+    let o1 = linalg.solve_pcg_par_block(amat, rhs, opts, 3u64)
+    if o1.converged && !o1.singular && !o1.nonfinite {
+        return (o1.x, o1.method, "ic0".clone(), o1.iterations, o1.rel_residual, true)
+    }
+    let opts2 = linalg.SolveOptions { max_iter: 4000u64, tol: 1.0e-10_f64, precond: .Amg }
+    let o2 = linalg.solve_pcg_par_block(amat, rhs, opts2, 3u64)
+    (o2.x, o2.method, "amg".clone(), o2.iterations, o2.rel_residual, o2.converged && !o2.singular && !o2.nonfinite)
+}
+
+fn eval_b_and_det(kcode: u64, nn: u64, coords: [f64; 30], xi: f64, eta: f64, zeta: f64, mut n: [f64; 10], mut dndx: [f64; 10], mut dndy: [f64; 10], mut dndz: [f64; 10]) -> f64 {
+    let dn: [f64; 30] = [0.0_f64; 30]
+    crucible.elements.shape_solid(kcode, xi, eta, zeta, mut n, mut dn)
+    let j: [f64; 9] = [0.0_f64; 9]
+    for i in 0..nn {
+        let gi = i * 3u64
+        j[0] += dn[gi] * coords[gi]; j[1] += dn[gi] * coords[gi + 1u64]; j[2] += dn[gi] * coords[gi + 2u64]
+        j[3] += dn[gi + 1u64] * coords[gi]; j[4] += dn[gi + 1u64] * coords[gi + 1u64]; j[5] += dn[gi + 1u64] * coords[gi + 2u64]
+        j[6] += dn[gi + 2u64] * coords[gi]; j[7] += dn[gi + 2u64] * coords[gi + 1u64]; j[8] += dn[gi + 2u64] * coords[gi + 2u64]
+    }
+    let det = crucible.elements.det3(j)
+    if det <= 1.0e-20_f64 || !det.is_finite() { return 0.0_f64 }
+    let inv = crucible.elements.inv3(j, det)
+    for i in 0..nn {
+        let gi = i * 3u64
+        dndx[i] = inv[0] * dn[gi] + inv[1] * dn[gi + 1u64] + inv[2] * dn[gi + 2u64]
+        dndy[i] = inv[3] * dn[gi] + inv[4] * dn[gi + 1u64] + inv[5] * dn[gi + 2u64]
+        dndz[i] = inv[6] * dn[gi] + inv[7] * dn[gi + 1u64] + inv[8] * dn[gi + 2u64]
+    }
+    det
+}
+
+// 1. Full 3D thermoelasticity (Tet10 / Hex8) with direct-to-CSR assembly.
+pub fn solve_thermoelastic_3d(c: crucible.case.Case, m: mesh.Mesh, nodal_t: [f64], t_ref: f64, alpha: f64) -> crucible.static_solver.StaticResult needs { std.tasks.Tasks } {
+    let lf = c.units.length_factor()
+    let nnode = m.nodes.len()
+    let total = nnode * 3u64
+    let ne = m.elements.len()
+    let mm = crucible.common.element_materials(c, m)
+    let domain = crucible.common.domain_elements(m, mm)
+    if domain.len() == 0 || nodal_t.len() != nnode {
+        return crucible.static_solver.StaticResult {
+            failure_code: "invalid_input".clone(), failure_message: "missing 3D domain elements or temperature array mismatch".clone(),
+            method: "none".clone(), preconditioner: "none".clone(), iterations: 0, rel_residual: 1.0, linear_residual_rel: 1.0,
+            converged: false, n_dof: total, n_free: 0, u: Vec.filled(total, 0.0_f64), f_ext: Vec.new<f64>(), reactions: Vec.new<f64>(),
+            elem_vm: Vec.filled(ne, 0.0_f64), elem_sxx: Vec.filled(ne, 0.0_f64), elem_syy: Vec.filled(ne, 0.0_f64), elem_szz: Vec.filled(ne, 0.0_f64),
+            elem_sxy: Vec.filled(ne, 0.0_f64), elem_syz: Vec.filled(ne, 0.0_f64), elem_sxz: Vec.filled(ne, 0.0_f64),
+            max_displacement_m: 0.0, max_von_mises_pa: 0.0, min_von_mises_pa: 0.0, max_reaction_force_n: 0.0,
+            strain_energy_j: 0.0, external_work_j: 0.0, equilibrium_rel: 0.0, reaction_balance_rel: 0.0, energy_balance_rel: 0.0,
+            finite_ok: false, min_detj: 0.0, applied_force_norm_n: 0.0,
+        }
+    }
+
+    let presc_flag = Vec.filled(total, false)
+    let presc_val = Vec.filled(total, 0.0_f64)
+    for i in 0..c.constraints.len() {
+        let cn = c.constraints[i]
+        for k in 0..cn.nodes.len() {
+            let n = cn.nodes[k]
+            for d in 0..3u64 {
+                if cn.dofs[d] { presc_flag[n * 3u64 + d] = true; presc_val[n * 3u64 + d] = cn.value }
+            }
+        }
+    }
+    let dof_map = Vec.filled(total, -1i64)
+    let n_free: u64 = 0
+    for g in 0..total {
+        if !presc_flag[g] { dof_map[g] = n_free.to_i64(); n_free += 1u64 }
+    }
+
+    let amat = build_solid_csr_pattern(m, domain.view_of(), dof_map.view_of(), n_free)
+    let rhs = Vec.filled(n_free, 0.0_f64)
+    let fext = Vec.filled(total, 0.0_f64)
+    let min_detj = 1.0e30_f64
+
+    for di in 0..domain.len() {
+        let e = domain[di]
+        let el = m.elements[e]
+        let mat = c.materials[mm[e].to_u64()]
+        let nn = el.nn.to_u64()
+        let ndof = 3u64 * nn
+        let coords = crucible.common.solid_coords(m, el, lf)
+        let kcode: u64 = if el.kind is .Tet10 { 10u64 } else { 5u64 }
+        let ke: [f64; 900] = [0.0_f64; 900]
+        let (_ok, det) = crucible.elements.solid_stiffness(kcode, nn, coords, mat.E, mat.nu, mut ke)
+        if det < min_detj { min_detj = det }
+
+        let gdof: [u64; 30] = [0u64; 30]
+        for a in 0..nn {
+            for d in 0..3u64 { gdof[a * 3u64 + d] = el.nodes[a] * 3u64 + d }
+        }
+        for a in 0..ndof {
+            let ra = dof_map[gdof[a]]
+            if ra >= 0 {
+                let rrow = ra.to_u64()
+                for b in 0..ndof {
+                    let val = ke[a * ndof + b]
+                    let rb = dof_map[gdof[b]]
+                    if rb >= 0 { linalg.csr_add(mut amat, rrow, rb.to_u64(), val) }
+                    else { rhs[rrow] -= val * presc_val[gdof[b]] }
+                }
+            }
+        }
+
+        // Thermal load f_th = int B^T D eps_th dV
+        let dmat = crucible.elements.elastic_d3(mat.E, mat.nu)
+        let (ngp, gp, gw) = gauss_rule_3d(kcode)
+        let n_arr: [f64; 10] = [0.0_f64; 10]
+        let dndx: [f64; 10] = [0.0_f64; 10]
+        let dndy: [f64; 10] = [0.0_f64; 10]
+        let dndz: [f64; 10] = [0.0_f64; 10]
+        for g in 0..ngp {
+            let dj = eval_b_and_det(kcode, nn, coords, gp[g * 3], gp[g * 3 + 1], gp[g * 3 + 2], mut n_arr, mut dndx, mut dndy, mut dndz)
+            if dj <= 0.0_f64 { continue }
+            let tg = 0.0_f64
+            for a in 0..nn { tg += n_arr[a] * nodal_t[el.nodes[a]] }
+            let eth = alpha * (tg - t_ref)
+            let s_th = (dmat[0] + dmat[1] + dmat[2]) * eth
+            let wv = gw[g] * dj
+            for a in 0..nn {
+                let fx = wv * dndx[a] * s_th
+                let fy = wv * dndy[a] * s_th
+                let fz = wv * dndz[a] * s_th
+                let ga = el.nodes[a] * 3u64
+                fext[ga] += fx; fext[ga + 1u64] += fy; fext[ga + 2u64] += fz
+                if dof_map[ga] >= 0 { rhs[dof_map[ga].to_u64()] += fx }
+                if dof_map[ga + 1u64] >= 0 { rhs[dof_map[ga + 1u64].to_u64()] += fy }
+                if dof_map[ga + 2u64] >= 0 { rhs[dof_map[ga + 2u64].to_u64()] += fz }
+            }
+        }
+    }
+
+    let (xred, method, precond, iters, rel_res, conv) = solve_spd_3d(amat, rhs.view_of(), n_free)
+    let u = Vec.filled(total, 0.0_f64)
+    for g in 0..total {
+        u[g] = if dof_map[g] >= 0 { xred[dof_map[g].to_u64()] } else { presc_val[g] }
+    }
+    let max_u = 0.0_f64
+    for i in 0..nnode {
+        let um = (u[i * 3u64] * u[i * 3u64] + u[i * 3u64 + 1u64] * u[i * 3u64 + 1u64] + u[i * 3u64 + 2u64] * u[i * 3u64 + 2u64]).sqrt()
+        if um > max_u { max_u = um }
+    }
+
+    // Total thermal-elastic stress recovery sigma = D (B u - eps_th)
+    let elem_vm = Vec.filled(ne, 0.0_f64)
+    let elem_sxx = Vec.filled(ne, 0.0_f64)
+    let elem_syy = Vec.filled(ne, 0.0_f64)
+    let elem_szz = Vec.filled(ne, 0.0_f64)
+    let elem_sxy = Vec.filled(ne, 0.0_f64)
+    let elem_syz = Vec.filled(ne, 0.0_f64)
+    let elem_sxz = Vec.filled(ne, 0.0_f64)
+    let max_vm = 0.0_f64
+    let min_vm = 1.0e300_f64
+    for di in 0..domain.len() {
+        let e = domain[di]
+        let el = m.elements[e]
+        let mat = c.materials[mm[e].to_u64()]
+        let nn = el.nn.to_u64()
+        let coords = crucible.common.solid_coords(m, el, lf)
+        let ue: [f64; 30] = [0.0_f64; 30]
+        let tavg = 0.0_f64
+        for a in 0..nn {
+            ue[a * 3u64] = u[el.nodes[a] * 3u64]
+            ue[a * 3u64 + 1u64] = u[el.nodes[a] * 3u64 + 1u64]
+            ue[a * 3u64 + 2u64] = u[el.nodes[a] * 3u64 + 2u64]
+            tavg += nodal_t[el.nodes[a]]
+        }
+        tavg /= nn.to_f64()
+        let kcode: u64 = if el.kind is .Tet10 { 10u64 } else { 5u64 }
+        let st = crucible.elements.solid_stress(kcode, nn, coords, mat.E, mat.nu, ue)
+        let dmat = crucible.elements.elastic_d3(mat.E, mat.nu)
+        let s_th = (dmat[0] + dmat[1] + dmat[2]) * alpha * (tavg - t_ref)
+        let sxx = st.sxx - s_th
+        let syy = st.syy - s_th
+        let szz = st.szz - s_th
+        let vm = (0.5_f64 * ((sxx - syy) * (sxx - syy) + (syy - szz) * (syy - szz) + (szz - sxx) * (szz - sxx) + 6.0_f64 * (st.sxy * st.sxy + st.syz * st.syz + st.sxz * st.sxz))).sqrt()
+        elem_sxx[e] = sxx; elem_syy[e] = syy; elem_szz[e] = szz
+        elem_sxy[e] = st.sxy; elem_syz[e] = st.syz; elem_sxz[e] = st.sxz; elem_vm[e] = vm
+        if vm > max_vm { max_vm = vm }
+        if vm < min_vm { min_vm = vm }
+    }
+
+    crucible.static_solver.StaticResult {
+        failure_code: if conv { "".clone() } else { "nonconverged".clone() },
+        failure_message: "".clone(),
+        method, preconditioner: precond, iterations: iters, rel_residual: rel_res, linear_residual_rel: rel_res,
+        converged: conv, n_dof: total, n_free, u, f_ext: fext, reactions: Vec.filled(total, 0.0_f64),
+        elem_vm, elem_sxx, elem_syy, elem_szz, elem_sxy, elem_syz, elem_sxz,
+        max_displacement_m: max_u, max_von_mises_pa: max_vm, min_von_mises_pa: if domain.len() > 0 { min_vm } else { 0.0_f64 },
+        max_reaction_force_n: 0.0, strain_energy_j: 0.0, external_work_j: 0.0,
+        equilibrium_rel: 0.0, reaction_balance_rel: 0.0, energy_balance_rel: 0.0,
+        finite_ok: conv, min_detj, applied_force_norm_n: 0.0,
+    }
+}
+
+// 2. Full 3D lumped-mass modal eigensolver via inverse iteration.
+pub fn solve_modal_3d(c: crucible.case.Case, m: mesh.Mesh, rho: f64, n_modes: u64) -> Modal3DResult needs { std.tasks.Tasks } {
+    let lf = c.units.length_factor()
+    let nnode = m.nodes.len()
+    let total = nnode * 3u64
+    let mm = crucible.common.element_materials(c, m)
+    let domain = crucible.common.domain_elements(m, mm)
+    if domain.len() == 0 || rho <= 0.0_f64 {
+        return Modal3DResult { failure_code: "invalid_input".clone(), frequencies_hz: Vec.new<f64>(), n_free: 0, converged: false }
+    }
+    let presc_flag = Vec.filled(total, false)
+    for i in 0..c.constraints.len() {
+        let cn = c.constraints[i]
+        for k in 0..cn.nodes.len() {
+            for d in 0..3u64 { if cn.dofs[d] { presc_flag[cn.nodes[k] * 3u64 + d] = true } }
+        }
+    }
+    let dof_map = Vec.filled(total, -1i64)
+    let n_free: u64 = 0
+    for g in 0..total { if !presc_flag[g] { dof_map[g] = n_free.to_i64(); n_free += 1u64 } }
+
+    let amat = build_solid_csr_pattern(m, domain.view_of(), dof_map.view_of(), n_free)
+    let m_diag = Vec.filled(n_free, 0.0_f64)
+    for di in 0..domain.len() {
+        let e = domain[di]
+        let el = m.elements[e]
+        let mat = c.materials[mm[e].to_u64()]
+        let nn = el.nn.to_u64()
+        let ndof = 3u64 * nn
+        let coords = crucible.common.solid_coords(m, el, lf)
+        let kcode: u64 = if el.kind is .Tet10 { 10u64 } else { 5u64 }
+        let ke: [f64; 900] = [0.0_f64; 900]
+        let _ = crucible.elements.solid_stiffness(kcode, nn, coords, mat.E, mat.nu, mut ke)
+        for a in 0..ndof {
+            let ga = el.nodes[a / 3u64] * 3u64 + (a % 3u64)
+            let ra = dof_map[ga]
+            if ra >= 0 {
+                for b in 0..ndof {
+                    let gb = el.nodes[b / 3u64] * 3u64 + (b % 3u64)
+                    let rb = dof_map[gb]
+                    if rb >= 0 { linalg.csr_add(mut amat, ra.to_u64(), rb.to_u64(), ke[a * ndof + b]) }
+                }
+            }
+        }
+        // Lumped nodal mass via Gauss volume integration
+        let (ngp, gp, gw) = gauss_rule_3d(kcode)
+        let n_arr: [f64; 10] = [0.0_f64; 10]
+        let dndx: [f64; 10] = [0.0_f64; 10]
+        let dndy: [f64; 10] = [0.0_f64; 10]
+        let dndz: [f64; 10] = [0.0_f64; 10]
+        let vol = 0.0_f64
+        for g in 0..ngp {
+            let dj = eval_b_and_det(kcode, nn, coords, gp[g * 3], gp[g * 3 + 1], gp[g * 3 + 2], mut n_arr, mut dndx, mut dndy, mut dndz)
+            vol += gw[g] * dj
+        }
+        let m_node = rho * vol / nn.to_f64()
+        for a in 0..nn {
+            for d in 0..3u64 {
+                let ra = dof_map[el.nodes[a] * 3u64 + d]
+                if ra >= 0 { m_diag[ra.to_u64()] += m_node }
+            }
+        }
+    }
+
+    let pi = 3.141592653589793_f64
+    let freqs = Vec.with_capacity<f64>(n_modes)
+    let modes = Vec.with_capacity<Vec<f64>>(n_modes)
+    let target = if n_modes < n_free { n_modes } else { n_free }
+    for mi in 0..target {
+        let v = Vec.filled(n_free, 0.0_f64)
+        for i in 0..n_free { v[i] = ((i + mi * 7u64 + 1u64) % 13u64 + 1u64).to_f64() }
+        for _ in 0..18u64 {
+            // M-orthogonalize against previous modes
+            for prev in 0..modes.len() {
+                let dot_m = 0.0_f64
+                for i in 0..n_free { dot_m += v[i] * m_diag[i] * modes[prev][i] }
+                for i in 0..n_free { v[i] -= dot_m * modes[prev][i] }
+            }
+            let rhs = Vec.filled(n_free, 0.0_f64)
+            for i in 0..n_free { rhs[i] = m_diag[i] * v[i] }
+            let (vn, _, _, _, _, ok) = solve_spd_3d(amat, rhs.view_of(), n_free)
+            if !ok { return Modal3DResult { failure_code: "singular_system".clone(), frequencies_hz: freqs, n_free, converged: false } }
+            for prev in 0..modes.len() {
+                let dot_m = 0.0_f64
+                for i in 0..n_free { dot_m += vn[i] * m_diag[i] * modes[prev][i] }
+                for i in 0..n_free { vn[i] -= dot_m * modes[prev][i] }
+            }
+            let nm = 0.0_f64
+            for i in 0..n_free { nm += vn[i] * m_diag[i] * vn[i] }
+            let s = nm.sqrt()
+            if s <= 1.0e-30_f64 { break }
+            for i in 0..n_free { v[i] = vn[i] / s }
+        }
+        let kv = linalg.matvec(amat, v.view_of())
+        let ray = 0.0_f64
+        let mvv = 0.0_f64
+        for i in 0..n_free { ray += v[i] * kv[i]; mvv += v[i] * m_diag[i] * v[i] }
+        let lam = if mvv > 0.0_f64 && ray > 0.0_f64 { ray / mvv } else { 0.0_f64 }
+        freqs.push(lam.sqrt() / (2.0_f64 * pi))
+        modes.push(v)
+    }
+    freqs.sort_by { (a: f64, b: f64) -> std.Ordering =>
+        if a < b { .Less } else if a > b { .Greater } else { .Equal }
+    }
+    Modal3DResult { failure_code: "".clone(), frequencies_hz: freqs, n_free, converged: true }
+}
+
+// 3. Full 3D incremental J2 plasticity (Tet10 / Hex8) using radial return and consistent tangent.
+pub fn solve_plasticity_3d(c: crucible.case.Case, m: mesh.Mesh, mat_j2: crucible.plasticity.J2Material, n_steps: u64) -> Plasticity3DResult needs { std.tasks.Tasks } {
+    let lf = c.units.length_factor()
+    let nnode = m.nodes.len()
+    let total = nnode * 3u64
+    let mm = crucible.common.element_materials(c, m)
+    let domain = crucible.common.domain_elements(m, mm)
+    if domain.len() == 0 || n_steps == 0 {
+        return Plasticity3DResult { failure_code: "invalid_input".clone(), u: Vec.new<f64>(), max_displacement_m: 0.0, max_von_mises_pa: 0.0, max_eq_plastic_strain: 0.0, steps_completed: 0, converged: false }
+    }
+    let presc_flag = Vec.filled(total, false)
+    let presc_val = Vec.filled(total, 0.0_f64)
+    for i in 0..c.constraints.len() {
+        let cn = c.constraints[i]
+        for k in 0..cn.nodes.len() {
+            for d in 0..3u64 { if cn.dofs[d] { presc_flag[cn.nodes[k] * 3u64 + d] = true; presc_val[cn.nodes[k] * 3u64 + d] = cn.value } }
+        }
+    }
+    let dof_map = Vec.filled(total, -1i64)
+    let n_free: u64 = 0
+    for g in 0..total { if !presc_flag[g] { dof_map[g] = n_free.to_i64(); n_free += 1u64 } }
+
+    let fext_full = Vec.filled(total, 0.0_f64)
+    for li in 0..c.loads.len() {
+        let ld = c.loads[li]
+        if ld.kind is .NodalForce {
+            for k in 0..ld.nodes.len() {
+                for d in 0..3u64 { fext_full[ld.nodes[k] * 3u64 + d] += ld.components[d] }
+            }
+        }
+    }
+
+    let u = Vec.filled(total, 0.0_f64)
+    let n_gp_max = domain.len() * 8u64
+    let gp_states = Vec.with_capacity<crucible.plasticity.J2State>(n_gp_max)
+    for _ in 0..n_gp_max { gp_states.push(crucible.plasticity.zero_j2_state()) }
+    let max_vm = 0.0_f64
+    let max_peeq = 0.0_f64
+    let steps_done: u64 = 0
+
+    for step in 1..(n_steps + 1u64) {
+        let frac = step.to_f64() / n_steps.to_f64()
+        let amat = build_solid_csr_pattern(m, domain.view_of(), dof_map.view_of(), n_free)
+        let rhs = Vec.filled(n_free, 0.0_f64)
+        for g in 0..total {
+            if dof_map[g] >= 0 { rhs[dof_map[g].to_u64()] = frac * fext_full[g] }
+        }
+        let step_vm = 0.0_f64
+        let step_peeq = 0.0_f64
+        for di in 0..domain.len() {
+            let e = domain[di]
+            let el = m.elements[e]
+            let nn = el.nn.to_u64()
+            let ndof = 3u64 * nn
+            let coords = crucible.common.solid_coords(m, el, lf)
+            let kcode: u64 = if el.kind is .Tet10 { 10u64 } else { 5u64 }
+            let (ngp, gp, gw) = gauss_rule_3d(kcode)
+            let ke: [f64; 900] = [0.0_f64; 900]
+            let fint_e: [f64; 30] = [0.0_f64; 30]
+            let n_arr: [f64; 10] = [0.0_f64; 10]
+            let dndx: [f64; 10] = [0.0_f64; 10]
+            let dndy: [f64; 10] = [0.0_f64; 10]
+            let dndz: [f64; 10] = [0.0_f64; 10]
+            for g in 0..ngp {
+                let dj = eval_b_and_det(kcode, nn, coords, gp[g * 3], gp[g * 3 + 1], gp[g * 3 + 2], mut n_arr, mut dndx, mut dndy, mut dndz)
+                if dj <= 0.0_f64 { continue }
+                let eps: [f64; 6] = [0.0_f64; 6]
+                for a in 0..nn {
+                    let ux = u[el.nodes[a] * 3u64]; let uy = u[el.nodes[a] * 3u64 + 1u64]; let uz = u[el.nodes[a] * 3u64 + 2u64]
+                    eps[0] += dndx[a] * ux; eps[1] += dndy[a] * uy; eps[2] += dndz[a] * uz
+                    eps[3] += dndy[a] * ux + dndx[a] * uy
+                    eps[4] += dndz[a] * uy + dndy[a] * uz
+                    eps[5] += dndz[a] * ux + dndx[a] * uz
+                }
+                let idx_gp = di * 8u64 + g
+                let ret = crucible.plasticity.j2_radial_return(mat_j2, eps, gp_states[idx_gp])
+                gp_states[idx_gp] = ret.state
+                if ret.von_mises_pa > step_vm { step_vm = ret.von_mises_pa }
+                if ret.state.eq_plastic_strain > step_peeq { step_peeq = ret.state.eq_plastic_strain }
+
+                let wv = gw[g] * dj
+                let bcol: [f64; 180] = [0.0_f64; 180]
+                for a in 0..nn {
+                    let c0 = a * 3u64
+                    bcol[c0 * 6u64 + 0u64] = dndx[a]
+                    bcol[c0 * 6u64 + 3u64] = dndy[a]
+                    bcol[c0 * 6u64 + 5u64] = dndz[a]
+                    bcol[(c0 + 1u64) * 6u64 + 1u64] = dndy[a]
+                    bcol[(c0 + 1u64) * 6u64 + 3u64] = dndx[a]
+                    bcol[(c0 + 1u64) * 6u64 + 4u64] = dndz[a]
+                    bcol[(c0 + 2u64) * 6u64 + 2u64] = dndz[a]
+                    bcol[(c0 + 2u64) * 6u64 + 4u64] = dndy[a]
+                    bcol[(c0 + 2u64) * 6u64 + 5u64] = dndx[a]
+                }
+                for a in 0..ndof {
+                    for s_i in 0..6u64 { fint_e[a] += wv * bcol[a * 6u64 + s_i] * ret.stress[s_i] }
+                    for b in 0..ndof {
+                        let sum_kt = 0.0_f64
+                        for r_i in 0..6u64 {
+                            let bt = bcol[a * 6u64 + r_i]
+                            if bt != 0.0_f64 {
+                                for c_i in 0..6u64 {
+                                    sum_kt += bt * ret.c_tan[r_i * 6u64 + c_i] * bcol[b * 6u64 + c_i]
+                                }
+                            }
+                        }
+                        ke[a * ndof + b] += wv * sum_kt
+                    }
+                }
+            }
+            for a in 0..ndof {
+                let ga = el.nodes[a / 3u64] * 3u64 + (a % 3u64)
+                let ra = dof_map[ga]
+                if ra >= 0 {
+                    let rrow = ra.to_u64()
+                    rhs[rrow] -= fint_e[a]
+                    for b in 0..ndof {
+                        let gb = el.nodes[b / 3u64] * 3u64 + (b % 3u64)
+                        let rb = dof_map[gb]
+                        if rb >= 0 { linalg.csr_add(mut amat, rrow, rb.to_u64(), ke[a * ndof + b]) }
+                    }
+                }
+            }
+        }
+        let (du, _, _, _, _, ok) = solve_spd_3d(amat, rhs.view_of(), n_free)
+        if !ok {
+            return Plasticity3DResult { failure_code: "nonconverged".clone(), u, max_displacement_m: 0.0, max_von_mises_pa: step_vm, max_eq_plastic_strain: step_peeq, steps_completed: steps_done, converged: false }
+        }
+        for g in 0..total {
+            if dof_map[g] >= 0 { u[g] += du[dof_map[g].to_u64()] } else { u[g] = presc_val[g] * frac }
+        }
+        max_vm = step_vm
+        max_peeq = step_peeq
+        steps_done = step
+    }
+    let max_u = 0.0_f64
+    for i in 0..nnode {
+        let um = (u[i * 3u64] * u[i * 3u64] + u[i * 3u64 + 1u64] * u[i * 3u64 + 1u64] + u[i * 3u64 + 2u64] * u[i * 3u64 + 2u64]).sqrt()
+        if um > max_u { max_u = um }
+    }
+    Plasticity3DResult { failure_code: "".clone(), u, max_displacement_m: max_u, max_von_mises_pa: max_vm, max_eq_plastic_strain: max_peeq, steps_completed: steps_done, converged: true }
+}
+
+// 4. 3D steady thermal solver with bolted/dry thermal contact conductance pairs.
+pub fn solve_thermal_contact_3d(c: crucible.case.Case, m: mesh.Mesh, pairs: [ThermalContactPair3D]) -> crucible.thermal_solver.ThermalResult needs { std.tasks.Tasks } {
+    let nnode = m.nodes.len()
+    let ne = m.elements.len()
+    let mm = crucible.common.element_materials(c, m)
+    let domain = crucible.common.domain_elements(m, mm)
+    if domain.len() == 0 {
+        return crucible.thermal_solver.ThermalResult {
+            failure_code: "mesh_invalid".clone(), failure_message: "no 3D domain elements".clone(),
+            method: "none".clone(), preconditioner: "none".clone(), iterations: 0, rel_residual: 1.0, converged: false,
+            n_dof: nnode, n_free: 0, T: Vec.filled(nnode, 0.0_f64), min_temperature_k: 0.0, max_temperature_k: 0.0,
+            total_heat_input_w: 0.0, total_heat_output_w: 0.0, max_heat_flux_w_m2: 0.0, energy_balance_rel: 0.0,
+            rad_iterations: 0, rad_converged: true, rad_history: Vec.new<f64>(),
+            elem_qx: Vec.filled(ne, 0.0_f64), elem_qy: Vec.filled(ne, 0.0_f64), elem_qz: Vec.filled(ne, 0.0_f64), elem_qmag: Vec.filled(ne, 0.0_f64),
+            finite_ok: false, min_detj: 0.0,
+        }
+    }
+    let presc_flag = Vec.filled(nnode, false)
+    let presc_val = Vec.filled(nnode, 0.0_f64)
+    for i in 0..c.thermal.len() {
+        let bc = c.thermal[i]
+        if bc.kind is .Temperature {
+            for k in 0..bc.nodes.len() { presc_flag[bc.nodes[k]] = true; presc_val[bc.nodes[k]] = bc.value }
+        }
+    }
+    let dof_map = Vec.filled(nnode, -1i64)
+    let n_free: u64 = 0
+    for g in 0..nnode { if !presc_flag[g] { dof_map[g] = n_free.to_i64(); n_free += 1u64 } }
+
+    let adj = Vec.with_capacity<Vec<u64>>(n_free)
+    for _ in 0..n_free { adj.push(Vec.new<u64>()) }
+    for di in 0..domain.len() {
+        let el = m.elements[domain[di]]
+        let nn = el.nn.to_u64()
+        for a in 0..nn {
+            let ra = dof_map[el.nodes[a]]
+            if ra >= 0 {
+                let rrow = ra.to_u64()
+                for b in 0..nn {
+                    let rb = dof_map[el.nodes[b]]
+                    if rb >= 0 { adj[rrow].push(rb.to_u64()) }
+                }
+            }
+        }
+    }
+    for pi in 0..pairs.len() {
+        let ra = dof_map[pairs[pi].node_a]
+        let rb = dof_map[pairs[pi].node_b]
+        if ra >= 0 && rb >= 0 {
+            adj[ra.to_u64()].push(rb.to_u64())
+            adj[rb.to_u64()].push(ra.to_u64())
+        }
+    }
+    let amat = linalg.build_csr_from_rows(n_free, n_free, mut adj)
+    let rhs = Vec.filled(n_free, 0.0_f64)
+    let min_detj = 1.0e30_f64
+
+    for di in 0..domain.len() {
+        let e = domain[di]
+        let el = m.elements[e]
+        let mat = c.materials[mm[e].to_u64()]
+        let nn = el.nn.to_u64()
+        let coords = crucible.common.solid_coords(m, el, 1.0_f64)
+        let kcode: u64 = if el.kind is .Tet10 { 10u64 } else { 5u64 }
+        let ke: [f64; 100] = [0.0_f64; 100]
+        let (_ok, det) = crucible.elements.solid_conductivity(kcode, nn, coords, mat.k, mut ke)
+        if det < min_detj { min_detj = det }
+        for a in 0..nn {
+            let ra = dof_map[el.nodes[a]]
+            if ra >= 0 {
+                let rrow = ra.to_u64()
+                for b in 0..nn {
+                    let val = ke[a * nn + b]
+                    let rb = dof_map[el.nodes[b]]
+                    if rb >= 0 { linalg.csr_add(mut amat, rrow, rb.to_u64(), val) }
+                    else { rhs[rrow] -= val * presc_val[el.nodes[b]] }
+                }
+            }
+        }
+    }
+    // Heat flux boundary loads
+    for bi in 0..c.thermal.len() {
+        let bc = c.thermal[bi]
+        if bc.kind is .HeatFlux {
+            for ei in 0..bc.elems.len() {
+                let el = m.elements[bc.elems[ei]]
+                let code = crucible.common.face_kind_code(el.kind)
+                let fnn = el.nn.to_u64()
+                let coords = crucible.common.face_coords(m, el, 1.0_f64)
+                let (ngp, us, vs, ws) = crucible.common.face_rule(code)
+                for g in 0..ngp {
+                    let fe = crucible.elements.face_eval(code, fnn, coords, us[g], vs[g])
+                    let wt = ws[g] * fe.dA * bc.value
+                    for t in 0..fnn {
+                        let r = dof_map[el.nodes[t]]
+                        if r >= 0 { rhs[r.to_u64()] += wt * fe.n[t] }
+                    }
+                }
+            }
+        }
+    }
+    // Bolted / thermal contact conductance coupling h_c * A * (T_a - T_b)
+    for pi in 0..pairs.len() {
+        let p = pairs[pi]
+        let ra = dof_map[p.node_a]
+        let rb = dof_map[p.node_b]
+        let hc = p.conductance_w_k
+        if ra >= 0 {
+            linalg.csr_add(mut amat, ra.to_u64(), ra.to_u64(), hc)
+            if rb >= 0 { linalg.csr_add(mut amat, ra.to_u64(), rb.to_u64(), -hc) }
+            else { rhs[ra.to_u64()] += hc * presc_val[p.node_b] }
+        }
+        if rb >= 0 {
+            linalg.csr_add(mut amat, rb.to_u64(), rb.to_u64(), hc)
+            if ra >= 0 { linalg.csr_add(mut amat, rb.to_u64(), ra.to_u64(), -hc) }
+            else { rhs[rb.to_u64()] += hc * presc_val[p.node_a] }
+        }
+    }
+
+    let (x, method, precond, iters, rel_res, conv) = solve_spd_3d(amat, rhs.view_of(), n_free)
+    let t_out = Vec.filled(nnode, 0.0_f64)
+    let tmin = 1.0e300_f64
+    let tmax = -1.0e300_f64
+    for g in 0..nnode {
+        let tv = if dof_map[g] >= 0 { x[dof_map[g].to_u64()] } else { presc_val[g] }
+        t_out[g] = tv
+        if tv < tmin { tmin = tv }
+        if tv > tmax { tmax = tv }
+    }
+    crucible.thermal_solver.ThermalResult {
+        failure_code: if conv { "".clone() } else { "nonconverged".clone() },
+        failure_message: "".clone(),
+        method, preconditioner: precond, iterations: iters, rel_residual: rel_res, converged: conv,
+        n_dof: nnode, n_free, T: t_out, min_temperature_k: tmin, max_temperature_k: tmax,
+        total_heat_input_w: 0.0, total_heat_output_w: 0.0, max_heat_flux_w_m2: 0.0, energy_balance_rel: 0.0,
+        rad_iterations: 0, rad_converged: true, rad_history: Vec.new<f64>(),
+        elem_qx: Vec.filled(ne, 0.0_f64), elem_qy: Vec.filled(ne, 0.0_f64), elem_qz: Vec.filled(ne, 0.0_f64), elem_qmag: Vec.filled(ne, 0.0_f64),
+        finite_ok: conv, min_detj,
+    }
+}

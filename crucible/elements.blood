@@ -44,13 +44,13 @@ pub struct EdgeEval {
     pub ds: f64
 }
 
-fn det3(j: [f64; 9]) -> f64 {
+pub fn det3(j: [f64; 9]) -> f64 {
     j[0] * (j[4] * j[8] - j[5] * j[7])
         - j[1] * (j[3] * j[8] - j[5] * j[6])
         + j[2] * (j[3] * j[7] - j[4] * j[6])
 }
 
-fn inv3(j: [f64; 9], det: f64) -> [f64; 9] {
+pub fn inv3(j: [f64; 9], det: f64) -> [f64; 9] {
     let inv: [f64; 9] = [0.0_f64; 9]
     let id = 1.0_f64 / det
     inv[0] = (j[4] * j[8] - j[5] * j[7]) * id
@@ -65,7 +65,7 @@ fn inv3(j: [f64; 9], det: f64) -> [f64; 9] {
     inv
 }
 
-fn elastic_d3(E: f64, nu: f64) -> [f64; 36] {
+pub fn elastic_d3(E: f64, nu: f64) -> [f64; 36] {
     let d: [f64; 36] = [0.0_f64; 36]
     let f = E / ((1.0_f64 + nu) * (1.0_f64 - 2.0_f64 * nu))
     let c1 = f * (1.0_f64 - nu)
@@ -94,7 +94,7 @@ fn elastic_d2(E: f64, nu: f64, plane_stress: bool) -> [f64; 9] {
     d
 }
 
-fn shape_solid(kind: u64, xi: f64, eta: f64, zeta: f64, mut n: [f64; 10], mut dn: [f64; 30]) {
+pub fn shape_solid(kind: u64, xi: f64, eta: f64, zeta: f64, mut n: [f64; 10], mut dn: [f64; 30]) {
     for i in 0..10u64 { n[i] = 0.0_f64 }
     for i in 0..30u64 { dn[i] = 0.0_f64 }
     if kind == 5 {

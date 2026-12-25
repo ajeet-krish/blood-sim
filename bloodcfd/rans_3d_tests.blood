@@ -1,0 +1,71 @@
+namespace bloodcfd.rans_3d_tests
+
+test "test_3d_sa_rans_channel" {
+    let regs = Vec.filled(24u64, 0u32)
+    let grid = bloodcfd.fvm.build_cartesian_fvm(4u64, 3u64, 2u64, 0.04_f64, 0.03_f64, 0.02_f64, regs.view_of())
+    let bcs = Vec.new<bloodcfd.fvm.PatchFlowBc>()
+    bcs.push(bloodcfd.fvm.PatchFlowBc { patch_id: 0u32, kind: .VelocityInlet, vel: [2.0_f64, 0.0_f64, 0.0_f64], pressure_pa: 0.0_f64 })
+    bcs.push(bloodcfd.fvm.PatchFlowBc { patch_id: 1u32, kind: .PressureOutlet, vel: [0.0_f64, 0.0_f64, 0.0_f64], pressure_pa: 0.0_f64 })
+    bcs.push(bloodcfd.fvm.PatchFlowBc { patch_id: 2u32, kind: .NoSlipWall, vel: [0.0_f64, 0.0_f64, 0.0_f64], pressure_pa: 0.0_f64 })
+    bcs.push(bloodcfd.fvm.PatchFlowBc { patch_id: 3u32, kind: .NoSlipWall, vel: [0.0_f64, 0.0_f64, 0.0_f64], pressure_pa: 0.0_f64 })
+    bcs.push(bloodcfd.fvm.PatchFlowBc { patch_id: 4u32, kind: .Symmetry, vel: [0.0_f64, 0.0_f64, 0.0_f64], pressure_pa: 0.0_f64 })
+    bcs.push(bloodcfd.fvm.PatchFlowBc { patch_id: 5u32, kind: .Symmetry, vel: [0.0_f64, 0.0_f64, 0.0_f64], pressure_pa: 0.0_f64 })
+    let cfg = bloodcfd.fvm.default_simple_config()
+    let sol = bloodcfd.rans_3d.solve_rans_3d(grid, 998.0_f64, 0.001_f64, bcs.view_of(), cfg, 1.0e-4_f64)
+    assert sol.converged
+    assert sol.max_mu_t > 0.0_f64
+    assert sol.nu_tilde.len() == 24u64
+}
+
+test "test_3d_cht_fluid_solid_cold_plate" {
+    // 4x2x2 grid: bottom half (j=0) is fluid (region 0), top half (j=1) is aluminum solid (region 1)
+    let regs = Vec.with_capacity<u32>(16)
+    for k in 0..2u64 {
+        for j in 0..2u64 {
+            for _i in 0..4u64 {
+                regs.push(if j == 0u64 { 0u32 } else { 1u32 })
+            }
+        }
+    }
+    let grid = bloodcfd.fvm.build_cartesian_fvm(4u64, 2u64, 2u64, 0.04_f64, 0.02_f64, 0.02_f64, regs.view_of())
+    let bcs = Vec.new<bloodcfd.fvm.PatchFlowBc>()
+    bcs.push(bloodcfd.fvm.PatchFlowBc { patch_id: 0u32, kind: .VelocityInlet, vel: [1.0_f64, 0.0_f64, 0.0_f64], pressure_pa: 0.0_f64 })
+    bcs.push(bloodcfd.fvm.PatchFlowBc { patch_id: 1u32, kind: .PressureOutlet, vel: [0.0_f64, 0.0_f64, 0.0_f64], pressure_pa: 0.0_f64 })
+    bcs.push(bloodcfd.fvm.PatchFlowBc { patch_id: 2u32, kind: .NoSlipWall, vel: [0.0_f64, 0.0_f64, 0.0_f64], pressure_pa: 0.0_f64 })
+    bcs.push(bloodcfd.fvm.PatchFlowBc { patch_id: 3u32, kind: .NoSlipWall, vel: [0.0_f64, 0.0_f64, 0.0_f64], pressure_pa: 0.0_f64 })
+    bcs.push(bloodcfd.fvm.PatchFlowBc { patch_id: 4u32, kind: .Symmetry, vel: [0.0_f64, 0.0_f64, 0.0_f64], pressure_pa: 0.0_f64 })
+    bcs.push(bloodcfd.fvm.PatchFlowBc { patch_id: 5u32, kind: .Symmetry, vel: [0.0_f64, 0.0_f64, 0.0_f64], pressure_pa: 0.0_f64 })
+    let cfg = bloodcfd.fvm.default_simple_config()
+    let flow = bloodcfd.fvm.solve_simple_laminar(grid.clone(), 998.0_f64, 0.001_f64, bcs.view_of(), cfg)
+    let q_vol = Vec.filled(16u64, 0.0_f64)
+    for idx in 0..16u64 {
+        if regs[idx] == 1u32 { q_vol[idx] = 2.0e6_f64 }
+    }
+    let cht_cfg = bloodcfd.rans_3d.Cht3DConfig { max_iter: 1000u64, tol: 1.0e-9_f64, k_fluid: 0.6_f64, k_solid: 200.0_f64, rho_fluid: 998.0_f64, cp_fluid: 4184.0_f64, t_inlet_k: 300.0_f64 }
+    let res = bloodcfd.rans_3d.solve_cht_3d(grid, flow, bcs.view_of(), q_vol.view_of(), cht_cfg)
+    assert res.converged
+    assert res.mean_t_solid_k > res.mean_t_fluid_k
+    assert res.min_t_k >= 299.9_f64
+}
+
+test "test_3d_compressible_hllc_shock" {
+    let gas = bloodcfd.compressible.air_ideal()
+    let nx = 12u64; let ny = 2u64; let nz = 2u64
+    let n = nx * ny * nz
+    let init = Vec.with_capacity<bloodcfd.rans_3d.Cons3D>(n)
+    for k in 0..nz {
+        for j in 0..ny {
+            for i in 0..nx {
+                let p = if i < 6u64 { 1.0e5_f64 } else { 0.1e5_f64 }
+                let rho = if i < 6u64 { 1.0_f64 } else { 0.125_f64 }
+                let e = p / (gas.gamma - 1.0_f64)
+                init.push(bloodcfd.rans_3d.Cons3D { rho, rhou: 0.0_f64, rhov: 0.0_f64, rhow: 0.0_f64, e })
+            }
+        }
+    }
+    let out = bloodcfd.rans_3d.solve_compressible_3d(nx, ny, nz, 0.01_f64, 0.01_f64, 0.01_f64, init.view_of(), gas, 0.4_f64, 15u64)
+    assert out.converged
+    assert out.max_mach > 0.2_f64
+    assert out.min_rho > 0.0_f64
+    assert out.min_p > 0.0_f64
+}

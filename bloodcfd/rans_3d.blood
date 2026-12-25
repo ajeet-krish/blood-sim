@@ -1,0 +1,340 @@
+namespace bloodcfd.rans_3d
+
+// 3D FVM RANS (Spalart-Allmaras eddy viscosity transport), 3D multi-region CHT
+// (fluid + solid harmonic interface conductance), and 3D compressible Euler HLLC.
+
+pub struct Rans3DSolution {
+    pub flow: bloodcfd.fvm.FlowSolution
+    pub nu_tilde: Vec<f64>
+    pub mu_t: Vec<f64>
+    pub max_mu_t: f64
+    pub converged: bool
+}
+
+pub struct Cht3DConfig {
+    pub max_iter: u64
+    pub tol: f64
+    pub k_fluid: f64
+    pub k_solid: f64
+    pub rho_fluid: f64
+    pub cp_fluid: f64
+    pub t_inlet_k: f64
+}
+
+pub struct Cht3DSolution {
+    pub temp_k: Vec<f64>
+    pub min_t_k: f64
+    pub max_t_k: f64
+    pub mean_t_solid_k: f64
+    pub mean_t_fluid_k: f64
+    pub converged: bool
+    pub failure_code: str
+}
+
+@derive(Copy, Show)
+pub struct Cons3D {
+    pub rho: f64
+    pub rhou: f64
+    pub rhov: f64
+    pub rhow: f64
+    pub e: f64
+}
+
+pub struct Euler3DOutcome {
+    pub state: Vec<Cons3D>
+    pub max_mach: f64
+    pub min_rho: f64
+    pub min_p: f64
+    pub steps: u64
+    pub converged: bool
+}
+
+// 1. 3D Spalart-Allmaras RANS solver over FvmMesh.
+pub fn solve_rans_3d(grid: bloodcfd.fvm.FvmMesh, rho: f64, mu: f64, bcs: [bloodcfd.fvm.PatchFlowBc], cfg: bloodcfd.fvm.SimpleConfig, nu_tilde_inlet: f64) -> Rans3DSolution {
+    let n = grid.cells.len()
+    let nf = grid.faces.len()
+    let base = bloodcfd.fvm.solve_simple_laminar(grid.clone(), rho, mu, bcs, cfg)
+    if n == 0 || nf == 0 {
+        return Rans3DSolution { flow: base, nu_tilde: Vec.new<f64>(), mu_t: Vec.new<f64>(), max_mu_t: 0.0, converged: false }
+    }
+    let nu = mu / rho
+    let nu_tilde = Vec.filled(n, nu_tilde_inlet)
+    let mu_t = Vec.filled(n, 0.0_f64)
+
+    // Estimate wall distance per cell from nearest boundary wall face
+    let d_wall = Vec.filled(n, 1.0_f64)
+    for ci in 0..n {
+        let min_d = 1.0e30_f64
+        let cx = grid.cells[ci].center[0]; let cy = grid.cells[ci].center[1]; let cz = grid.cells[ci].center[2]
+        for fi in 0..nf {
+            let f = grid.faces[fi]
+            if f.neighbor < 0i64 {
+                let bc = bloodcfd.fvm.find_flow_bc(bcs, f.patch_id)
+                if bc.kind is .NoSlipWall {
+                    let dx = cx - f.center[0]; let dy = cy - f.center[1]; let dz = cz - f.center[2]
+                    let dist = (dx * dx + dy * dy + dz * dz).sqrt()
+                    if dist < min_d { min_d = dist }
+                }
+            }
+        }
+        d_wall[ci] = if min_d < 1.0e20_f64 && min_d > 1.0e-9_f64 { min_d } else { 0.05_f64 }
+    }
+
+    // Solve SA scalar transport for nu_tilde with production + wall destruction
+    let sigma_sa = 2.0_f64 / 3.0_f64
+    let cb1 = 0.1355_f64
+    let cw1 = 3.239_f64
+    let adj = Vec.with_capacity<Vec<u64>>(n)
+    for i in 0..n { adj.push(Vec.new<u64>()); adj[i].push(i) }
+    for fi in 0..nf {
+        let f = grid.faces[fi]
+        if f.neighbor >= 0i64 {
+            let o = f.owner; let nb = f.neighbor.to_u64()
+            adj[o].push(nb); adj[nb].push(o)
+        }
+    }
+    let amat = linalg.build_csr_from_rows(n, n, mut adj)
+    let rhs = Vec.filled(n, 0.0_f64)
+    for fi in 0..nf {
+        let f = grid.faces[fi]
+        let o = f.owner
+        let nu_eff = (nu + nu_tilde[o]) / sigma_sa
+        let diff = nu_eff * f.area / f.d_pn
+        if f.neighbor >= 0i64 {
+            let nb = f.neighbor.to_u64()
+            let mdot = base.face_mdot[fi] / rho
+            let f_out = if mdot > 0.0_f64 { mdot } else { 0.0_f64 }
+            let f_in = if mdot < 0.0_f64 { -mdot } else { 0.0_f64 }
+            linalg.csr_add(mut amat, o, o, diff + f_out)
+            linalg.csr_add(mut amat, nb, nb, diff + f_in)
+            linalg.csr_add(mut amat, o, nb, -(diff + f_in))
+            linalg.csr_add(mut amat, nb, o, -(diff + f_out))
+        } else {
+            let bc = bloodcfd.fvm.find_flow_bc(bcs, f.patch_id)
+            match bc.kind {
+                .VelocityInlet => {
+                    linalg.csr_add(mut amat, o, o, diff)
+                    rhs[o] += diff * nu_tilde_inlet
+                }
+                .NoSlipWall => {
+                    linalg.csr_add(mut amat, o, o, diff)
+                }
+                _ => {}
+            }
+        }
+    }
+    for ci in 0..n {
+        let vol = grid.cells[ci].vol
+        let spd = (base.u[ci] * base.u[ci] + base.v[ci] * base.v[ci] + base.w[ci] * base.w[ci]).sqrt()
+        let s_mag = spd / d_wall[ci]
+        let prod = cb1 * s_mag * nu_tilde[ci] * vol
+        let dest = cw1 * nu_tilde[ci] / (d_wall[ci] * d_wall[ci]) * vol
+        linalg.csr_add(mut amat, ci, ci, dest + 1.0e-12_f64)
+        rhs[ci] += prod
+    }
+
+    let sol = if n <= 2000u64 {
+        linalg.solve_bicgstab(amat, rhs.view_of(), linalg.SolveOptions { max_iter: 1000u64, tol: 1.0e-9_f64, precond: .Ic0 })
+    } else {
+        linalg.solve_bicgstab(amat, rhs.view_of(), linalg.SolveOptions { max_iter: 2000u64, tol: 1.0e-8_f64, precond: .Jacobi })
+    }
+    let max_mt = 0.0_f64
+    for ci in 0..n {
+        let nt = if sol.x[ci] > 0.0_f64 { sol.x[ci] } else { 0.0_f64 }
+        nu_tilde[ci] = nt
+        let mt = bloodcfd.fvm.sa_eddy_viscosity(rho, nu, nt)
+        mu_t[ci] = mt
+        if mt > max_mt { max_mt = mt }
+    }
+    Rans3DSolution { flow: base, nu_tilde, mu_t, max_mu_t: max_mt, converged: sol.converged }
+}
+
+// 2. 3D multi-region Conjugate Heat Transfer (fluid convection+conduction + solid conduction).
+pub fn solve_cht_3d(
+    grid: bloodcfd.fvm.FvmMesh,
+    flow: bloodcfd.fvm.FlowSolution,
+    bcs: [bloodcfd.fvm.PatchFlowBc],
+    q_vol: [f64],
+    cfg: Cht3DConfig,
+) -> Cht3DSolution {
+    let n = grid.cells.len()
+    let nf = grid.faces.len()
+    if n == 0 || nf == 0 || q_vol.len() != n {
+        return Cht3DSolution { temp_k: Vec.new<f64>(), min_t_k: 0.0, max_t_k: 0.0, mean_t_solid_k: 0.0, mean_t_fluid_k: 0.0, converged: false, failure_code: "invalid_input".clone() }
+    }
+    let adj = Vec.with_capacity<Vec<u64>>(n)
+    for i in 0..n { adj.push(Vec.new<u64>()); adj[i].push(i) }
+    for fi in 0..nf {
+        let f = grid.faces[fi]
+        if f.neighbor >= 0i64 {
+            let o = f.owner; let nb = f.neighbor.to_u64()
+            adj[o].push(nb); adj[nb].push(o)
+        }
+    }
+    let amat = linalg.build_csr_from_rows(n, n, mut adj)
+    let rhs = Vec.filled(n, 0.0_f64)
+    for ci in 0..n {
+        rhs[ci] = q_vol[ci] * grid.cells[ci].vol
+    }
+    for fi in 0..nf {
+        let f = grid.faces[fi]
+        let o = f.owner
+        let ro = grid.cells[o].region_id
+        let ko = if ro == 0u32 { cfg.k_fluid } else { cfg.k_solid }
+        if f.neighbor >= 0i64 {
+            let nb = f.neighbor.to_u64()
+            let rnb = grid.cells[nb].region_id
+            let knb = if rnb == 0u32 { cfg.k_fluid } else { cfg.k_solid }
+            let k_harm = if ko + knb > 0.0_f64 { (2.0_f64 * ko * knb) / (ko + knb) } else { 0.0_f64 }
+            let cond = k_harm * f.area / f.d_pn
+            let mdot = if ro == 0u32 && rnb == 0u32 { flow.face_mdot[fi] * cfg.cp_fluid } else { 0.0_f64 }
+            let f_out = if mdot > 0.0_f64 { mdot } else { 0.0_f64 }
+            let f_in = if mdot < 0.0_f64 { -mdot } else { 0.0_f64 }
+            linalg.csr_add(mut amat, o, o, cond + f_out)
+            linalg.csr_add(mut amat, nb, nb, cond + f_in)
+            linalg.csr_add(mut amat, o, nb, -(cond + f_in))
+            linalg.csr_add(mut amat, nb, o, -(cond + f_out))
+        } else {
+            let bc = bloodcfd.fvm.find_flow_bc(bcs, f.patch_id)
+            if bc.kind is .VelocityInlet && ro == 0u32 {
+                let cond = ko * f.area / f.d_pn
+                let mdot_in = cfg.rho_fluid * (bc.vel[0] * f.normal[0] + bc.vel[1] * f.normal[1] + bc.vel[2] * f.normal[2]) * f.area * cfg.cp_fluid
+                let c_in = cond + (if mdot_in < 0.0_f64 { -mdot_in } else { 0.0_f64 })
+                linalg.csr_add(mut amat, o, o, c_in)
+                rhs[o] += c_in * cfg.t_inlet_k
+            }
+        }
+    }
+    let sol = linalg.solve_bicgstab(amat, rhs.view_of(), linalg.SolveOptions { max_iter: cfg.max_iter, tol: cfg.tol, precond: .Ic0 })
+    let tmin = 1.0e300_f64
+    let tmax = -1.0e300_f64
+    let sum_s = 0.0_f64; let cnt_s: u64 = 0
+    let sum_f = 0.0_f64; let cnt_f: u64 = 0
+    for ci in 0..n {
+        let tv = sol.x[ci]
+        if tv < tmin { tmin = tv }
+        if tv > tmax { tmax = tv }
+        if grid.cells[ci].region_id == 0u32 { sum_f += tv; cnt_f += 1u64 } else { sum_s += tv; cnt_s += 1u64 }
+    }
+    Cht3DSolution {
+        temp_k: sol.x,
+        min_t_k: tmin,
+        max_t_k: tmax,
+        mean_t_solid_k: if cnt_s > 0 { sum_s / cnt_s.to_f64() } else { 0.0_f64 },
+        mean_t_fluid_k: if cnt_f > 0 { sum_f / cnt_f.to_f64() } else { 0.0_f64 },
+        converged: sol.converged,
+        failure_code: if sol.converged { "".clone() } else { "nonconverged".clone() },
+    }
+}
+
+fn hllc_flux_dir(ul: Cons3D, ur: Cons3D, dir: u64, gas: bloodcfd.compressible.GasModel) -> [f64; 5] {
+    let vn_l = if dir == 0u64 { ul.rhou / ul.rho } else if dir == 1u64 { ul.rhov / ul.rho } else { ul.rhow / ul.rho }
+    let vt1_l = if dir == 0u64 { ul.rhov / ul.rho } else { ul.rhou / ul.rho }
+    let vt2_l = if dir == 2u64 { ul.rhov / ul.rho } else { ul.rhow / ul.rho }
+    let vn_r = if dir == 0u64 { ur.rhou / ur.rho } else if dir == 1u64 { ur.rhov / ur.rho } else { ur.rhow / ur.rho }
+    let vt1_r = if dir == 0u64 { ur.rhov / ur.rho } else { ur.rhou / ur.rho }
+    let vt2_r = if dir == 2u64 { ur.rhov / ur.rho } else { ur.rhow / ur.rho }
+
+    let ke_l = 0.5_f64 * (ul.rhou * ul.rhou + ul.rhov * ul.rhov + ul.rhow * ul.rhow) / ul.rho
+    let ke_r = 0.5_f64 * (ur.rhou * ur.rhou + ur.rhov * ur.rhov + ur.rhow * ur.rhow) / ur.rho
+    let pl = (gas.gamma - 1.0_f64) * (ul.e - ke_l)
+    let pr = (gas.gamma - 1.0_f64) * (ur.e - ke_r)
+    let cl = (gas.gamma * (if pl > 1.0_f64 { pl } else { 1.0_f64 }) / ul.rho).sqrt()
+    let cr = (gas.gamma * (if pr > 1.0_f64 { pr } else { 1.0_f64 }) / ur.rho).sqrt()
+
+    let e_l_1d = ul.e - 0.5_f64 * ul.rho * (vt1_l * vt1_l + vt2_l * vt2_l)
+    let e_r_1d = ur.e - 0.5_f64 * ur.rho * (vt1_r * vt1_r + vt2_r * vt2_r)
+    let f1d = bloodcfd.compressible.hllc_flux_1d(
+        bloodcfd.compressible.Cons1D { rho: ul.rho, rhou: ul.rho * vn_l, rho_e: e_l_1d },
+        bloodcfd.compressible.Cons1D { rho: ur.rho, rhou: ur.rho * vn_r, rho_e: e_r_1d },
+        gas,
+    )
+    let sm = f1d[0]
+    let vt1_up = if sm >= 0.0_f64 { vt1_l } else { vt1_r }
+    let vt2_up = if sm >= 0.0_f64 { vt2_l } else { vt2_r }
+    let flux_e = f1d[2] + 0.5_f64 * sm * (vt1_up * vt1_up + vt2_up * vt2_up)
+    if dir == 0u64 {
+        [f1d[0], f1d[1], sm * vt1_up, sm * vt2_up, flux_e]
+    } else if dir == 1u64 {
+        [f1d[0], sm * vt1_up, f1d[1], sm * vt2_up, flux_e]
+    } else {
+        [f1d[0], sm * vt1_up, sm * vt2_up, f1d[1], flux_e]
+    }
+}
+
+// 3. 3D structured finite-volume compressible Euler HLLC solver.
+pub fn solve_compressible_3d(
+    nx: u64, ny: u64, nz: u64,
+    dx: f64, dy: f64, dz: f64,
+    init: [Cons3D],
+    gas: bloodcfd.compressible.GasModel,
+    cfl: f64,
+    steps: u64,
+) -> Euler3DOutcome {
+    let n = nx * ny * nz
+    let cur = Vec.with_capacity<Cons3D>(n)
+    for i in 0..n { cur.push(init[i]) }
+    let nxt = Vec.with_capacity<Cons3D>(n)
+    for i in 0..n { nxt.push(init[i]) }
+
+    for _st in 0..steps {
+        let max_wave = 1.0e-6_f64
+        for idx in 0..n {
+            let u = cur[idx]
+            let ke = 0.5_f64 * (u.rhou * u.rhou + u.rhov * u.rhov + u.rhow * u.rhow) / u.rho
+            let p = (gas.gamma - 1.0_f64) * (u.e - ke)
+            let c = (gas.gamma * (if p > 1.0_f64 { p } else { 1.0_f64 }) / u.rho).sqrt()
+            let spd = (u.rhou.abs() + u.rhov.abs() + u.rhow.abs()) / u.rho + c
+            if spd > max_wave { max_wave = spd }
+        }
+        let hmin = if dx < dy { if dx < dz { dx } else { dz } } else { if dy < dz { dy } else { dz } }
+        let dt = cfl * hmin / (3.0_f64 * max_wave)
+
+        for idx in 0..n { nxt[idx] = cur[idx] }
+        for k in 0..nz {
+            for j in 0..ny {
+                for i in 0..nx {
+                    let id = (k * ny + j) * nx + i
+                    if i + 1u64 < nx {
+                        let idr = (k * ny + j) * nx + (i + 1u64)
+                        let fx = hllc_flux_dir(cur[id], cur[idr], 0u64, gas)
+                        let cdt = dt / dx
+                        nxt[id] = Cons3D { rho: nxt[id].rho - cdt * fx[0], rhou: nxt[id].rhou - cdt * fx[1], rhov: nxt[id].rhov - cdt * fx[2], rhow: nxt[id].rhow - cdt * fx[3], e: nxt[id].e - cdt * fx[4] }
+                        nxt[idr] = Cons3D { rho: nxt[idr].rho + cdt * fx[0], rhou: nxt[idr].rhou + cdt * fx[1], rhov: nxt[idr].rhov + cdt * fx[2], rhow: nxt[idr].rhow + cdt * fx[3], e: nxt[idr].e + cdt * fx[4] }
+                    }
+                    if j + 1u64 < ny {
+                        let idn = (k * ny + (j + 1u64)) * nx + i
+                        let fy = hllc_flux_dir(cur[id], cur[idn], 1u64, gas)
+                        let cdt = dt / dy
+                        nxt[id] = Cons3D { rho: nxt[id].rho - cdt * fy[0], rhou: nxt[id].rhou - cdt * fy[1], rhov: nxt[id].rhov - cdt * fy[2], rhow: nxt[id].rhow - cdt * fy[3], e: nxt[id].e - cdt * fy[4] }
+                        nxt[idn] = Cons3D { rho: nxt[idn].rho + cdt * fy[0], rhou: nxt[idn].rhou + cdt * fy[1], rhov: nxt[idn].rhov + cdt * fy[2], rhow: nxt[idn].rhow + cdt * fy[3], e: nxt[idn].e + cdt * fy[4] }
+                    }
+                    if k + 1u64 < nz {
+                        let idt = ((k + 1u64) * ny + j) * nx + i
+                        let fz = hllc_flux_dir(cur[id], cur[idt], 2u64, gas)
+                        let cdt = dt / dz
+                        nxt[id] = Cons3D { rho: nxt[id].rho - cdt * fz[0], rhou: nxt[id].rhou - cdt * fz[1], rhov: nxt[id].rhov - cdt * fz[2], rhow: nxt[id].rhow - cdt * fz[3], e: nxt[id].e - cdt * fz[4] }
+                        nxt[idt] = Cons3D { rho: nxt[idt].rho + cdt * fz[0], rhou: nxt[idt].rhou + cdt * fz[1], rhov: nxt[idt].rhov + cdt * fz[2], rhow: nxt[idt].rhow + cdt * fz[3], e: nxt[idt].e + cdt * fz[4] }
+                    }
+                }
+            }
+        }
+        for idx in 0..n { cur[idx] = nxt[idx] }
+    }
+
+    let max_m = 0.0_f64
+    let min_r = 1.0e30_f64
+    let min_p = 1.0e30_f64
+    for idx in 0..n {
+        let u = cur[idx]
+        if u.rho < min_r { min_r = u.rho }
+        let ke = 0.5_f64 * (u.rhou * u.rhou + u.rhov * u.rhov + u.rhow * u.rhow) / u.rho
+        let p = (gas.gamma - 1.0_f64) * (u.e - ke)
+        if p < min_p { min_p = p }
+        let c = (gas.gamma * (if p > 1.0_f64 { p } else { 1.0_f64 }) / u.rho).sqrt()
+        let vmag = ((u.rhou * u.rhou + u.rhov * u.rhov + u.rhow * u.rhow).sqrt()) / u.rho
+        let m_val = vmag / c
+        if m_val > max_m { max_m = m_val }
+    }
+    Euler3DOutcome { state: cur, max_mach: max_m, min_rho: min_r, min_p, steps, converged: min_r > 0.0_f64 && min_p > 0.0_f64 }
+}
