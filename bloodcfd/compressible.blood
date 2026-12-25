@@ -1,0 +1,295 @@
+namespace bloodcfd.compressible
+
+// Compressible 1D and quasi-1D Euler FVM engine:
+// 3-wave HLLC Riemann solver, 2nd-order MUSCL reconstruction with Minmod TVD
+// slope limiter, SSP-RK2 time integration, and Sutherland viscosity.
+
+@derive(Show, Copy)
+pub struct GasModel {
+    pub gamma: f64
+    pub r_gas: f64
+}
+
+@derive(Show, Copy)
+pub struct Cons1D {
+    pub rho: f64
+    pub rhou: f64
+    pub rho_e: f64
+}
+
+@derive(Show, Copy)
+pub struct Prim1D {
+    pub rho: f64
+    pub u: f64
+    pub p: f64
+    pub temp_k: f64
+    pub mach: f64
+}
+
+pub struct Euler1DOutcome {
+    pub cells: Vec<Cons1D>
+    pub prims: Vec<Prim1D>
+    pub total_mass: f64
+    pub total_energy: f64
+    pub steps: u64
+    pub final_time: f64
+    pub ok: bool
+    pub failure_code: str
+}
+
+pub fn air_ideal() -> GasModel { GasModel { gamma: 1.4_f64, r_gas: 287.058_f64 } }
+
+// Sutherland dynamic viscosity for air/hot gas (kg/(m*s)).
+pub fn sutherland_mu(temp_k: f64) -> f64 {
+    let t = if temp_k > 1.0_f64 { temp_k } else { 1.0_f64 }
+    let mu0 = 1.716e-5_f64
+    let t0 = 273.15_f64
+    let s = 110.4_f64
+    mu0 * std.f64.pow(t / t0, 1.5_f64) * (t0 + s) / (t + s)
+}
+
+pub fn cons_to_prim(uc: Cons1D, gas: GasModel) -> Prim1D {
+    let rho = if uc.rho > 1.0e-12_f64 { uc.rho } else { 1.0e-12_f64 }
+    let u = uc.rhou / rho
+    let ke = 0.5_f64 * rho * u * u
+    let p_raw = (gas.gamma - 1.0_f64) * (uc.rho_e - ke)
+    let p = if p_raw > 1.0e-12_f64 { p_raw } else { 1.0e-12_f64 }
+    let t = p / (rho * gas.r_gas)
+    let c = (gas.gamma * p / rho).sqrt()
+    let mach = if c > 0.0_f64 { u.abs() / c } else { 0.0_f64 }
+    Prim1D { rho, u, p, temp_k: t, mach }
+}
+
+pub fn prim_to_cons(pr: Prim1D, gas: GasModel) -> Cons1D {
+    let rho = if pr.rho > 1.0e-12_f64 { pr.rho } else { 1.0e-12_f64 }
+    let p = if pr.p > 1.0e-12_f64 { pr.p } else { 1.0e-12_f64 }
+    let rhou = rho * pr.u
+    let rho_e = p / (gas.gamma - 1.0_f64) + 0.5_f64 * rho * pr.u * pr.u
+    Cons1D { rho, rhou, rho_e }
+}
+
+fn euler_flux(uc: Cons1D, pr: Prim1D) -> [f64; 3] {
+    [uc.rhou, uc.rhou * pr.u + pr.p, (uc.rho_e + pr.p) * pr.u]
+}
+
+fn hllc_star_flux(uc: Cons1D, pr: Prim1D, f_side: [f64; 3], s_side: f64, s_star: f64) -> [f64; 3] {
+    let fac = pr.rho * (s_side - pr.u) / (s_side - s_star)
+    let u0_s = fac
+    let u1_s = fac * s_star
+    let e_over_r = uc.rho_e / pr.rho
+    let u2_s = fac * (e_over_r + (s_star - pr.u) * (s_star + pr.p / (pr.rho * (s_side - pr.u))))
+    [
+        f_side[0] + s_side * (u0_s - uc.rho),
+        f_side[1] + s_side * (u1_s - uc.rhou),
+        f_side[2] + s_side * (u2_s - uc.rho_e),
+    ]
+}
+
+// Exact 3-wave HLLC Riemann flux.
+pub fn hllc_flux_1d(ul: Cons1D, ur: Cons1D, gas: GasModel) -> [f64; 3] {
+    let pl = cons_to_prim(ul, gas)
+    let pr = cons_to_prim(ur, gas)
+    let cl = (gas.gamma * pl.p / pl.rho).sqrt()
+    let cr = (gas.gamma * pr.p / pr.rho).sqrt()
+    let fl = euler_flux(ul, pl)
+    let fr = euler_flux(ur, pr)
+
+    let sl = if (pl.u - cl) < (pr.u - cr) { pl.u - cl } else { pr.u - cr }
+    let sr = if (pl.u + cl) > (pr.u + cr) { pl.u + cl } else { pr.u + cr }
+    if sl >= 0.0_f64 { return fl }
+    if sr <= 0.0_f64 { return fr }
+
+    let num = pr.p - pl.p + pl.rho * pl.u * (sl - pl.u) - pr.rho * pr.u * (sr - pr.u)
+    let den = pl.rho * (sl - pl.u) - pr.rho * (sr - pr.u)
+    let s_star = if den.abs() > 1.0e-18_f64 { num / den } else { 0.5_f64 * (pl.u + pr.u) }
+
+    if s_star >= 0.0_f64 {
+        hllc_star_flux(ul, pl, fl, sl, s_star)
+    } else {
+        hllc_star_flux(ur, pr, fr, sr, s_star)
+    }
+}
+
+fn minmod(a: f64, b: f64) -> f64 {
+    if a * b <= 0.0_f64 { 0.0_f64 } else if a.abs() < b.abs() { a } else { b }
+}
+
+fn muscl_states(cells: [Cons1D], gas: GasModel) -> (Vec<Cons1D>, Vec<Cons1D>) {
+    let n = cells.len()
+    let prims = Vec.with_capacity<Prim1D>(n)
+    for i in 0..n { prims.push(cons_to_prim(cells[i], gas)) }
+    let ul = Vec.with_capacity<Cons1D>(n)
+    let ur = Vec.with_capacity<Cons1D>(n)
+    for i in 0..n {
+        let p_c = prims[i]
+        let p_l = if i > 0u64 { prims[i - 1u64] } else { p_c }
+        let p_r = if i + 1u64 < n { prims[i + 1u64] } else { p_c }
+        let sr = minmod(p_c.rho - p_l.rho, p_r.rho - p_c.rho)
+        let su = minmod(p_c.u - p_l.u, p_r.u - p_c.u)
+        let sp = minmod(p_c.p - p_l.p, p_r.p - p_c.p)
+
+        let left_face = Prim1D {
+            rho: p_c.rho - 0.5_f64 * sr,
+            u: p_c.u - 0.5_f64 * su,
+            p: p_c.p - 0.5_f64 * sp,
+            temp_k: p_c.temp_k,
+            mach: p_c.mach,
+        }
+        let right_face = Prim1D {
+            rho: p_c.rho + 0.5_f64 * sr,
+            u: p_c.u + 0.5_f64 * su,
+            p: p_c.p + 0.5_f64 * sp,
+            temp_k: p_c.temp_k,
+            mach: p_c.mach,
+        }
+        ul.push(prim_to_cons(left_face, gas))
+        ur.push(prim_to_cons(right_face, gas))
+    }
+    (ul, ur)
+}
+
+pub fn solve_euler_1d_hllc(init: [Cons1D], dx: f64, gas: GasModel, cfl: f64, t_end: f64, max_steps: u64) -> Euler1DOutcome {
+    let n = init.len()
+    let u = Vec.with_capacity<Cons1D>(n)
+    for i in 0..n { u.push(init[i]) }
+    let t = 0.0_f64
+    let step: u64 = 0
+    while t < t_end && step < max_steps {
+        let max_spd = 1.0e-12_f64
+        for i in 0..n {
+            let pr = cons_to_prim(u[i], gas)
+            let c = (gas.gamma * pr.p / pr.rho).sqrt()
+            let spd = pr.u.abs() + c
+            if !spd.is_finite() {
+                return Euler1DOutcome {
+                    cells: u, prims: Vec.new<Prim1D>(), total_mass: 0.0_f64, total_energy: 0.0_f64,
+                    steps: step, final_time: t, ok: false, failure_code: "nonfinite".clone(),
+                }
+            }
+            if spd > max_spd { max_spd = spd }
+        }
+        let dt = cfl * dx / max_spd
+        if t + dt > t_end { dt = t_end - t }
+
+        // Stage 1 (SSP-RK2).
+        let (lf1, rf1) = muscl_states(u.view_of(), gas)
+        let u1 = Vec.with_capacity<Cons1D>(n)
+        for i in 0..n {
+            let fl = if i == 0u64 { hllc_flux_1d(u[0], lf1[0], gas) } else { hllc_flux_1d(rf1[i - 1u64], lf1[i], gas) }
+            let fr = if i + 1u64 == n { hllc_flux_1d(rf1[n - 1u64], u[n - 1u64], gas) } else { hllc_flux_1d(rf1[i], lf1[i + 1u64], gas) }
+            let inv = dt / dx
+            u1.push(Cons1D {
+                rho: u[i].rho - inv * (fr[0] - fl[0]),
+                rhou: u[i].rhou - inv * (fr[1] - fl[1]),
+                rho_e: u[i].rho_e - inv * (fr[2] - fl[2]),
+            })
+        }
+
+        // Stage 2 (SSP-RK2).
+        let (lf2, rf2) = muscl_states(u1.view_of(), gas)
+        for i in 0..n {
+            let fl = if i == 0u64 { hllc_flux_1d(u1[0], lf2[0], gas) } else { hllc_flux_1d(rf2[i - 1u64], lf2[i], gas) }
+            let fr = if i + 1u64 == n { hllc_flux_1d(rf2[n - 1u64], u1[n - 1u64], gas) } else { hllc_flux_1d(rf2[i], lf2[i + 1u64], gas) }
+            let inv = dt / dx
+            let u_euler = Cons1D {
+                rho: u1[i].rho - inv * (fr[0] - fl[0]),
+                rhou: u1[i].rhou - inv * (fr[1] - fl[1]),
+                rho_e: u1[i].rho_e - inv * (fr[2] - fl[2]),
+            }
+            u[i] = Cons1D {
+                rho: 0.5_f64 * (u[i].rho + u_euler.rho),
+                rhou: 0.5_f64 * (u[i].rhou + u_euler.rhou),
+                rho_e: 0.5_f64 * (u[i].rho_e + u_euler.rho_e),
+            }
+        }
+        t += dt
+        step += 1u64
+    }
+    let prims = Vec.with_capacity<Prim1D>(n)
+    let mass = 0.0_f64
+    let energy = 0.0_f64
+    for i in 0..n {
+        prims.push(cons_to_prim(u[i], gas))
+        mass += u[i].rho * dx
+        energy += u[i].rho_e * dx
+    }
+    Euler1DOutcome { cells: u, prims, total_mass: mass, total_energy: energy, steps: step, final_time: t, ok: true, failure_code: "".clone() }
+}
+
+// Quasi-1D de Laval rocket nozzle solver with p * dA/dx area-variation source term.
+pub fn solve_nozzle_quasi1d_hllc(areas: [f64], dx: f64, gas: GasModel, p0: f64, t0: f64, p_back: f64, cfl: f64, steps: u64) -> Euler1DOutcome {
+    let n = areas.len()
+    let cp = gas.gamma * gas.r_gas / (gas.gamma - 1.0_f64)
+    let rho0 = p0 / (gas.r_gas * t0)
+    let u = Vec.with_capacity<Cons1D>(n)
+    for i in 0..n {
+        let frac = i.to_f64() / (n - 1u64).to_f64()
+        let p_init = p0 * (1.0_f64 - 0.8_f64 * frac)
+        let pr = Prim1D { rho: rho0 * (1.0_f64 - 0.6_f64 * frac), u: 100.0_f64 + 300.0_f64 * frac, p: p_init, temp_k: t0, mach: 0.5_f64 }
+        u.push(prim_to_cons(pr, gas))
+    }
+
+    let t = 0.0_f64
+    for _ in 0..steps {
+        let max_spd = 1.0e-12_f64
+        for i in 0..n {
+            let pr = cons_to_prim(u[i], gas)
+            let c = (gas.gamma * pr.p / pr.rho).sqrt()
+            let spd = pr.u.abs() + c
+            if !spd.is_finite() {
+                return Euler1DOutcome {
+                    cells: u, prims: Vec.new<Prim1D>(), total_mass: 0.0_f64, total_energy: 0.0_f64,
+                    steps: 0, final_time: t, ok: false, failure_code: "nonfinite".clone(),
+                }
+            }
+            if spd > max_spd { max_spd = spd }
+        }
+        let dt = cfl * dx / max_spd
+
+        // Ghost states for stagnation inlet and supersonic/back-pressure outlet.
+        let p_first = cons_to_prim(u[0], gas)
+        let u_in = if p_first.u > 0.0_f64 { p_first.u } else { 0.0_f64 }
+        let t_in = t0 - (u_in * u_in) / (2.0_f64 * cp)
+        if t_in < 0.2_f64 * t0 { t_in = 0.2_f64 * t0 }
+        let p_in = p0 * std.f64.pow(t_in / t0, gas.gamma / (gas.gamma - 1.0_f64))
+        let rho_in = p_in / (gas.r_gas * t_in)
+        let g_in = prim_to_cons(Prim1D { rho: rho_in, u: u_in, p: p_in, temp_k: t_in, mach: 0.0_f64 }, gas)
+
+        let p_last = cons_to_prim(u[n - 1u64], gas)
+        let g_out = if p_last.mach >= 1.0_f64 {
+            u[n - 1u64]
+        } else {
+            prim_to_cons(Prim1D { rho: p_last.rho, u: p_last.u, p: p_back, temp_k: p_last.temp_k, mach: p_last.mach }, gas)
+        }
+
+        let (lf, rf) = muscl_states(u.view_of(), gas)
+        let u_next = Vec.with_capacity<Cons1D>(n)
+        for i in 0..n {
+            let a_i = areas[i]
+            let a_l = if i == 0u64 { areas[0] } else { 0.5_f64 * (areas[i - 1u64] + a_i) }
+            let a_r = if i + 1u64 == n { areas[n - 1u64] } else { 0.5_f64 * (a_i + areas[i + 1u64]) }
+            let fl = if i == 0u64 { hllc_flux_1d(g_in, lf[0], gas) } else { hllc_flux_1d(rf[i - 1u64], lf[i], gas) }
+            let fr = if i + 1u64 == n { hllc_flux_1d(rf[n - 1u64], g_out, gas) } else { hllc_flux_1d(rf[i], lf[i + 1u64], gas) }
+            let pr_i = cons_to_prim(u[i], gas)
+            let p_src = pr_i.p * (a_r - a_l) / (dx * a_i)
+            let inv = dt / (dx * a_i)
+            u_next.push(Cons1D {
+                rho: u[i].rho - inv * (a_r * fr[0] - a_l * fl[0]),
+                rhou: u[i].rhou - inv * (a_r * fr[1] - a_l * fl[1]) + dt * p_src,
+                rho_e: u[i].rho_e - inv * (a_r * fr[2] - a_l * fl[2]),
+            })
+        }
+        u = u_next
+        t += dt
+    }
+
+    let prims = Vec.with_capacity<Prim1D>(n)
+    let mass = 0.0_f64
+    let energy = 0.0_f64
+    for i in 0..n {
+        prims.push(cons_to_prim(u[i], gas))
+        mass += u[i].rho * areas[i] * dx
+        energy += u[i].rho_e * areas[i] * dx
+    }
+    Euler1DOutcome { cells: u, prims, total_mass: mass, total_energy: energy, steps, final_time: t, ok: true, failure_code: "".clone() }
+}

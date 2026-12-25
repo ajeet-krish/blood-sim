@@ -1,0 +1,53 @@
+namespace bloodcfd.compressible_tests
+
+test "test_sod_shock_tube_hllc_muscl" {
+    let n: u64 = 200
+    let dx = 1.0_f64 / n.to_f64()
+    let gas = bloodcfd.compressible.air_ideal()
+    let init = Vec.with_capacity<bloodcfd.compressible.Cons1D>(n)
+    let mass0 = 0.0_f64
+    for i in 0..n {
+        let x = (i.to_f64() + 0.5_f64) * dx
+        let pr = if x < 0.5_f64 {
+            bloodcfd.compressible.Prim1D { rho: 1.0_f64, u: 0.0_f64, p: 1.0_f64, temp_k: 300.0_f64, mach: 0.0_f64 }
+        } else {
+            bloodcfd.compressible.Prim1D { rho: 0.125_f64, u: 0.0_f64, p: 0.1_f64, temp_k: 300.0_f64, mach: 0.0_f64 }
+        }
+        let uc = bloodcfd.compressible.prim_to_cons(pr, gas)
+        mass0 += uc.rho * dx
+        init.push(uc)
+    }
+    let out = bloodcfd.compressible.solve_euler_1d_hllc(init.view_of(), dx, gas, 0.5_f64, 0.2_f64, 2000u64)
+    assert out.ok
+    assert (out.total_mass - mass0).abs() / mass0 < 1.0e-10_f64
+
+    // Star region around x = 0.58 (contact is at 0.5 + 0.9275*0.2 = 0.6855, shock at 0.85).
+    // Sample cell at x = 0.60 (index 120) inside star region: p* ~ 0.30313, u* ~ 0.92745.
+    let p_star = out.prims[120].p
+    let u_star = out.prims[120].u
+    assert (p_star - 0.30313_f64).abs() / 0.30313_f64 < 0.04_f64
+    assert (u_star - 0.92745_f64).abs() / 0.92745_f64 < 0.04_f64
+}
+
+test "test_quasi1d_rocket_nozzle_choked_supersonic" {
+    let n: u64 = 80
+    let dx = 1.0_f64 / n.to_f64()
+    let areas = Vec.with_capacity<f64>(n)
+    for i in 0..n {
+        let x = (i.to_f64() + 0.5_f64) * dx
+        let d = x - 0.5_f64
+        areas.push(1.0_f64 + 4.0_f64 * d * d)
+    }
+    let gas = bloodcfd.compressible.air_ideal()
+    let out = bloodcfd.compressible.solve_nozzle_quasi1d_hllc(areas.view_of(), dx, gas, 1.0e5_f64, 300.0_f64, 1.0e4_f64, 0.45_f64, 2500u64)
+    assert out.ok
+
+    let m_throat = out.prims[n / 2u64].mach
+    let m_exit = out.prims[n - 1u64].mach
+    assert m_throat >= 0.90_f64 && m_throat <= 1.10_f64
+    // Isentropic Mach at A/A* = 2.0, gamma = 1.4 is 2.1972.
+    assert (m_exit - 2.1972_f64).abs() / 2.1972_f64 < 0.06_f64
+
+    let mu_hot = bloodcfd.compressible.sutherland_mu(2500.0_f64)
+    assert mu_hot > 5.0e-5_f64 && mu_hot < 1.0e-4_f64
+}
