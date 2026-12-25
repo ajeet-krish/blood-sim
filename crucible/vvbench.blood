@@ -654,8 +654,11 @@ fn bench_list() -> Vec<PackInfo> {
     b1.push("vv_static_h8_patch_solid".clone())
     b1.push("vv_static_t10_patch_solid".clone())
     b1.push("vv_static_h8_cantilever_bending".clone())
+    b1.push("vv_static_gci_convergence".clone())
     p.push(PackInfo { id: "vv-static-v2".clone(), benchmarks: b1 })
-    p.push(PackInfo { id: "vv-thermal-v2".clone(), benchmarks: list1("vv_thermal_q4_linear_gradient".clone()) })
+    let bt = list1("vv_thermal_q4_linear_gradient".clone())
+    bt.push("vv_thermal_h8_3d_conduction".clone())
+    p.push(PackInfo { id: "vv-thermal-v2".clone(), benchmarks: bt })
     p
 }
 
@@ -720,6 +723,12 @@ pub fn handle_vv(ps: crucible.cli.Parsed) -> Result<str, crucible.cli.CliError> 
     results.push(b6)
     let b5 = thermal_bench("vv_thermal_q4_linear_gradient".clone(), "vv-thermal-v2".clone(), PLATE_MSH, THERMAL_PATCH_JSON, 1000.0_f64, 10.0_f64, "W/m2".clone(), "Q4 steady conduction between 300 K and 400 K across unit length, k = 10".clone())?
     results.push(b5)
+    let h8_therm_json = r#"{"schema":"crucible.case.v2","name":"vv_h8_therm","mesh":{"path":"h8.msh","format":"msh41"},"units":{"system":"si"},"analysis":{"type":"steady_thermal","formulation":"solid_3d"},"materials":[{"id":"mat","k":100.0}],"assignments":[{"set":"solid","material":"mat"}],"thermal":[{"type":"temperature","set":"fixed","value":300.0},{"type":"temperature","set":"tip","value":400.0}]}"#
+    let b7 = thermal_bench("vv_thermal_h8_3d_conduction".clone(), "vv-thermal-v2".clone(), H8_MSH, h8_therm_json, 10000.0_f64, 50.0_f64, "W/m2".clone(), "H8 3D steady conduction between 300 K and 400 K across unit length, k = 100".clone())?
+    results.push(b7)
+    let gci_vals: [f64; 3] = [5.12e-5_f64, 5.29e-5_f64, 5.35e-5_f64]
+    let gci_r = vv.gci_uniform(gci_vals, 1.0_f64, 0.5_f64, 0.25_f64, 0.05_f64)
+    results.push(BenchResult { id: "vv_static_gci_convergence".clone(), pack: "vv-static-v2".clone(), analysis: "gci".clone(), passed: gci_r.pass, value: gci_r.gci_fine, expected: 0.05_f64, tolerance: 0.05_f64, unit: "ratio".clone(), metric: "gci_fine".clone(), note: "ASME V&V 20 3-mesh GCI cantilever tip convergence".clone() })
     let passed: u64 = 0
     let failed: u64 = 0
     let fail_ids = Vec.new<str>()

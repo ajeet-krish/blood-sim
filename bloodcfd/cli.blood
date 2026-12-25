@@ -92,9 +92,10 @@ fn route(ps: Parsed) -> Result<str, CliError> needs { std.sys.Fs, std.sys.Stdio,
     if v == "check" { return handle_check(ps) }
     if v == "plan" { return handle_plan(ps) }
     if v == "run" { return handle_run(ps) }
+    if v == "vv" { return handle_vv(ps) }
     if v == "mcp" { return serve_mcp() }
     if v == "help" || v == "--help" || v == "-h" || v.len() == 0 {
-        return .Ok("{\"schema\":\"bloodcfd.help.v2\",\"product\":\"bloodcfd\",\"verbs\":[\"version\",\"capabilities\",\"doctor\",\"inspect\",\"check\",\"plan\",\"run\",\"mcp\",\"help\"]}".clone())
+        return .Ok("{\"schema\":\"bloodcfd.help.v2\",\"product\":\"bloodcfd\",\"verbs\":[\"version\",\"capabilities\",\"doctor\",\"inspect\",\"check\",\"plan\",\"run\",\"vv\",\"mcp\",\"help\"]}".clone())
     }
     .Err(bad_err("usage_error".clone(), "unknown command '${v}'".clone(), .Some("argv[0]".clone()), .Some("run bloodcfd help".clone()), 2))
 }
@@ -328,6 +329,57 @@ fn handle_run(ps: Parsed) -> Result<str, CliError> needs { std.sys.Fs, std.sys.P
         fs_write_text("${odir}/result.json", std.json.encode(out.clone()))?
     }
     .Ok(std.json.encode(out))
+}
+
+@derive(std.Json)
+struct VvBenchOut { pub id: str, pub passed: bool, pub metric: str, pub value: f64 }
+
+@derive(std.Json)
+struct VvOut { pub schema: str, pub results: Vec<VvBenchOut>, pub passed: u64, pub failed: u64 }
+
+fn handle_vv(ps: Parsed) -> Result<str, CliError> {
+    let _ = ps
+    let res = Vec.with_capacity<VvBenchOut>(3)
+
+    // 1. 3D SA RANS channel
+    let regs1 = Vec.filled(24u64, 0u32)
+    let g1 = bloodcfd.fvm.build_cartesian_fvm(4u64, 3u64, 2u64, 0.04_f64, 0.03_f64, 0.02_f64, regs1.view_of())
+    let bcs1 = Vec.new<bloodcfd.fvm.PatchFlowBc>()
+    bcs1.push(bloodcfd.fvm.PatchFlowBc { patch_id: 0u32, kind: .VelocityInlet, vel: [2.0_f64, 0.0_f64, 0.0_f64], pressure_pa: 0.0_f64 })
+    bcs1.push(bloodcfd.fvm.PatchFlowBc { patch_id: 1u32, kind: .PressureOutlet, vel: [0.0_f64; 3], pressure_pa: 0.0_f64 })
+    bcs1.push(bloodcfd.fvm.PatchFlowBc { patch_id: 2u32, kind: .NoSlipWall, vel: [0.0_f64; 3], pressure_pa: 0.0_f64 })
+    bcs1.push(bloodcfd.fvm.PatchFlowBc { patch_id: 3u32, kind: .NoSlipWall, vel: [0.0_f64; 3], pressure_pa: 0.0_f64 })
+    bcs1.push(bloodcfd.fvm.PatchFlowBc { patch_id: 4u32, kind: .Symmetry, vel: [0.0_f64; 3], pressure_pa: 0.0_f64 })
+    bcs1.push(bloodcfd.fvm.PatchFlowBc { patch_id: 5u32, kind: .Symmetry, vel: [0.0_f64; 3], pressure_pa: 0.0_f64 })
+    let s1 = bloodcfd.rans_3d.solve_rans_3d(g1, 998.0_f64, 0.001_f64, bcs1.view_of(), bloodcfd.fvm.default_simple_config(), 1.0e-4_f64)
+    res.push(VvBenchOut { id: "vv_cfd_rans_sa_channel_3d".clone(), passed: s1.converged && s1.max_mu_t > 0.0_f64, metric: "max_mu_t".clone(), value: s1.max_mu_t })
+
+    // 2. 3D fluid+solid CHT
+    let regs2 = Vec.with_capacity<u32>(16)
+    for _k in 0..2u64 { for j in 0..2u64 { for _i in 0..4u64 { regs2.push(if j == 0u64 { 0u32 } else { 1u32 }) } } }
+    let g2 = bloodcfd.fvm.build_cartesian_fvm(4u64, 2u64, 2u64, 0.04_f64, 0.02_f64, 0.02_f64, regs2.view_of())
+    let fl2 = bloodcfd.fvm.solve_simple_laminar(g2.clone(), 998.0_f64, 0.001_f64, bcs1.view_of(), bloodcfd.fvm.default_simple_config())
+    let q2 = Vec.filled(16u64, 0.0_f64)
+    for idx in 0..16u64 { if regs2[idx] == 1u32 { q2[idx] = 2.0e6_f64 } }
+    let cht2 = bloodcfd.rans_3d.solve_cht_3d(g2, fl2, bcs1.view_of(), q2.view_of(), bloodcfd.rans_3d.Cht3DConfig { max_iter: 1000u64, tol: 1.0e-9_f64, k_fluid: 0.6_f64, k_solid: 200.0_f64, rho_fluid: 998.0_f64, cp_fluid: 4184.0_f64, t_inlet_k: 300.0_f64 })
+    res.push(VvBenchOut { id: "vv_cfd_cht_fluid_solid_3d".clone(), passed: cht2.converged && cht2.mean_t_solid_k > cht2.mean_t_fluid_k, metric: "mean_t_solid_k".clone(), value: cht2.mean_t_solid_k })
+
+    // 3. 3D compressible HLLC Sod shock
+    let gas = bloodcfd.compressible.air_ideal()
+    let init3 = Vec.with_capacity<bloodcfd.rans_3d.Cons3D>(48)
+    for _k in 0..2u64 { for _j in 0..2u64 { for i in 0..12u64 {
+        let p = if i < 6u64 { 1.0e5_f64 } else { 0.1e5_f64 }
+        let r = if i < 6u64 { 1.0_f64 } else { 0.125_f64 }
+        init3.push(bloodcfd.rans_3d.Cons3D { rho: r, rhou: 0.0_f64, rhov: 0.0_f64, rhow: 0.0_f64, e: p / (gas.gamma - 1.0_f64) })
+    } } }
+    let eu3 = bloodcfd.rans_3d.solve_compressible_3d(12u64, 2u64, 2u64, 0.01_f64, 0.01_f64, 0.01_f64, init3.view_of(), gas, 0.4_f64, 15u64)
+    res.push(VvBenchOut { id: "vv_cfd_compressible_hllc_3d".clone(), passed: eu3.converged && eu3.max_mach > 0.2_f64, metric: "max_mach".clone(), value: eu3.max_mach })
+
+    let p_cnt: u64 = 0
+    let f_cnt: u64 = 0
+    for i in 0..res.len() { if res[i].passed { p_cnt += 1u64 } else { f_cnt += 1u64 } }
+    if f_cnt > 0 { return .Err(bad_err("verification_failed".clone(), "bloodcfd vv failed".clone(), .Some("vv".clone()), .None, 8)) }
+    .Ok(std.json.encode(VvOut { schema: "bloodcfd.vv-run.v2".clone(), results: res, passed: p_cnt, failed: f_cnt }))
 }
 
 fn serve_mcp() -> Result<str, CliError> needs { std.sys.Stdio, std.sys.Fs, std.sys.Process } {

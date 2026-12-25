@@ -284,7 +284,7 @@ def main():
 
         # vv now includes Q4, Q8, H8, T10, H8 bending and thermal Q4
         vv2 = jrun(["vv", "--run"])
-        assert vv2["passed"] == 6 and vv2["failed"] == 0, vv2
+        assert vv2["passed"] == 8 and vv2["failed"] == 0, vv2
 
         print(json.dumps({"verify": "pass", "checks": 28}))
     finally:
