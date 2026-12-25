@@ -206,3 +206,112 @@ pub fn eval_nurbs_surface(s: NurbsSurface, u: f64, v: f64) -> [f64; 3] {
     if wsum <= 0.0_f64 { return [0.0_f64; 3] }
     [wx / wsum, wy / wsum, wz / wsum]
 }
+
+
+pub struct StlTriangle {
+    pub v0: [f64; 3]
+    pub v1: [f64; 3]
+    pub v2: [f64; 3]
+}
+
+pub struct StlMesh {
+    pub triangles: Vec<StlTriangle>
+    pub bbox_min: [f64; 3]
+    pub bbox_max: [f64; 3]
+}
+
+fn parse_f64_or(s: str, def_val: f64) -> f64 {
+    try { std.num.parse_f64(s)? } catch { _ => def_val }
+}
+
+pub fn parse_stl_ascii(text: str) -> StlMesh {
+    let tris = Vec.new<StlTriangle>()
+    let lo = [1.0e30_f64, 1.0e30_f64, 1.0e30_f64]
+    let hi = [-1.0e30_f64, -1.0e30_f64, -1.0e30_f64]
+    let verts = Vec.with_capacity<[f64; 3]>(3)
+    let lines = text.split("\n")
+    for i in 0..lines.len() {
+        let ln = lines[i].trim()
+        if ln.starts_with("vertex ") {
+            let parts = ln.split(" ")
+            let nums = Vec.with_capacity<f64>(3)
+            for p in 1..parts.len() {
+                let tok = parts[p].trim()
+                if tok.len() > 0 {
+                    nums.push(parse_f64_or(tok, 0.0_f64))
+                }
+            }
+            if nums.len() >= 3u64 {
+                let v = [nums[0], nums[1], nums[2]]
+                for d in 0..3u64 {
+                    if v[d] < lo[d] { lo[d] = v[d] }
+                    if v[d] > hi[d] { hi[d] = v[d] }
+                }
+                verts.push(v)
+                if verts.len() == 3u64 {
+                    tris.push(StlTriangle { v0: verts[0], v1: verts[1], v2: verts[2] })
+                    verts = Vec.with_capacity<[f64; 3]>(3)
+                }
+            }
+        }
+    }
+    if tris.len() == 0u64 {
+        return StlMesh { triangles: tris, bbox_min: [0.0_f64; 3], bbox_max: [0.0_f64; 3] }
+    }
+    StlMesh { triangles: tris, bbox_min: lo, bbox_max: hi }
+}
+
+pub fn mesh_stl_bbox_tet10(stl: StlMesh, nx: u64, ny: u64, nz: u64, domain_name: str) -> mesh.Mesh {
+    let lx = if stl.bbox_max[0] > stl.bbox_min[0] { stl.bbox_max[0] - stl.bbox_min[0] } else { 1.0_f64 }
+    let ly = if stl.bbox_max[1] > stl.bbox_min[1] { stl.bbox_max[1] - stl.bbox_min[1] } else { 1.0_f64 }
+    let lz = if stl.bbox_max[2] > stl.bbox_min[2] { stl.bbox_max[2] - stl.bbox_min[2] } else { 1.0_f64 }
+    let m = anvil.mesher.generate_box_tet10(nx, ny, nz, lx, ly, lz, domain_name)
+    for i in 0..m.nodes.len() {
+        m.nodes[i] = [
+            m.nodes[i][0] + stl.bbox_min[0],
+            m.nodes[i][1] + stl.bbox_min[1],
+            m.nodes[i][2] + stl.bbox_min[2],
+        ]
+    }
+    m
+}
+
+pub fn probe_gmsh_available() -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command("gmsh")
+    std.sys.arg(mut cmd, "--version")
+    std.sys.timeout(mut cmd, 2_000_000_000u64)
+    let out = try { std.sys.Process.run_status(cmd)? } catch { _ => return false }
+    if out.timed_out { return false }
+    match out.status {
+        .Code { code } => code == 0u8,
+        _ => false,
+    }
+}
+
+pub fn mesh_step_via_gmsh(step_path: str, out_msh: str, elem_size: f64, order: u64) -> Result<mesh.Mesh, str> needs { std.sys.Process, std.sys.Fs } {
+    if !probe_gmsh_available() {
+        return .Err("gmsh STEP/OCCT bridge is not installed on PATH".clone())
+    }
+    let cmd = std.sys.command("gmsh")
+    std.sys.arg(mut cmd, step_path.clone())
+    std.sys.arg(mut cmd, "-3")
+    std.sys.arg(mut cmd, "-order")
+    std.sys.arg(mut cmd, "${order}")
+    std.sys.arg(mut cmd, "-clmax")
+    std.sys.arg(mut cmd, "${elem_size}")
+    std.sys.arg(mut cmd, "-format")
+    std.sys.arg(mut cmd, "msh41")
+    std.sys.arg(mut cmd, "-o")
+    std.sys.arg(mut cmd, out_msh.clone())
+    std.sys.timeout(mut cmd, 120_000_000_000u64)
+    let out = try { std.sys.Process.run_status(cmd)? } catch { _ => return .Err("failed to execute gmsh".clone()) }
+    if out.timed_out { return .Err("gmsh timed out".clone()) }
+    match out.status {
+        .Code { code } => if code != 0u8 { return .Err("gmsh failed with exit code ${code}: ${out.stderr}".clone()) }
+        _ => return .Err("gmsh terminated abnormally".clone()),
+    }
+    let raw = try { std.sys.Fs.read_text(out_msh.clone())? } catch { _ => return .Err("cannot read generated msh file ${out_msh}".clone()) }
+    let m = mesh.parse_msh(raw)
+    if m.error is .Some(msg) { return .Err("generated msh parse error: ${msg}".clone()) }
+    .Ok(m)
+}

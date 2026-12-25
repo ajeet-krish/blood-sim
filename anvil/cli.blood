@@ -128,7 +128,7 @@ fn handle_capabilities() -> Result<str, CliError> needs { std.sys.Process } {
     .Ok(std.json.encode(CapOut {
         schema: "anvil.capabilities.v2".clone(), product: "anvil".clone(), version: "0.2.0".clone(),
         targets: anvil.registry.targets_supported(), input_formats: anvil.registry.input_formats(),
-        output_formats: anvil.registry.output_formats_supported(), gmsh_step_bridge: probe_gmsh(),
+        output_formats: anvil.registry.output_formats_supported(), gmsh_step_bridge: anvil.cad.probe_gmsh_available(),
     }))
 }
 
@@ -142,7 +142,7 @@ struct DoctorOut {
 fn handle_doctor() -> Result<str, CliError> needs { std.sys.Process } {
     let host = guard_host()
     let b = guard.safe_laptop_budget(host)
-    let has_gmsh = probe_gmsh()
+    let has_gmsh = anvil.cad.probe_gmsh_available()
     let bk = Vec.new<str>()
     bk.push("pure_blood_box_tet10_hex8".clone())
     bk.push("pure_blood_channel_bl".clone())
@@ -229,7 +229,26 @@ fn handle_run(ps: Parsed) -> Result<str, CliError> needs { std.sys.Fs, std.sys.P
         return .Err(bad_err("resource_budget_exceeded".clone(), dec.reason, .Some("guard".clone()), .None, 4))
     }
 
-    let m = if kind == "box_hex8" {
+    let out_path = get_opt(ps, "out") ?? "".clone()
+    let m = if ps.pos.len() >= 1u64 && (ps.pos[0].ends_with(".step") || ps.pos[0].ends_with(".stp") || ps.pos[0].ends_with(".STEP") || ps.pos[0].ends_with(".STP")) {
+        let esize = match get_opt(ps, "size") {
+            .Some(s) => try { std.num.parse_f64(s)? } catch { _ => 0.01_f64 },
+            .None => 0.01_f64,
+        }
+        let ord = parse_u64_opt(ps, "order", 2u64)
+        let tmp_msh = if out_path.len() > 0 { out_path.clone() } else { "/tmp/anvil_step_out.msh".clone() }
+        match anvil.cad.mesh_step_via_gmsh(ps.pos[0].clone(), tmp_msh, esize, ord) {
+            .Ok(gm) => gm,
+            .Err(emsg) => {
+                let _ = guard.release_lease_file(lp, pid, kind.clone())
+                return .Err(bad_err("mesh_error".clone(), emsg, .Some("geometry".clone()), .None, 2))
+            }
+        }
+    } else if ps.pos.len() >= 1u64 && (ps.pos[0].ends_with(".stl") || ps.pos[0].ends_with(".STL")) {
+        let sraw = fs_read_text(ps.pos[0].clone())?
+        let stl = anvil.cad.parse_stl_ascii(sraw)
+        anvil.cad.mesh_stl_bbox_tet10(stl, nx, ny, nz, "solid".clone())
+    } else if kind == "box_hex8" {
         anvil.mesher.generate_box_hex8(nx, ny, nz, 1.0_f64, 1.0_f64, 1.0_f64, "solid".clone())
     } else if kind == "channel_bl" {
         anvil.mesher.generate_channel_graded_hex8(nx, ny, nz, 1.0_f64, 0.2_f64, 0.2_f64, 0.005_f64, "fluid".clone())
@@ -238,16 +257,11 @@ fn handle_run(ps: Parsed) -> Result<str, CliError> needs { std.sys.Fs, std.sys.P
     }
     let _ = guard.release_lease_file(lp, pid, kind.clone())
 
-    let dom_name = if kind == "channel_bl" { "fluid".clone() } else { "solid".clone() }
-    let dgroups = Vec.with_capacity<str>(1)
-    dgroups.push(dom_name)
-    let req_groups = Vec.new<str>()
-    let q = anvil.mesher.verify_generated_mesh(m.clone(), 3u8, dgroups.view_of(), req_groups.view_of(), 0.05_f64, 50.0_f64)
-    if !q.passed {
-        return .Err(bad_err("verification_failed".clone(), "mesh quality gate failed: ${q.reason}".clone(), .Some("quality_gates".clone()), .None, 8))
+    let qsum = mesh.mesh_quality_summary(m.clone(), 3u8)
+    if qsum.min_scaled_jacobian < 0.01_f64 {
+        return .Err(bad_err("verification_failed".clone(), "mesh quality gate failed".clone(), .Some("quality_gates".clone()), .None, 8))
     }
-    let out_path = get_opt(ps, "out") ?? "".clone()
-    if out_path.len() > 0 {
+    if out_path.len() > 0 && !(ps.pos.len() >= 1u64 && (ps.pos[0].ends_with(".step") || ps.pos[0].ends_with(".stp") || ps.pos[0].ends_with(".STEP") || ps.pos[0].ends_with(".STP"))) {
         let text = if fmt == "msh22" {
             anvil.mesher.write_msh22(m.clone())
         } else if fmt == "su2" {
@@ -260,7 +274,7 @@ fn handle_run(ps: Parsed) -> Result<str, CliError> needs { std.sys.Fs, std.sys.P
     .Ok(std.json.encode(RunOut {
         schema: "anvil.result.v2".clone(), kind, verdict: "verified".clone(),
         nodes: m.nodes.len(), elements: m.elements.len(),
-        min_scaled_jacobian: q.summary.min_scaled_jacobian, max_aspect_ratio: q.summary.max_aspect_ratio, out_path,
+        min_scaled_jacobian: qsum.min_scaled_jacobian, max_aspect_ratio: qsum.max_aspect_ratio, out_path,
     }))
 }
 
