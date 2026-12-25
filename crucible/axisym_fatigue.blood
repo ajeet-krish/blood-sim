@@ -1,0 +1,278 @@
+namespace crucible.axisym
+
+// 2D axisymmetric Q4 solid FEA in (r, z) coordinates with 2*pi*r*dr*dz integration,
+// radial pressure load helper, and Goodman / Palmgren-Miner S-N fatigue evaluation.
+
+const PI: f64 = 3.14159265358979323846_f64
+
+pub struct AxisymOutcome {
+    pub disp: Vec<f64>
+    pub elem_srr: Vec<f64>
+    pub elem_szz: Vec<f64>
+    pub elem_stt: Vec<f64>
+    pub elem_srz: Vec<f64>
+    pub elem_vm: Vec<f64>
+    pub rel_residual: f64
+    pub failure_code: str
+}
+
+@derive(Show, Copy)
+pub struct SnCurve {
+    pub sigma_f_prime: f64
+    pub b_exp: f64
+    pub endurance_limit_pa: f64
+    pub uts_pa: f64
+}
+
+@derive(Show, Copy)
+pub struct FatigueOutcome {
+    pub total_damage: f64
+    pub safe: bool
+    pub min_life_cycles: f64
+}
+
+fn q4_shape(xi: f64, eta: f64, mut n: [f64; 4], mut dn: [f64; 8]) {
+    let xs: [f64; 4] = [-1.0, 1.0, 1.0, -1.0]
+    let es: [f64; 4] = [-1.0, -1.0, 1.0, 1.0]
+    for i in 0..4u64 {
+        n[i] = 0.25_f64 * (1.0_f64 + xs[i] * xi) * (1.0_f64 + es[i] * eta)
+        dn[i * 2u64] = 0.25_f64 * xs[i] * (1.0_f64 + es[i] * eta)
+        dn[i * 2u64 + 1u64] = 0.25_f64 * (1.0_f64 + xs[i] * xi) * es[i]
+    }
+}
+
+pub fn add_axisym_radial_pressure(m: mesh.Mesh, r_target: f64, tol: f64, pressure_pa: f64, mut nodal_forces: Vec<f64>) {
+    for ei in 0..m.elements.len() {
+        let el = m.elements[ei]
+        if !(el.kind is .Quad4) { continue }
+        for edge in 0..4u64 {
+            let na = el.nodes[edge]
+            let nb = el.nodes[(edge + 1u64) % 4u64]
+            let pa = m.nodes[na]
+            let pb = m.nodes[nb]
+            if (pa[0] - r_target).abs() <= tol && (pb[0] - r_target).abs() <= tol {
+                let dz = (pb[1] - pa[1]).abs()
+                let f_half = 0.5_f64 * 2.0_f64 * PI * r_target * pressure_pa * dz
+                nodal_forces[na * 2u64] += f_half
+                nodal_forces[nb * 2u64] += f_half
+            }
+        }
+    }
+}
+
+pub fn solve_axisym_q4(
+    m: mesh.Mesh,
+    E: f64,
+    nu: f64,
+    fixed_dofs: [bool],
+    fixed_vals: [f64],
+    nodal_forces: [f64],
+) -> AxisymOutcome {
+    let nnodes = m.nodes.len()
+    let ndof_total = nnodes * 2u64
+    let dof_map = Vec.filled(ndof_total, -1i64)
+    let n_free: u64 = 0
+    for i in 0..ndof_total {
+        if i >= fixed_dofs.len() || !fixed_dofs[i] {
+            dof_map[i] = n_free.to_i64()
+            n_free += 1u64
+        }
+    }
+    let u_full = Vec.filled(ndof_total, 0.0_f64)
+    for i in 0..ndof_total {
+        if i < fixed_dofs.len() && fixed_dofs[i] && i < fixed_vals.len() {
+            u_full[i] = fixed_vals[i]
+        }
+    }
+
+    let c_fac = E / ((1.0_f64 + nu) * (1.0_f64 - 2.0_f64 * nu))
+    let d00 = c_fac * (1.0_f64 - nu)
+    let d01 = c_fac * nu
+    let d33 = E / (2.0_f64 * (1.0_f64 + nu))
+    let dmat: [f64; 16] = [
+        d00, d01, d01, 0.0_f64,
+        d01, d00, d01, 0.0_f64,
+        d01, d01, d00, 0.0_f64,
+        0.0_f64, 0.0_f64, 0.0_f64, d33,
+    ]
+
+    let g = 0.5773502691896257_f64
+    let gx: [f64; 4] = [-g, g, g, -g]
+    let ge: [f64; 4] = [-g, -g, g, g]
+    let kt = Vec.new<linalg.Triplet>()
+    let rhs = Vec.filled(n_free, 0.0_f64)
+    for i in 0..ndof_total {
+        if dof_map[i] >= 0 && i < nodal_forces.len() {
+            rhs[dof_map[i].to_u64()] += nodal_forces[i]
+        }
+    }
+
+    for ei in 0..m.elements.len() {
+        let el = m.elements[ei]
+        if !(el.kind is .Quad4) { continue }
+        let coords: [f64; 8] = [0.0_f64; 8]
+        for a in 0..4u64 {
+            let p = m.nodes[el.nodes[a]]
+            coords[a * 2u64] = p[0]
+            coords[a * 2u64 + 1u64] = p[1]
+        }
+        let ke: [f64; 64] = [0.0_f64; 64]
+        let n: [f64; 4] = [0.0_f64; 4]
+        let dn: [f64; 8] = [0.0_f64; 8]
+        let bcol: [f64; 32] = [0.0_f64; 32]
+        let dbcol: [f64; 32] = [0.0_f64; 32]
+        for gp in 0..4u64 {
+            q4_shape(gx[gp], ge[gp], mut n, mut dn)
+            let r_gp = 0.0_f64
+            let j00 = 0.0_f64; let j01 = 0.0_f64; let j10 = 0.0_f64; let j11 = 0.0_f64
+            for a in 0..4u64 {
+                let gi = a * 2u64
+                r_gp += n[a] * coords[gi]
+                j00 += dn[gi] * coords[gi]
+                j01 += dn[gi] * coords[gi + 1u64]
+                j10 += dn[gi + 1u64] * coords[gi]
+                j11 += dn[gi + 1u64] * coords[gi + 1u64]
+            }
+            let det = j00 * j11 - j01 * j10
+            let inv_det = 1.0_f64 / det
+            let i00 = j11 * inv_det; let i01 = -j01 * inv_det
+            let i10 = -j10 * inv_det; let i11 = j00 * inv_det
+            for k in 0..32u64 { bcol[k] = 0.0_f64; dbcol[k] = 0.0_f64 }
+            let inv_r = if r_gp > 1.0e-12_f64 { 1.0_f64 / r_gp } else { 0.0_f64 }
+            for a in 0..4u64 {
+                let gi = a * 2u64
+                let dndr = i00 * dn[gi] + i01 * dn[gi + 1u64]
+                let dndz = i10 * dn[gi] + i11 * dn[gi + 1u64]
+                let b0 = gi * 4u64
+                bcol[b0] = dndr
+                bcol[b0 + 2u64] = n[a] * inv_r
+                bcol[b0 + 3u64] = dndz
+                let b1 = (gi + 1u64) * 4u64
+                bcol[b1 + 1u64] = dndz
+                bcol[b1 + 3u64] = dndr
+            }
+            for a in 0..8u64 {
+                for r in 0..4u64 {
+                    let s = 0.0_f64
+                    for c in 0..4u64 { s += dmat[r * 4u64 + c] * bcol[a * 4u64 + c] }
+                    dbcol[a * 4u64 + r] = s
+                }
+            }
+            let wdet = 2.0_f64 * PI * r_gp * det.abs()
+            for a in 0..8u64 {
+                for b in 0..8u64 {
+                    let s = 0.0_f64
+                    for c in 0..4u64 { s += bcol[a * 4u64 + c] * dbcol[b * 4u64 + c] }
+                    ke[a * 8u64 + b] += wdet * s
+                }
+            }
+        }
+        for a in 0..8u64 {
+            let ga = el.nodes[a / 2u64] * 2u64 + (a % 2u64)
+            let fa = dof_map[ga]
+            if fa < 0 { continue }
+            for b in 0..8u64 {
+                let gb = el.nodes[b / 2u64] * 2u64 + (b % 2u64)
+                let fb = dof_map[gb]
+                if fb >= 0 {
+                    kt.push(linalg.Triplet { row: fa.to_u64(), col: fb.to_u64(), val: ke[a * 8u64 + b] })
+                } else {
+                    rhs[fa.to_u64()] -= ke[a * 8u64 + b] * u_full[gb]
+                }
+            }
+        }
+    }
+
+    let rel_res = 0.0_f64
+    let fail_code = "".clone()
+    if n_free > 0 {
+        let amat = linalg.build_csr(n_free, mut kt)
+        let out = if n_free <= 4000u64 {
+            linalg.solve_sparse_ldlt(amat, rhs.view_of())
+        } else {
+            linalg.solve_pcg(amat, rhs.view_of(), linalg.SolveOptions { max_iter: 4000u64, tol: 1.0e-10_f64, precond: .Amg })
+        }
+        rel_res = out.rel_residual
+        if !out.converged || out.singular || out.nonfinite {
+            fail_code = "axisym_solve_failed".clone()
+        } else {
+            for i in 0..ndof_total {
+                if dof_map[i] >= 0 { u_full[i] = out.x[dof_map[i].to_u64()] }
+            }
+        }
+    }
+
+    let esrr = Vec.new<f64>()
+    let eszz = Vec.new<f64>()
+    let estt = Vec.new<f64>()
+    let esrz = Vec.new<f64>()
+    let evm = Vec.new<f64>()
+    let n0: [f64; 4] = [0.0_f64; 4]
+    let dn0: [f64; 8] = [0.0_f64; 8]
+    q4_shape(0.0_f64, 0.0_f64, mut n0, mut dn0)
+    for ei in 0..m.elements.len() {
+        let el = m.elements[ei]
+        if !(el.kind is .Quad4) { continue }
+        let coords: [f64; 8] = [0.0_f64; 8]
+        let ue: [f64; 8] = [0.0_f64; 8]
+        let r_c = 0.0_f64
+        for a in 0..4u64 {
+            let ni = el.nodes[a]
+            let p = m.nodes[ni]
+            coords[a * 2u64] = p[0]; coords[a * 2u64 + 1u64] = p[1]
+            ue[a * 2u64] = u_full[ni * 2u64]; ue[a * 2u64 + 1u64] = u_full[ni * 2u64 + 1u64]
+            r_c += n0[a] * p[0]
+        }
+        let j00 = 0.0_f64; let j01 = 0.0_f64; let j10 = 0.0_f64; let j11 = 0.0_f64
+        for a in 0..4u64 {
+            let gi = a * 2u64
+            j00 += dn0[gi] * coords[gi]; j01 += dn0[gi] * coords[gi + 1u64]
+            j10 += dn0[gi + 1u64] * coords[gi]; j11 += dn0[gi + 1u64] * coords[gi + 1u64]
+        }
+        let inv_det = 1.0_f64 / (j00 * j11 - j01 * j10)
+        let i00 = j11 * inv_det; let i01 = -j01 * inv_det
+        let i10 = -j10 * inv_det; let i11 = j00 * inv_det
+        let err = 0.0_f64; let ezz = 0.0_f64; let ett = 0.0_f64; let grz = 0.0_f64
+        let inv_r = if r_c > 1.0e-12_f64 { 1.0_f64 / r_c } else { 0.0_f64 }
+        for a in 0..4u64 {
+            let gi = a * 2u64
+            let dndr = i00 * dn0[gi] + i01 * dn0[gi + 1u64]
+            let dndz = i10 * dn0[gi] + i11 * dn0[gi + 1u64]
+            err += dndr * ue[gi]
+            ezz += dndz * ue[gi + 1u64]
+            ett += n0[a] * inv_r * ue[gi]
+            grz += dndz * ue[gi] + dndr * ue[gi + 1u64]
+        }
+        let srr = d00 * err + d01 * ezz + d01 * ett
+        let szz = d01 * err + d00 * ezz + d01 * ett
+        let stt = d01 * err + d01 * ezz + d00 * ett
+        let srz = d33 * grz
+        let vm = (0.5_f64 * ((srr - szz) * (srr - szz) + (szz - stt) * (szz - stt) + (stt - srr) * (stt - srr)) + 3.0_f64 * srz * srz).sqrt()
+        esrr.push(srr); eszz.push(szz); estt.push(stt); esrz.push(srz); evm.push(vm)
+    }
+
+    AxisymOutcome { disp: u_full, elem_srr: esrr, elem_szz: eszz, elem_stt: estt, elem_srz: esrz, elem_vm: evm, rel_residual: rel_res, failure_code: fail_code }
+}
+
+pub fn goodman_equiv_amp(sigma_alt_pa: f64, sigma_mean_pa: f64, uts_pa: f64) -> f64 {
+    if sigma_mean_pa <= 0.0_f64 || uts_pa <= 0.0_f64 { return sigma_alt_pa }
+    let ratio = sigma_mean_pa / uts_pa
+    if ratio >= 1.0_f64 { return 1.0e30_f64 }
+    sigma_alt_pa / (1.0_f64 - ratio)
+}
+
+pub fn miner_damage(curve: SnCurve, alt_stresses: [f64], mean_stresses: [f64], cycle_counts: [f64]) -> FatigueOutcome {
+    let n = alt_stresses.len()
+    let dmg = 0.0_f64
+    let min_n = 1.0e30_f64
+    for i in 0..n {
+        let sm = if i < mean_stresses.len() { mean_stresses[i] } else { 0.0_f64 }
+        let ni = if i < cycle_counts.len() { cycle_counts[i] } else { 0.0_f64 }
+        let seq = goodman_equiv_amp(alt_stresses[i], sm, curve.uts_pa)
+        if seq <= curve.endurance_limit_pa { continue }
+        let nf = std.f64.pow(seq / curve.sigma_f_prime, 1.0_f64 / curve.b_exp)
+        if nf < min_n { min_n = nf }
+        if nf > 0.0_f64 { dmg += ni / nf } else { dmg += 1.0e30_f64 }
+    }
+    FatigueOutcome { total_damage: dmg, safe: dmg < 1.0_f64, min_life_cycles: min_n }
+}
