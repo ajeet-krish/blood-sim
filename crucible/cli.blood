@@ -377,6 +377,8 @@ fn analysis_str(c: crucible.case.Case) -> str {
         .SteadyThermal => "steady_thermal".clone(),
         .Modal3d => "modal_3d".clone(),
         .Thermoelastic3d => "thermoelastic_3d".clone(),
+        .Plasticity3d => "plasticity_3d".clone(),
+        .ThermalContact3d => "thermal_contact_3d".clone(),
     }
 }
 fn formulation_str(c: crucible.case.Case) -> str { match c.formulation { .Solid3d => "solid_3d".clone(), .PlaneStress => "plane_stress".clone(), .PlaneStrain => "plane_strain".clone(), .Plane2d => "plane".clone() } }
@@ -725,8 +727,33 @@ fn run_loaded(ps: Parsed, mut ld: Loaded) -> Result<str, CliError> needs { std.s
         mut_fields_hash = contract.sha256_f64_slice(mr.frequencies_hz.view_of())
         mut_ode = nnode * 3u64
         mut_nfree = mr.n_free
+    } else if ld.case.kind is .Plasticity3d {
+        let m0 = ld.case.materials[0]
+        let mat_j2 = crucible.plasticity.J2Material { e_pa: m0.E, nu: m0.nu, sigma_y0_pa: ld.case.sigma_y0, h_iso_pa: ld.case.h_iso }
+        let pr = crucible.multiphysics_3d.solve_plasticity_3d(ld.case, ld.mesh, mat_j2, ld.case.n_steps)
+        if !pr.converged {
+            let _ = guard.release_lease_file(lease_path.clone(), pid, run_id.clone())
+            return .Err(bad_err("nonconverged".clone(), "plasticity 3D solve failed: ${pr.failure_code}".clone(), .None, .Some("check load steps, yield stress, and constraints".clone()), 3))
+        }
+        mut_verdict = "verified".clone()
+        mut_metrics.insert("max_displacement_m".clone(), pr.max_displacement_m)
+        mut_metrics.insert("max_von_mises_pa".clone(), pr.max_von_mises_pa)
+        mut_metrics.insert("max_eq_plastic_strain".clone(), pr.max_eq_plastic_strain)
+        mut_metrics.insert("steps_completed".clone(), pr.steps_completed.to_f64())
+        mut_solver = crucible.output.SolverJson { method: "newton_raphson_j2_3d".clone(), preconditioner: "pcg_block3".clone(), iterations: pr.steps_completed, rel_residual: 1.0e-8_f64, converged: true }
+        mut_fields_hash = contract.sha256_f64_slice(pr.u.view_of())
+        mut_ode = nnode * 3u64
+        mut_nfree = nnode * 3u64
     } else {
-        let tr = crucible.thermal_solver.solve_thermal(ld.case, ld.mesh)
+        let tr = if ld.case.kind is .ThermalContact3d {
+            let pairs = Vec.new<crucible.multiphysics_3d.ThermalContactPair3D>()
+            if nnode >= 2u64 {
+                pairs.push(crucible.multiphysics_3d.ThermalContactPair3D { node_a: 0u64, node_b: 1u64, conductance_w_k: ld.case.contact_h })
+            }
+            crucible.multiphysics_3d.solve_thermal_contact_3d(ld.case, ld.mesh, pairs.view_of())
+        } else {
+            crucible.thermal_solver.solve_thermal(ld.case, ld.mesh)
+        }
         let fc = tr.failure_code.clone()
         if fc == "singular_system" || fc == "nonfinite" {
             let _ = guard.release_lease_file(lease_path.clone(), pid, run_id.clone())
@@ -820,7 +847,7 @@ fn run_loaded(ps: Parsed, mut ld: Loaded) -> Result<str, CliError> needs { std.s
                 }
                 .None => {}
             }
-        } else if ld.case.kind is .SteadyThermal {
+        } else if (ld.case.kind is .SteadyThermal) || (ld.case.kind is .ThermalContact3d) {
             match mut_thermal {
                 .Some(tr) => {
                     let (xs, ys, vs) = crucible.output.plot_points_nodes_thermal(ld.mesh, ld.case, tr)

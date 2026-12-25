@@ -32,6 +32,10 @@ pub struct AnalysisJson {
     pub t_ref: Option<f64>
     pub t_uniform: Option<f64>
     pub alpha: Option<f64>
+    pub sigma_y0: Option<f64>
+    pub h_iso: Option<f64>
+    pub n_steps: Option<u64>
+    pub contact_h: Option<f64>
 }
 
 @derive(std.Json)
@@ -131,7 +135,7 @@ pub struct CaseJson {
 }
 
 @derive(Show, Copy, Eq)
-pub enum AnalysisKind { StaticLinear, SteadyThermal, Modal3d, Thermoelastic3d }
+pub enum AnalysisKind { StaticLinear, SteadyThermal, Modal3d, Thermoelastic3d, Plasticity3d, ThermalContact3d }
 
 @derive(Show, Copy, Eq)
 pub enum Formulation { Solid3d, PlaneStress, PlaneStrain, Plane2d }
@@ -236,6 +240,10 @@ pub struct Case {
     pub t_ref: f64
     pub t_uniform: f64
     pub alpha: f64
+    pub sigma_y0: f64
+    pub h_iso: f64
+    pub n_steps: u64
+    pub contact_h: f64
     pub materials: Vec<Material>
     pub assignments: Vec<Assignment>
     pub constraints: Vec<Constraint>
@@ -348,14 +356,16 @@ pub fn parse_case_json(text: str) -> Result<Case, CaseError> {
                 else if aj.type == "steady_thermal" { .SteadyThermal }
                 else if aj.type == "modal_3d" { .Modal3d }
                 else if aj.type == "thermoelastic_3d" { .Thermoelastic3d }
+                else if aj.type == "plasticity_3d" { .Plasticity3d }
+                else if aj.type == "thermal_contact_3d" { .ThermalContact3d }
                 else {
-                    return .Err(val_err("not_supported", "analysis type '${aj.type}' is not supported in this release", "analysis.type", "supported: static_linear, steady_thermal, modal_3d, thermoelastic_3d"))
+                    return .Err(val_err("not_supported", "analysis type '${aj.type}' is not supported in this release", "analysis.type", "supported: static_linear, steady_thermal, modal_3d, thermoelastic_3d, plasticity_3d, thermal_contact_3d"))
                 }
-            if kind is .SteadyThermal && units is .MmTs {
+            if ((kind is .SteadyThermal) || (kind is .ThermalContact3d)) && units is .MmTs {
                 return .Err(val_err("not_supported", "thermal analysis requires SI units in this release", "units.system", "set units.system to si"))
             }
             let fstr = aj.formulation ?? "".clone()
-            let is_struct = (kind is .StaticLinear) || (kind is .Modal3d) || (kind is .Thermoelastic3d)
+            let is_struct = (kind is .StaticLinear) || (kind is .Modal3d) || (kind is .Thermoelastic3d) || (kind is .Plasticity3d)
             let formulation: Formulation = if is_struct {
                 if fstr == "solid_3d" { .Solid3d } else if (kind is .StaticLinear) && fstr == "plane_stress" { .PlaneStress } else if (kind is .StaticLinear) && fstr == "plane_strain" { .PlaneStrain } else {
                     return .Err(spec_err("structural analysis requires valid formulation (solid_3d for 3D)", "analysis.formulation", "set formulation explicitly"))
@@ -643,6 +653,10 @@ pub fn parse_case_json(text: str) -> Result<Case, CaseError> {
                 t_ref: aj.t_ref ?? 300.0_f64,
                 t_uniform: aj.t_uniform ?? 350.0_f64,
                 alpha: aj.alpha ?? 1.2e-5_f64,
+                sigma_y0: aj.sigma_y0 ?? 2.5e8_f64,
+                h_iso: aj.h_iso ?? 1.0e9_f64,
+                n_steps: aj.n_steps ?? 4u64,
+                contact_h: aj.contact_h ?? 5000.0_f64,
                 materials: mats,
                 assignments: assigns,
                 constraints,

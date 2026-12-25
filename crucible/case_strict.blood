@@ -92,6 +92,7 @@ fn check_case(c: std.json.Cursor, path: str) -> Option<LintError> fails { std.js
             let a_keys = sv4(["type", "formulation", "thickness", "allow_zero_load"])
             a_keys.push("rho".clone()); a_keys.push("n_modes".clone()); a_keys.push("t_ref".clone())
             a_keys.push("t_uniform".clone()); a_keys.push("alpha".clone())
+            a_keys.push("sigma_y0".clone()); a_keys.push("h_iso".clone()); a_keys.push("n_steps".clone()); a_keys.push("contact_h".clone())
             match flat_keys(mut fv, a_keys, child_path.clone())? { .Some(er) => return .Some(er), .None => {} }
         } else if key == "materials" {
             match array_objects(mut fv, sv7(["id", "E", "nu", "rho", "alpha", "k", "cp"]), child_path.clone())? { .Some(er) => return .Some(er), .None => {} }
