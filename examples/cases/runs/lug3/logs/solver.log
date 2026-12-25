@@ -1,0 +1,7 @@
+crucible 0.2.0
+analysis static_linear
+method pcg_ic0
+preconditioner ic0
+iterations 225
+rel_residual 6.212377484440721e-11
+fields_hash ca90706868468b7277dac4c82fa72e50d75b919c4b772ddb92fb3bef4cc165df

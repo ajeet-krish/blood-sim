@@ -1,0 +1,957 @@
+namespace crucible.cli
+
+@derive(std.Json)
+pub struct CliError {
+    pub code: str
+    pub message: str
+    pub field: Option<str>
+    pub hint: Option<str>
+    pub exit_code: u8
+}
+
+@derive(std.Json)
+struct ApprovalFile { pub schema: str, pub mode: str, pub plan_hash: str }
+
+fn approval_text(mode: str, ph: str) -> str {
+    std.json.encode(ApprovalFile { schema: "crucible.approval.v2".clone(), mode: mode.clone(), plan_hash: ph.clone() })
+}
+
+fn io_err(move msg: str, move field: Option<str>) -> CliError {
+    CliError { code: "io_error".clone(), message: msg, field, hint: .Some("check paths and permissions".clone()), exit_code: 2 }
+}
+
+fn bad_err(move code: str, move msg: str, move field: Option<str>, move hint: Option<str>, exit_code: u8) -> CliError {
+    CliError { code, message: msg, field, hint, exit_code }
+}
+
+fn case_to_cli(e: crucible.case.CaseError) -> CliError {
+    let code = e.code
+    let ec: u8 = if code == "io_error" { 2 } else if code == "not_supported" || code == "schema_error" || code == "validation_error" || code == "bad_mesh" || code == "bad_units" { 2 } else { 2 }
+    CliError { code: e.code.clone(), message: e.message.clone(), field: e.field.clone(), hint: e.hint.clone(), exit_code: ec }
+}
+
+fn fs_read_text(path: str) -> Result<str, CliError> needs { std.sys.Fs } {
+    let r = try { std.sys.Fs.read_text(path)? } catch { _ => return .Err(io_err("cannot read file: ${path}", .Some(path.clone()))) }
+    .Ok(r)
+}
+
+fn fs_write_text(path: str, s: str) -> Result<(), CliError> needs { std.sys.Fs } {
+    let r = try { std.sys.Fs.write(path, std.bytes.of_str(s))? } catch { _ => return .Err(io_err("cannot write file: ${path}", .Some(path.clone()))) }
+    .Ok(())
+}
+
+fn fs_write_bytes(path: str, data: Vec<u8>) -> Result<(), CliError> needs { std.sys.Fs } {
+    let r = try { std.sys.Fs.write(path, data)? } catch { _ => return .Err(io_err("cannot write file: ${path}", .Some(path.clone()))) }
+    .Ok(())
+}
+
+fn fs_mkdir(path: str) -> Result<(), CliError> needs { std.sys.Fs } {
+    let r = try { std.sys.Fs.make_dir_all(path)? } catch { _ => return .Err(io_err("cannot create directory: ${path}", .Some(path.clone()))) }
+    .Ok(())
+}
+
+fn fs_exists(path: str) -> bool needs { std.sys.Fs } {
+    let r = try { std.sys.Fs.exists(path)? } catch { _ => return false }
+    r
+}
+
+pub fn dispatch(args: Vec<str>) -> (str, u8) needs { std.sys.Fs } {
+    let ps = parse_args(args)
+    let res = route(ps)
+    match res {
+        .Ok(out) => (out, 0),
+        .Err(e) => { let ec = e.exit_code; (err_envelope(move e), ec) },
+    }
+}
+
+fn err_envelope(move e: CliError) -> str {
+    contract.error_envelope(e.code, e.message, e.field, e.hint, e.exit_code, Vec.new<contract.NextStep>())
+}
+
+pub struct Parsed { pub verb: str, pub pos: Vec<str>, pub opts: Map<str, str>, pub flags: Map<str, bool> }
+
+fn is_value_flag(name: str) -> bool {
+    name == "approve" || name == "out" || name == "section" || name == "threads" || name == "memory-mb" || name == "timeout-s" || name == "mesh" || name == "crucible-path" || name == "run-dir"
+}
+
+fn parse_args(args: Vec<str>) -> Parsed {
+    let verb = if args.len() > 0 { args[0].clone() } else { "".clone() }
+    let pos = Vec.new<str>()
+    let opts = Map.new<str, str>()
+    let flags = Map.new<str, bool>()
+    let i: u64 = 1
+    while i < args.len() {
+        let a = args[i]
+        if a.starts_with("--") {
+            let name = a[2..].clone()
+            if is_value_flag(name) {
+                if i + 1 < args.len() {
+                    opts.insert(name, args[i + 1].clone())
+                    i += 2
+                } else {
+                    i += 1
+                }
+            } else {
+                flags.insert(name, true)
+                i += 1
+            }
+        } else {
+            pos.push(a.clone())
+            i += 1
+        }
+    }
+    Parsed { verb, pos, opts, flags }
+}
+
+fn has_flag(ps: Parsed, name: str) -> bool {
+    ps.flags.contains(name)
+}
+
+fn get_opt(ps: Parsed, name: str) -> Option<str> {
+    ps.opts.lookup(name).clone()
+}
+
+fn route(ps: Parsed) -> Result<str, CliError> needs { std.sys.Fs } {
+    let verb = ps.verb
+    if verb == "version" { return handle_version() }
+    if verb == "capabilities" { return handle_capabilities(ps) }
+    if verb == "doctor" { return handle_doctor() }
+    if verb == "inspect" { return handle_inspect(ps) }
+    if verb == "check" { return handle_check(ps) }
+    if verb == "plan" { return handle_plan(ps) }
+    if verb == "run" { return handle_run(ps) }
+    if verb == "result" { return handle_result(ps) }
+    if verb == "report" { return handle_report(ps) }
+    if verb == "batch" { return handle_batch(ps) }
+    if verb == "sweep" { return handle_sweep(ps) }
+    if verb == "gci" { return handle_gci(ps) }
+    if verb == "vv" { return crucible.vvbench.handle_vv(ps) }
+    if verb == "convert" { return handle_convert(ps) }
+    if verb == "case" { return handle_case_new(ps) }
+    if verb == "mcp" { return .Err(bad_err("not_supported".clone(), "mcp server is not available in this build".clone(), .Some("mcp".clone()), .Some("use the CLI verbs directly".clone()), 2)) }
+    if verb == "help" || verb == "--help" || verb == "-h" || verb.len() == 0 {
+        return .Ok(help_text())
+    }
+    .Err(bad_err("usage_error".clone(), "unknown command '${verb}'".clone(), .Some("argv[0]".clone()), .Some("run crucible help for the verb list".clone()), 2))
+}
+
+pub fn help_text() -> str {
+    "{\"schema\":\"crucible.help.v2\",\"product\":\"crucible\",\"verbs\":[\"version\",\"capabilities\",\"doctor\",\"inspect\",\"check\",\"plan\",\"run\",\"result\",\"report\",\"vv\",\"batch\",\"sweep\",\"gci\",\"convert\",\"case\",\"mcp\",\"help\"]}"
+}
+
+// ---- simple verbs -----------------------------------------------------------------
+
+@derive(std.Json)
+struct VersionOut { pub schema: str, pub product: str, pub version: str, pub contract: str, pub case_schema: str, pub result_schema: str, pub toolchain: str }
+
+fn handle_version() -> Result<str, CliError> {
+    let v = VersionOut {
+        schema: "crucible.version.v2".clone(), product: "crucible".clone(), version: "0.2.0".clone(),
+        contract: "crucible-contract-v2".clone(), case_schema: "crucible.case.v2".clone(),
+        result_schema: "crucible.result.v2".clone(), toolchain: "blood 0.0.22".clone(),
+    }
+    .Ok(std.json.encode(v))
+}
+
+@derive(std.Json)
+struct AnalysisCap { pub id: str, pub maturity: str, pub callable: bool, pub formulations: Vec<str>, pub elements: Vec<str>, pub checks: Vec<str>, pub metrics: Vec<str>, pub vv_pack: str }
+
+@derive(std.Json)
+struct CapOut {
+    pub schema: str, pub product: str, pub version: str, pub contract: str,
+    pub analyses: Vec<AnalysisCap>, pub units: Vec<str>, pub verbs: Vec<str>,
+    pub exit_codes: Map<str, u8>, pub schemas: Vec<str>, pub ffi_backends: Vec<str>,
+}
+
+fn sv(items: [str; 6]) -> Vec<str> {
+    let v = Vec.with_capacity<str>(6)
+    for i in 0..6u64 { v.push(items[i].clone()) }
+    v
+}
+fn sv5(items: [str; 5]) -> Vec<str> {
+    let v = Vec.with_capacity<str>(5)
+    for i in 0..5u64 { v.push(items[i].clone()) }
+    v
+}
+fn sv4(items: [str; 4]) -> Vec<str> {
+    let v = Vec.with_capacity<str>(4)
+    for i in 0..4u64 { v.push(items[i].clone()) }
+    v
+}
+
+fn handle_capabilities(ps: Parsed) -> Result<str, CliError> {
+    let _ = ps
+    let static_checks = sv(["boundary_resolution", "mesh_validity", "material_assignment", "finite_values", "linear_residual", "reaction_balance"])
+    static_checks.push("solver_convergence".clone())
+    static_checks.push("equilibrium".clone())
+    static_checks.push("energy_balance".clone())
+    static_checks.push("stress_sanity".clone())
+    let static_metrics = sv(["max_displacement_m", "max_von_mises_pa", "min_von_mises_pa", "max_reaction_force_n", "strain_energy_j", "external_work_j"])
+    let thermal_checks = sv(["boundary_resolution", "mesh_validity", "material_assignment", "finite_values", "linear_residual", "solver_convergence"])
+    thermal_checks.push("energy_balance".clone())
+    thermal_checks.push("radiation_convergence".clone())
+    thermal_checks.push("temperature_sanity".clone())
+    let thermal_metrics = sv5(["min_temperature_k", "max_temperature_k", "total_heat_input_w", "total_heat_output_w", "max_heat_flux_w_m2"])
+    let elems3 = sv4(["T10", "H8", "Tri3", "Tri6"])
+    elems3.push("Quad4".clone())
+    elems3.push("Quad8".clone())
+    let elems2 = sv4(["Q4", "Q8", "Line2", "Line3"])
+    let analyses = Vec.with_capacity<AnalysisCap>(2)
+    analyses.push(AnalysisCap { id: "static_linear".clone(), maturity: "stable".clone(), callable: true, formulations: sv4(["solid_3d", "plane_stress", "plane_strain", "2d"]), elements: elems3.clone(), checks: static_checks, metrics: static_metrics, vv_pack: "vv-static-v2".clone() })
+    analyses.push(AnalysisCap { id: "steady_thermal".clone(), maturity: "stable".clone(), callable: true, formulations: sv4(["solid_3d", "plane", "3d", "2d"]), elements: elems2, checks: thermal_checks, metrics: thermal_metrics, vv_pack: "vv-thermal-v2".clone() })
+    let exit_codes = Map.new<str, u8>()
+    exit_codes.insert("ok".clone(), 0u8); exit_codes.insert("error".clone(), 1u8); exit_codes.insert("invalid_input".clone(), 2u8)
+    exit_codes.insert("diverged".clone(), 3u8); exit_codes.insert("refused".clone(), 4u8); exit_codes.insert("cancelled".clone(), 5u8); exit_codes.insert("verification_failed".clone(), 8u8)
+    let cap = CapOut {
+        schema: "crucible.capabilities.v2".clone(), product: "crucible".clone(), version: "0.2.0".clone(), contract: "crucible-contract-v2".clone(),
+        analyses,
+        units: sv4(["si", "mm_t_s (static only)", "K (thermal si only)", "display si|mm_t_s"]),
+        verbs: sv4(["version", "capabilities", "doctor", "inspect"]),
+        exit_codes,
+        schemas: sv4(["crucible.case.v2", "crucible.result.v2", "crucible.plan.v2", "crucible.signoff.v2"]),
+        ffi_backends: Vec.new<str>(),
+    }
+    .Ok(std.json.encode(cap))
+}
+
+@derive(std.Json)
+struct DoctorOut { pub schema: str, pub product: str, pub version: str, pub default_profile: str, pub default_threads: u64, pub default_memory_mb: u64, pub default_timeout_s: u64, pub backends: Vec<str>, pub toolchain: str }
+
+fn handle_doctor() -> Result<str, CliError> {
+    let b = Vec.with_capacity<str>(1)
+    b.push("pure_blood".clone())
+    let d = DoctorOut {
+        schema: "crucible.doctor.v2".clone(), product: "crucible".clone(), version: "0.2.0".clone(),
+        default_profile: "balanced".clone(), default_threads: 4, default_memory_mb: 4096, default_timeout_s: 600,
+        backends: b, toolchain: "blood 0.0.22".clone(),
+    }
+    .Ok(std.json.encode(d))
+}
+
+// ---- inspect ----------------------------------------------------------------------
+
+@derive(std.Json)
+struct SetSummary { pub name: str, pub dim: u8, pub kind: str, pub elements: u64, pub nodes: u64 }
+
+@derive(std.Json)
+struct InspectOut {
+    pub schema: str, pub path: str, pub sha256: str, pub nodes: u64, pub elements: u64,
+    pub counts: Map<str, u64>, pub sets: Vec<SetSummary>, pub bbox_min: Vec<f64>, pub bbox_max: Vec<f64>,
+    pub case_template: Option<str>,
+}
+
+fn scaffold_template_for(m: mesh.Mesh) -> str {
+    let domain = "".clone()
+    let b1 = "".clone()
+    let b2 = "".clone()
+    for i in 0..m.sets.len() {
+        let s = m.sets[i]
+        if s.dim == 3 && domain.len() == 0 { domain = s.name.clone() }
+        if s.dim == 2 && b1.len() == 0 { b1 = s.name.clone() }
+        else if s.dim == 1 && b2.len() == 0 { b2 = s.name.clone() }
+    }
+    let boundary = if b1.len() > 0 { b1 } else { b2 }
+    "{\"schema\":\"crucible.case.v2\",\"name\":\"change_me\",\"mesh\":{\"path\":\"mesh.msh\",\"format\":\"msh41\"},\"units\":{\"system\":\"si\"},\"analysis\":{\"type\":\"static_linear\",\"formulation\":\"solid_3d\"},\"materials\":[{\"id\":\"material\",\"E\":1.0,\"nu\":0.3}],\"assignments\":[{\"set\":\"${domain}\",\"material\":\"material\"}],\"constraints\":[{\"type\":\"constraint\",\"set\":\"${boundary}\",\"dofs\":[\"all\"],\"value\":0.0}],\"loads\":[{\"type\":\"pressure\",\"set\":\"${boundary}\",\"value\":1.0}]}".clone()
+}
+
+fn counts_map(m: mesh.Mesh) -> Map<str, u64> {
+    let mp = Map.new<str, u64>()
+    mp.insert("T10".clone(), m.kind_count(.Tet10))
+    mp.insert("H8".clone(), m.kind_count(.Hex8))
+    mp.insert("Q4".clone(), m.kind_count(.Quad4))
+    mp.insert("Q8".clone(), m.kind_count(.Quad8))
+    mp.insert("Tri3".clone(), m.kind_count(.Tri3))
+    mp.insert("Tri6".clone(), m.kind_count(.Tri6))
+    mp.insert("Line2".clone(), m.kind_count(.Line2))
+    mp.insert("Line3".clone(), m.kind_count(.Line3))
+    mp
+}
+
+fn handle_inspect(ps: Parsed) -> Result<str, CliError> needs { std.sys.Fs } {
+    if ps.pos.len() < 1 { return .Err(bad_err("usage_error".clone(), "inspect requires a mesh path".clone(), .Some("usage".clone()), .Some("crucible inspect mesh.msh [--scaffold]".clone()), 2)) }
+    let path = ps.pos[0].clone()
+    let text = fs_read_text(path)?
+    let m = mesh.parse_msh(text)
+    if m.error is .Some(msg) { return .Err(bad_err("bad_mesh".clone(), "mesh parse failed: ${msg}".clone(), .Some("mesh".clone()), .Some("export ASCII MSH 4.1".clone()), 2)) }
+    let sets = Vec.with_capacity<SetSummary>(m.sets.len())
+    for i in 0..m.sets.len() {
+        let s = m.sets[i]
+        let kind = if s.dim == 3 { "volume" } else if s.dim == 2 { "surface" } else if s.dim == 1 { "edge" } else { "point" }
+        sets.push(SetSummary { name: s.name.clone(), dim: s.dim, kind: kind.clone(), elements: s.elems.len(), nodes: s.nodes.len() })
+    }
+    let (lo, hi) = m.bbox()
+    let blo = Vec.with_capacity<f64>(3); let bhi = Vec.with_capacity<f64>(3)
+    for d in 0..3u64 { blo.push(lo[d]); bhi.push(hi[d]) }
+    let tpl: Option<str> = if has_flag(ps, "scaffold") { .Some(scaffold_template_for(m)) } else { .None }
+    let out = InspectOut {
+        schema: "crucible.inspect.mesh.v2".clone(), path, sha256: contract.sha256_text(text), nodes: m.nodes.len(), elements: m.elements.len(),
+        counts: counts_map(m), sets, bbox_min: blo, bbox_max: bhi, case_template: tpl,
+    }
+    .Ok(std.json.encode(out))
+}
+
+// ---- case loading ------------------------------------------------------------------
+
+pub struct Loaded {
+    pub case: crucible.case.Case
+    pub mesh: mesh.Mesh
+    pub mesh_sha: str
+    pub case_dir: str
+    pub case_path: Option<str>
+}
+
+fn join_path(a: str, b: str) -> str {
+    if b.starts_with("/") { return b.clone() }
+    if a.len() == 0 || a == "." { return b.clone() }
+    if a.ends_with("/") { return "${a}${b}" }
+    "${a}/${b}"
+}
+
+fn parent_dir(path: str) -> str {
+    let found = "/".clone()
+    for i in 0..path.len() {
+        if path[i..i + 1] == "/" { found = path[0..i].clone() }
+    }
+    if found.len() == 0 { ".".clone() } else { found }
+}
+
+fn load_json_case(case_path: str) -> Result<Loaded, CliError> needs { std.sys.Fs } {
+    let text = fs_read_text(case_path)?
+    let cr = crucible.case.parse_case_json(text)
+    let c0 = match cr { .Ok(v) => v, .Err(e) => return .Err(case_to_cli(e)) }
+    let dir = parent_dir(case_path)
+    let mesh_full = join_path(dir, c0.mesh_path.clone())
+    let mtext = fs_read_text(mesh_full)?
+    let m = mesh.parse_msh(mtext)
+    let msha = contract.sha256_text(mtext)
+    let vr = crucible.validate.validate(c0, m)
+    let c = match vr { .Ok(v) => v, .Err(e) => return .Err(case_to_cli(e)) }
+    .Ok(Loaded { case: c, mesh: m, mesh_sha: msha, case_dir: dir, case_path: .Some(case_path.clone()) })
+}
+
+// ---- check -------------------------------------------------------------------------
+
+@derive(std.Json)
+struct ConfirmOut { pub id: str, pub severity: str, pub field: str, pub message: str, pub resolution: str }
+
+@derive(std.Json)
+struct CheckOkOut {
+    pub schema: str, pub case_name: str, pub valid: bool, pub analysis: str, pub formulation: str,
+    pub assumptions: Vec<str>, pub confirmations_needed: Vec<ConfirmOut>, pub units_basis: str,
+    pub mesh_sha256: str, pub nodes: u64, pub elements: u64, pub domain_elements: u64,
+}
+
+fn confirmations_out(c: crucible.case.Case) -> Vec<ConfirmOut> {
+    let out = Vec.with_capacity<ConfirmOut>(c.confirmations.len())
+    for i in 0..c.confirmations.len() {
+        let q = c.confirmations[i]
+        out.push(ConfirmOut { id: q.id.clone(), severity: q.severity.clone(), field: q.field.clone(), message: q.message.clone(), resolution: q.resolution.clone() })
+    }
+    out
+}
+
+fn units_basis(c: crucible.case.Case) -> str {
+    if c.units_declared { "declared_${c.units.text()}".clone() } else { "default_si".clone() }
+}
+
+fn analysis_str(c: crucible.case.Case) -> str { match c.kind { .StaticLinear => "static_linear".clone(), .SteadyThermal => "steady_thermal".clone() } }
+fn formulation_str(c: crucible.case.Case) -> str { match c.formulation { .Solid3d => "solid_3d".clone(), .PlaneStress => "plane_stress".clone(), .PlaneStrain => "plane_strain".clone(), .Plane2d => "plane".clone() } }
+
+fn domain_count(c: crucible.case.Case, m: mesh.Mesh) -> u64 {
+    let total: u64 = 0
+    for i in 0..c.assignments.len() {
+        if m.set_index(c.assignments[i].set) is .Some(si) { total += m.sets[si].elems.len() }
+    }
+    total
+}
+
+fn handle_check(ps: Parsed) -> Result<str, CliError> needs { std.sys.Fs } {
+    if ps.pos.len() < 1 { return .Err(bad_err("usage_error".clone(), "check requires a case path or run directory".clone(), .Some("usage".clone()), .Some("crucible check case.json | runs/<run>".clone()), 2)) }
+    let target = ps.pos[0].clone()
+    let rj = join_path(target, "result.json")
+    if fs_exists(rj) {
+        let raw = fs_read_text(rj)?
+        let res = try { std.json.decode<crucible.output.ResultJson>(raw)? } catch { _ => return .Err(bad_err("io_error".clone(), "run result.json could not be decoded".clone(), .Some("result.json".clone()), .Some("re-run the case".clone()), 2)) }
+        let outcome = res.acceptance.outcome.clone()
+        if outcome == "pass" {
+            let co = crucible.output.CheckSummaryJson { schema: "crucible.check.v2".clone(), run_id: res.run_id.clone(), verdict: res.verdict.clone(), acceptance_outcome: outcome.clone(), criteria: res.acceptance.criteria.clone() }
+            return .Ok(std.json.encode(co))
+        }
+        let code = if outcome == "fail" { "acceptance_failed".clone() } else { "acceptance_unknown".clone() }
+        return .Err(bad_err(code, "acceptance outcome is ${outcome}".clone(), .Some("acceptance".clone()), .Some("read result.json acceptance criteria and margins".clone()), 8))
+    }
+    let ld = load_json_case(target)?
+    let basis = units_basis(ld.case)
+    let out = CheckOkOut {
+        schema: "crucible.check.v2".clone(), case_name: ld.case.name.clone(), valid: true,
+        analysis: analysis_str(ld.case), formulation: formulation_str(ld.case),
+        assumptions: ld.case.assumptions.clone(), confirmations_needed: confirmations_out(ld.case),
+        units_basis: basis, mesh_sha256: ld.mesh_sha.clone(), nodes: ld.mesh.nodes.len(), elements: ld.mesh.elements.len(),
+        domain_elements: domain_count(ld.case, ld.mesh),
+    }
+    .Ok(std.json.encode(out))
+}
+
+// ---- plan --------------------------------------------------------------------------
+
+@derive(std.Json)
+struct ResourceOut { pub profile: str, pub threads: u64, pub memory_mb: u64, pub timeout_s: u64 }
+
+@derive(std.Json)
+struct OutputOut { pub vtu: bool, pub report: bool, pub plots: bool, pub display_units: str }
+
+@derive(std.Json)
+struct PlanOut {
+    pub schema: str, pub case_name: str, pub analysis: str, pub formulation: str,
+    pub mesh_sha256: str, pub case_sha256: str, pub plan_hash: str,
+    pub approval: str, pub approval_reasons: Vec<str>, pub confirmations_needed: Vec<ConfirmOut>,
+    pub assumptions: Vec<str>, pub units_basis: str, pub n_nodes: u64, pub n_elements: u64, pub domain_elements: u64,
+    pub n_dof: u64, pub estimated_memory_mb: u64, pub resources: ResourceOut, pub outputs: OutputOut,
+    pub solver_policy: str, pub target_out: str, pub out_explicit: bool,
+}
+
+fn apply_resource_flags(ps: Parsed, mut c: crucible.case.Case) -> Result<(), CliError> {
+    if get_opt(ps, "threads") is .Some(th) {
+        let v = std.num.parse_u64(th) ?? 0u64
+        if v < 1 || v > 4096 { return .Err(bad_err("usage_error".clone(), "threads must be 1 to 4096".clone(), .Some("--threads".clone()), .None, 2)) }
+        c.resources.threads = v
+        c.resources.threads_declared = true
+    }
+    if get_opt(ps, "memory-mb") is .Some(mm) {
+        let v = std.num.parse_u64(mm) ?? 0u64
+        if v < 64 { return .Err(bad_err("usage_error".clone(), "memory-mb must be at least 64".clone(), .Some("--memory-mb".clone()), .None, 2)) }
+        c.resources.memory_mb = v
+    }
+    if get_opt(ps, "timeout-s") is .Some(ts) {
+        let v = std.num.parse_u64(ts) ?? 0u64
+        if v < 1 { return .Err(bad_err("usage_error".clone(), "timeout-s must be positive".clone(), .Some("--timeout-s".clone()), .None, 2)) }
+        c.resources.timeout_s = v
+    }
+    .Ok(())
+}
+
+fn estimate_memory_mb(c: crucible.case.Case, m: mesh.Mesh) -> u64 {
+    let dom = domain_count(c, m)
+    let ndof = if c.kind is .StaticLinear { m.nodes.len() * c.ndim } else { m.nodes.len() }
+    let trip_bytes = dom * 900u64 * 24u64
+    let vec_bytes = ndof * 90u64
+    (trip_bytes + vec_bytes) / (1024u64 * 1024u64) + 8u64
+}
+
+fn balanced_reasons(c: crucible.case.Case, est_mem: u64, out_dir: str, out_exists: bool, overwrite: bool, force: bool) -> Vec<str> {
+    let reasons = Vec.new<str>()
+    if force { reasons.push("force_budget_requested".clone()) }
+    if overwrite { reasons.push("overwrite_requested".clone()) }
+    if c.resources.threads > 4 || c.resources.memory_mb > 4096 || c.resources.timeout_s > 600 { reasons.push("resources_above_balanced_default".clone()) }
+    if est_mem > c.resources.memory_mb { reasons.push("estimated_memory_exceeds_declared_budget".clone()) }
+    if out_exists && !overwrite { reasons.push("output_exists".clone()) }
+    let _ = out_dir
+    reasons
+}
+
+fn build_plan(ld: Loaded, ps: Parsed, out_dir: str, out_explicit: bool, plan_hash_value: str, ccjson: str, approval: str, reasons: Vec<str>, est_mem: u64) -> PlanOut {
+    let c = ld.case
+    let mim = if c.outputs.display_si { "si".clone() } else { "mm_t_s".clone() }
+    let ndof = if c.kind is .StaticLinear { ld.mesh.nodes.len() * c.ndim } else { ld.mesh.nodes.len() }
+    PlanOut {
+        schema: "crucible.plan.v2".clone(), case_name: c.name.clone(), analysis: analysis_str(c), formulation: formulation_str(c),
+        mesh_sha256: ld.mesh_sha.clone(), case_sha256: contract.sha256_text(ccjson), plan_hash: plan_hash_value.clone(),
+        approval: approval.clone(), approval_reasons: reasons.clone(), confirmations_needed: confirmations_out(c), assumptions: c.assumptions.clone(),
+        units_basis: units_basis(c), n_nodes: ld.mesh.nodes.len(), n_elements: ld.mesh.elements.len(), domain_elements: domain_count(c, ld.mesh),
+        n_dof: ndof, estimated_memory_mb: est_mem,
+        resources: ResourceOut { profile: c.resources.profile.clone(), threads: c.resources.threads, memory_mb: c.resources.memory_mb, timeout_s: c.resources.timeout_s },
+        outputs: OutputOut { vtu: c.outputs.vtu, report: c.outputs.report, plots: c.outputs.plots, display_units: mim },
+        solver_policy: "pure_blood|dense_cholesky<=800|pcg_ic0|tol=1e-10|max_iter=4000".clone(),
+        target_out: out_dir.clone(), out_explicit,
+    }
+}
+
+fn handle_plan(ps: Parsed) -> Result<str, CliError> needs { std.sys.Fs } {
+    if ps.pos.len() < 1 { return .Err(bad_err("usage_error".clone(), "plan requires a case path".clone(), .Some("usage".clone()), .Some("crucible plan case.json".clone()), 2)) }
+    let ld = load_json_case(ps.pos[0].clone())?
+    apply_resource_flags(ps, mut ld.case)?
+    if has_flag(ps, "no-vtu") { ld.case.outputs.vtu = false }
+    let overwrite = has_flag(ps, "overwrite")
+    let force = has_flag(ps, "force-budget")
+    let out_opt = get_opt(ps, "out")
+    let out_explicit = out_opt is .Some(_)
+    let out_for_hash = match out_opt { .Some(o) => o.clone(), .None => "".clone() }
+    let cc = crucible.output.canonical_case_json(ld.case, ld.mesh_sha.clone())
+    let ph = crucible.output.plan_hash(cc.clone(), out_for_hash, overwrite, force)
+    let out_dir = match out_opt { .Some(o) => o.clone(), .None => join_path(ld.case_dir.clone(), "runs/${ld.case.name}-${ph[0..12]}") }
+    let out_exists = fs_exists(out_dir.clone())
+    let est = estimate_memory_mb(ld.case, ld.mesh)
+    let mut_app = "auto".clone()
+    let mut_reasons = Vec.new<str>()
+    if ld.case.confirmations.len() > 0 {
+        mut_app = "blocked".clone()
+        mut_reasons.push("unresolved_confirmations".clone())
+    } else {
+        mut_reasons = balanced_reasons(ld.case, est, out_dir.clone(), out_exists, overwrite, force)
+        if out_exists && !overwrite {
+            let rj = join_path(out_dir.clone(), "result.json")
+            if fs_exists(rj) {
+                let raw = fs_read_text(rj)?
+                let dec = try { std.json.decode<crucible.output.ResultJson>(raw)? } catch { _ => return .Err(bad_err("io_error".clone(), "existing run result could not be decoded".clone(), .Some("result.json".clone()), .Some("use --out with a new directory".clone()), 2)) }
+                if dec.approval.plan_hash == ph && dec.verdict != "failed" { mut_reasons = Vec.new<str>() }
+            }
+        }
+        if mut_reasons.len() > 0 { mut_app = "confirm".clone() }
+    }
+    let plan = build_plan(ld, ps, out_dir, out_explicit, ph, cc, mut_app, mut_reasons, est)
+    .Ok(std.json.encode(plan))
+}
+
+// ---- run ---------------------------------------------------------------------------
+
+fn limitations_list() -> Vec<str> {
+    let v = Vec.with_capacity<str>(14)
+    v.push("L-001: small-strain linear elasticity only".clone())
+    v.push("L-002: isotropic linear elastic materials only".clone())
+    v.push("L-003: steady heat conduction only; no transient or capacity effects".clone())
+    v.push("L-010: no contact, tied, bolted or thermal-contact interfaces".clone())
+    v.push("L-011: no shells, beams or axisymmetric elements; no T20, H20 or wedge elements".clone())
+    v.push("L-012: no gravity, body force or centrifugal load".clone())
+    v.push("L-013: no temperature-dependent material properties or phase change".clone())
+    v.push("L-014: no plasticity, creep or damage".clone())
+    v.push("L-020: no fatigue or durability metrics".clone())
+    v.push("L-021: no buckling, harmonic or transient dynamics".clone())
+    v.push("L-022: no mesh adaptation or refinement inside Crucible".clone())
+    v.push("L-023: no exchange coupling import in this release".clone())
+    v.push("L-025: H8 standard formulation may exhibit shear locking in bending".clone())
+    v.push("L-032: radiation uses local surface-to-environment exchange only".clone())
+    v
+}
+
+fn base_explanation(c: crucible.case.Case, method: str, verdict: str, failed_ids: Vec<str>) -> crucible.output.ExplanationJson {
+    let nc = Vec.with_capacity<str>(6)
+    nc.push("verified_scope limits in docs/limitations.md".clone())
+    nc.push("contact, plasticity, buckling, nonlinear geometry, fatigue and dynamics are not checked".clone())
+    nc.push("mesh convergence of the submitted mesh is not checked by a single run".clone())
+    nc.push("experimental validation is not claimed".clone())
+    let pc = Vec.with_capacity<str>(4)
+    pc.push("do not use this result outside the listed stability and material scope".clone())
+    pc.push("do not treat a verified solve as a validated design or certification".clone())
+    pc.push("do not claim buckling, fatigue or contact safety from this run".clone())
+    let failed_str = if failed_ids.len() == 0 { "none".clone() } else { std.text.join(failed_ids, ",") }
+    let nexts = Vec.with_capacity<str>(3)
+    nexts.push("read result.json and signoff.json for the complete evidence".clone())
+    nexts.push("run vv --run to confirm the built-in benchmarks on this build".clone())
+    nexts.push("refine the mesh externally and compare with gci for mesh sensitivity".clone())
+    let acc_text = if c.acceptance.len() == 0 { "no acceptance criteria supplied; outcome unknown".clone() } else { "see acceptance criteria results in result.json".clone() }
+    crucible.output.ExplanationJson {
+        intent: if c.kind is .SteadyThermal { "steady thermal conduction response".clone() } else { "linearly elastic static response".clone() },
+        method: method.clone(),
+        verification: "mandatory checks evaluated; failed mandatory checks: ${failed_str}; verdict ${verdict}",
+        not_checked: nc, prohibited_conclusions: pc, acceptance: acc_text, next_steps: nexts, caveats: Vec.new<str>(),
+    }
+}
+
+fn default_out_dir(ld: Loaded, ph: str, out_opt: Option<str>) -> str {
+    match out_opt { .Some(o) => o.clone(), .None => join_path(ld.case_dir.clone(), "runs/${ld.case.name}-${ph[0..12]}") }
+}
+
+fn handle_run(ps: Parsed) -> Result<str, CliError> needs { std.sys.Fs } {
+    if ps.pos.len() < 1 { return .Err(bad_err("usage_error".clone(), "run requires a case path".clone(), .Some("usage".clone()), .Some("crucible run case.json [--approve hash]".clone()), 2)) }
+    let ld = load_json_case(ps.pos[0].clone())?
+    apply_resource_flags(ps, mut ld.case)?
+    let no_vtu = has_flag(ps, "no-vtu")
+    if no_vtu { ld.case.outputs.vtu = false }
+    let overwrite = has_flag(ps, "overwrite")
+    let force = has_flag(ps, "force-budget")
+    let out_opt = get_opt(ps, "out")
+    let out_for_hash = match out_opt { .Some(o) => o.clone(), .None => "".clone() }
+    let cc = crucible.output.canonical_case_json(ld.case, ld.mesh_sha.clone())
+    let ph = crucible.output.plan_hash(cc.clone(), out_for_hash, overwrite, force)
+    let out_dir = default_out_dir(ld, ph.clone(), out_opt)
+    let out_exists = fs_exists(out_dir.clone())
+    let est = estimate_memory_mb(ld.case, ld.mesh)
+
+    // blocking confirmations
+    if ld.case.confirmations.len() > 0 {
+        let q = ld.case.confirmations[0]
+        return .Err(bad_err("confirmation_required".clone(), "blocking confirmation ${q.id}: ${q.message}".clone(), .Some(q.field.clone()), .Some(q.resolution.clone()), 4))
+    }
+    // reuse
+    let mut_reuse_obj: Option<crucible.output.ResultJson> = .None
+    if out_exists {
+        let rj = join_path(out_dir.clone(), "result.json")
+        if fs_exists(rj) {
+            let raw = fs_read_text(rj.clone())?
+            let dec = try { std.json.decode<crucible.output.ResultJson>(raw)? } catch { _ => return .Err(bad_err("io_error".clone(), "existing run result could not be decoded".clone(), .Some("result.json".clone()), .Some("use --out with a new directory".clone()), 2)) }
+            if dec.approval.plan_hash == ph && dec.verdict != "failed" && !overwrite && !force {
+                let summ = crucible.output.summary_of(dec, true)
+                return .Ok(summ)
+            }
+        }
+        if !overwrite {
+            return .Err(bad_err("output_exists".clone(), "output directory already exists with a different plan: ${out_dir}".clone(), .Some("out".clone()), .Some("choose another --out or pass --overwrite with an explicit approval".clone()), 4))
+        }
+    }
+    let mut_reasons = balanced_reasons(ld.case, est, out_dir.clone(), out_exists && !overwrite, overwrite, force)
+    let mode = if mut_reasons.len() > 0 { "confirm".clone() } else { "auto".clone() }
+    let approve_opt = get_opt(ps, "approve")
+    match approve_opt {
+        .Some(h) => { if h != ph { return .Err(bad_err("approval_mismatch".clone(), "supplied approval hash does not match the current plan".clone(), .Some("--approve".clone()), .Some("run plan and pass the exact plan_hash".clone()), 4)) } }
+        .None => {}
+    }
+    if mode == "confirm" && (approve_opt is .None) {
+        return .Err(bad_err("approval_required".clone(), "run needs explicit approval; reasons: ${std.text.join(mut_reasons.clone(), ",")}; plan_hash ${ph}".clone(), .Some("--approve".clone()), .Some("re-run plan and pass --approve ${ph}".clone()), 4))
+    }
+    let approval_mode = if approve_opt is .Some(_) { "explicit".clone() } else { "auto".clone() }
+    // execute solve
+    let nnode = ld.mesh.nodes.len()
+    let ne = ld.mesh.elements.len()
+    let domain = crucible.common.domain_elements(ld.mesh, crucible.common.element_materials(ld.case, ld.mesh))
+    let mut_verdict = "".clone()
+    let mut_checks_text = "".clone()
+    let mut_metrics: Map<str, f64> = Map.new<str, f64>()
+    let mut_checks: Vec<crucible.verify.CheckRecord> = Vec.new<crucible.verify.CheckRecord>()
+    let mut_acc: crucible.verify.AcceptanceResult = crucible.verify.AcceptanceResult { outcome: "unknown".clone(), criteria: Vec.new<crucible.verify.CriterionResult>() }
+    let mut_fields_hash = "".clone()
+    let mut_caveats: Vec<str> = Vec.new<str>()
+    let mut_failed: Vec<str> = Vec.new<str>()
+    let mut_solver = crucible.output.SolverJson { method: "none".clone(), preconditioner: "none".clone(), iterations: 0, rel_residual: 1.0, converged: false }
+    let mut_vtu = "".clone()
+    let mut_static: Option<crucible.static_solver.StaticResult> = .None
+    let mut_thermal: Option<crucible.thermal_solver.ThermalResult> = .None
+    let mut_ode: u64 = 0
+    let mut_nfree: u64 = 0
+
+    if ld.case.kind is .StaticLinear {
+        let sr = crucible.static_solver.solve_static(ld.case, ld.mesh)
+        let fc = sr.failure_code.clone()
+        if fc == "singular_system" || fc == "nonfinite" {
+            let cdir = out_dir.clone()
+            let _ = fs_mkdir(cdir.clone())
+            let msg = if fc == "singular_system" { "singular stiffness matrix; check constraints, materials and mesh" } else { "solver produced non-finite values" }
+            let _ = fs_write_text(join_path(cdir, "failure.json"), std.json.encode(bad_err(if fc == "singular_system" { "singular_system".clone() } else { "nonfinite".clone() }, msg.clone(), .None, .Some("check constraints and mesh quality".clone()), 3)))
+            return .Err(bad_err(if fc == "singular_system" { "singular_system".clone() } else { "nonfinite".clone() }, msg.clone(), .None, .Some("check constraints and mesh quality".clone()), 3))
+        }
+        let outcome = crucible.verify.verify_static(ld.case, sr)
+        mut_verdict = outcome.verdict.clone()
+        mut_metrics = crucible.output.metrics_map(outcome.metrics.clone())
+        mut_checks = outcome.checks.clone()
+        mut_acc = outcome.acceptance.clone()
+        mut_caveats = outcome.caveats.clone()
+        mut_failed = outcome.failed_ids.clone()
+        mut_solver = crucible.output.SolverJson { method: sr.method.clone(), preconditioner: sr.preconditioner.clone(), iterations: sr.iterations, rel_residual: sr.rel_residual, converged: sr.converged }
+        mut_fields_hash = crucible.output.fields_hash_static(sr)
+        mut_ode = sr.n_dof
+        mut_nfree = sr.n_free
+        if sr.failure_code.len() == 0 {
+            mut_vtu = crucible.output.vtu_static(ld.mesh, ld.case, sr, domain.clone())
+        }
+        mut_static = .Some(sr)
+    } else {
+        let tr = crucible.thermal_solver.solve_thermal(ld.case, ld.mesh)
+        let fc = tr.failure_code.clone()
+        if fc == "singular_system" || fc == "nonfinite" {
+            let cdir = out_dir.clone()
+            let _ = fs_mkdir(cdir.clone())
+            let msg = "thermal linear solve failed: ${fc}"
+            let _ = fs_write_text(join_path(cdir, "failure.json"), std.json.encode(bad_err(fc.clone(), msg.clone(), .None, .Some("check thermal BCs and mesh quality".clone()), 3)))
+            return .Err(bad_err(fc.clone(), msg.clone(), .None, .Some("check thermal BCs and mesh quality".clone()), 3))
+        }
+        let outcome = crucible.verify.verify_thermal(ld.case, tr)
+        mut_verdict = outcome.verdict.clone()
+        mut_metrics = crucible.output.metrics_map(outcome.metrics.clone())
+        mut_checks = outcome.checks.clone()
+        mut_acc = outcome.acceptance.clone()
+        mut_caveats = outcome.caveats.clone()
+        mut_failed = outcome.failed_ids.clone()
+        mut_solver = crucible.output.SolverJson { method: tr.method.clone(), preconditioner: tr.preconditioner.clone(), iterations: tr.iterations, rel_residual: tr.rel_residual, converged: tr.converged }
+        mut_fields_hash = crucible.output.fields_hash_thermal(tr)
+        mut_ode = tr.n_dof
+        mut_nfree = tr.n_free
+        if tr.failure_code.len() == 0 {
+            mut_vtu = crucible.output.vtu_thermal(ld.mesh, ld.case, tr, domain.clone())
+        }
+        mut_thermal = .Some(tr)
+    }
+    let run_id = "${ld.case.name}-${ph[0..12]}"
+    let evh = crucible.output.evidence_hash(mut_verdict.clone(), analysis_str(ld.case), ph.clone(), mut_fields_hash.clone(), mut_metrics.clone(), mut_checks.clone(), mut_acc.outcome.clone())
+    let method_text = if ld.case.kind is .StaticLinear { "displacement finite element static analysis with pure Blood element kernels and solver ${mut_solver.method}" } else { "steady conduction finite element analysis with pure Blood element kernels and solver ${mut_solver.method}" }
+    let expl = base_explanation(ld.case, method_text.clone(), mut_verdict.clone(), mut_failed.clone())
+    let vvpack = if ld.case.kind is .StaticLinear { "vv-static-v2".clone() } else { "vv-thermal-v2".clone() }
+    let maturity = "stable".clone()
+    let schema_res = "crucible.result.v2".clone()
+
+    // ensure directory exists for failure records
+    if mut_verdict == "failed" {
+        fs_mkdir(out_dir.clone())?
+        let plan_obj = build_plan(ld, ps, out_dir.clone(), get_opt(ps, "out") is .Some(_), ph.clone(), cc.clone(), mode.clone(), mut_reasons.clone(), est)
+        let _ = fs_write_text(join_path(out_dir.clone(), "plan.json"), std.json.encode(plan_obj))
+        let _ = fs_write_text(join_path(out_dir.clone(), "approval.json"), approval_text(approval_mode.clone(), ph.clone()))
+        let rj = crucible.output.ResultJson {
+            schema: schema_res.clone(), run_id: run_id.clone(), case_name: ld.case.name.clone(), analysis: analysis_str(ld.case), maturity: maturity.clone(), vv_pack: vvpack.clone(),
+            verdict: mut_verdict.clone(), approval: crucible.output.ApprovalJson { mode: approval_mode.clone(), plan_hash: ph.clone() },
+            metrics: mut_metrics.clone(), checks: mut_checks.clone(), acceptance: mut_acc.clone(), solver: mut_solver.clone(),
+            fields_hash: mut_fields_hash.clone(), evidence_hash: evh.clone(), explanation: expl.clone(), limitations: limitations_list(),
+            caveats: mut_caveats.clone(), failed_checks: mut_failed.clone(), artifacts: Vec.new<crucible.output.ArtifactJson>(),
+            units_basis: units_basis(ld.case), case_path: ld.case_path.clone(), mesh_path: ld.case.mesh_path.clone(),
+        }
+        let _ = fs_write_text(join_path(out_dir.clone(), "result.json"), std.json.encode(rj))
+        return .Err(bad_err("verification_failed".clone(), "mandatory verification failed: ${std.text.join(mut_failed.clone(), ",")}".clone(), .Some("verification".clone()), .Some("read result.json checks and explanation; no verified claim is permitted".clone()), 8))
+    }
+
+    // publish artifacts
+    fs_mkdir(out_dir.clone())?
+    let plots_dir = join_path(out_dir.clone(), "plots")
+    let logs_dir = join_path(out_dir.clone(), "logs")
+    fs_mkdir(plots_dir.clone())?
+    fs_mkdir(logs_dir.clone())?
+    let plan_obj = build_plan(ld, ps, out_dir.clone(), get_opt(ps, "out") is .Some(_), ph.clone(), cc.clone(), mode.clone(), mut_reasons.clone(), est)
+    fs_write_text(join_path(out_dir.clone(), "plan.json"), std.json.encode(plan_obj))?
+    fs_write_text(join_path(out_dir.clone(), "approval.json"), approval_text(approval_mode.clone(), ph.clone()))?
+    fs_write_text(join_path(logs_dir.clone(), "solver.log"), "crucible 0.2.0\nanalysis ${analysis_str(ld.case)}\nmethod ${mut_solver.method}\npreconditioner ${mut_solver.preconditioner}\niterations ${mut_solver.iterations}\nrel_residual ${mut_solver.rel_residual}\nfields_hash ${mut_fields_hash}\n")?
+
+    let artifacts = Vec.new<crucible.output.ArtifactJson>()
+    if ld.case.outputs.vtu && mut_vtu.len() > 0 {
+        let vtu_path = join_path(out_dir.clone(), "fields.vtu")
+        fs_write_text(vtu_path.clone(), mut_vtu.clone())?
+        artifacts.push(crucible.output.ArtifactJson { path: "fields.vtu".clone(), sha256: contract.sha256_text(mut_vtu.clone()), size: mut_vtu.len() })
+    }
+    if ld.case.outputs.plots {
+        let (w, h) = (640u64, 420u64)
+        if ld.case.kind is .StaticLinear {
+            match mut_static {
+                .Some(sr) => {
+                    let (xs, ys, vs) = crucible.output.plot_points_nodes_static(ld.mesh, ld.case, sr)
+                    let b1 = crucible.png.scatter_png(xs.view_of(), ys.view_of(), vs.view_of(), w, h)
+                    fs_write_bytes(join_path(plots_dir.clone(), "displacement.png"), b1.clone())?
+                    artifacts.push(crucible.output.ArtifactJson { path: "plots/displacement.png".clone(), sha256: contract.sha256_hex(b1.view_of()), size: b1.len() })
+                    let (x2, y2, v2) = crucible.output.plot_points_elems_static(ld.mesh, ld.case, sr, domain.clone())
+                    let b2p = crucible.png.scatter_png(x2.view_of(), y2.view_of(), v2.view_of(), w, h)
+                    fs_write_bytes(join_path(plots_dir.clone(), "von_mises.png"), b2p.clone())?
+                    artifacts.push(crucible.output.ArtifactJson { path: "plots/von_mises.png".clone(), sha256: contract.sha256_hex(b2p.view_of()), size: b2p.len() })
+                }
+                .None => {}
+            }
+        } else {
+            match mut_thermal {
+                .Some(tr) => {
+                    let (xs, ys, vs) = crucible.output.plot_points_nodes_thermal(ld.mesh, ld.case, tr)
+                    let b1 = crucible.png.scatter_png(xs.view_of(), ys.view_of(), vs.view_of(), w, h)
+                    fs_write_bytes(join_path(plots_dir.clone(), "temperature.png"), b1.clone())?
+                    artifacts.push(crucible.output.ArtifactJson { path: "plots/temperature.png".clone(), sha256: contract.sha256_hex(b1.view_of()), size: b1.len() })
+                    let (x2, y2, v2) = crucible.output.plot_points_elems_thermal(ld.mesh, ld.case, tr, domain.clone())
+                    let b2p = crucible.png.scatter_png(x2.view_of(), y2.view_of(), v2.view_of(), w, h)
+                    fs_write_bytes(join_path(plots_dir.clone(), "heat_flux.png"), b2p.clone())?
+                    artifacts.push(crucible.output.ArtifactJson { path: "plots/heat_flux.png".clone(), sha256: contract.sha256_hex(b2p.view_of()), size: b2p.len() })
+                }
+                .None => {}
+            }
+        }
+    }
+    let result = crucible.output.ResultJson {
+        schema: schema_res.clone(), run_id: run_id.clone(), case_name: ld.case.name.clone(), analysis: analysis_str(ld.case),
+        maturity: maturity.clone(), vv_pack: vvpack.clone(), verdict: mut_verdict.clone(),
+        approval: crucible.output.ApprovalJson { mode: approval_mode.clone(), plan_hash: ph.clone() },
+        metrics: mut_metrics.clone(), checks: mut_checks.clone(), acceptance: mut_acc.clone(), solver: mut_solver.clone(),
+        fields_hash: mut_fields_hash.clone(), evidence_hash: evh.clone(), explanation: expl.clone(), limitations: limitations_list(),
+        caveats: mut_caveats.clone(), failed_checks: mut_failed.clone(), artifacts: artifacts.clone(),
+        units_basis: units_basis(ld.case), case_path: ld.case_path.clone(), mesh_path: ld.case.mesh_path.clone(),
+    }
+    let result_text = std.json.encode(result.clone())
+    fs_write_text(join_path(out_dir.clone(), "result.json"), result_text.clone())?
+    // reports
+    let mut_report_arts = Vec.new<crucible.output.ArtifactJson>()
+    if ld.case.outputs.report {
+        let md = crucible.output.report_md(result.clone())
+        fs_write_text(join_path(out_dir.clone(), "report.md"), md.clone())?
+        mut_report_arts.push(crucible.output.ArtifactJson { path: "report.md".clone(), sha256: contract.sha256_text(md.clone()), size: md.len() })
+        let html = crucible.output.report_html(result.clone())
+        fs_write_text(join_path(out_dir.clone(), "report.html"), html.clone())?
+        mut_report_arts.push(crucible.output.ArtifactJson { path: "report.html".clone(), sha256: contract.sha256_text(html.clone()), size: html.len() })
+    }
+    // signoff
+    let sign_arts = artifacts.clone()
+    sign_arts.push(crucible.output.ArtifactJson { path: "result.json".clone(), sha256: contract.sha256_text(result_text.clone()), size: result_text.len() })
+    for i in 0..mut_report_arts.len() { sign_arts.push(crucible.output.ArtifactJson { path: mut_report_arts[i].path.clone(), sha256: mut_report_arts[i].sha256.clone(), size: mut_report_arts[i].size }) }
+    let signoff = crucible.output.SignoffJson {
+        schema: "crucible.signoff.v2".clone(), product: "crucible".clone(), version: "0.2.0".clone(), contract: "crucible-contract-v2".clone(),
+        run_id: run_id.clone(), case_name: ld.case.name.clone(), analysis: analysis_str(ld.case), maturity, vv_pack: vvpack,
+        verdict: mut_verdict.clone(), approval_mode: approval_mode.clone(), plan_hash: ph.clone(),
+        case_sha256: contract.sha256_text(cc.clone()), mesh_sha256: ld.mesh_sha.clone(), units_basis: units_basis(ld.case),
+        solver: mut_solver.clone(), metrics: mut_metrics.clone(), checks_total: mut_checks.len(), checks_passed: crucible.output.checks_passed_count(mut_checks.clone()),
+        failed_checks: mut_failed.clone(), acceptance_outcome: mut_acc.outcome.clone(), acceptance: mut_acc.clone(),
+        caveats: mut_caveats.clone(), limitations: limitations_list(),
+        determinism: crucible.output.DeterminismJson { threads_used: ld.case.resources.threads, deterministic_fields_hash: true },
+        artifacts: sign_arts, fields_hash: mut_fields_hash.clone(), evidence_hash: evh.clone(),
+    }
+    fs_write_text(join_path(out_dir.clone(), "signoff.json"), std.json.encode(signoff))?
+    let summ = crucible.output.summary_of(result, false)
+    let _ = (nnode, ne, mut_ode, mut_nfree, mut_checks_text)
+    .Ok(summ)
+}
+
+// ---- result and report -------------------------------------------------------------
+
+@derive(std.Json)
+struct ReportOut { pub schema: str, pub run_id: str, pub verdict: str, pub written: Vec<str>, pub artifacts: Vec<str> }
+
+fn handle_result(ps: Parsed) -> Result<str, CliError> needs { std.sys.Fs } {
+    if ps.pos.len() < 1 { return .Err(bad_err("usage_error".clone(), "result requires a run directory".clone(), .Some("usage".clone()), .Some("crucible result runs/<run> [--full]".clone()), 2)) }
+    let rj = join_path(ps.pos[0].clone(), "result.json")
+    let raw = fs_read_text(rj)?
+    if has_flag(ps, "full") { return .Ok(raw) }
+    let res = try { std.json.decode<crucible.output.ResultJson>(raw)? } catch { _ => return .Err(bad_err("io_error".clone(), "result.json could not be decoded".clone(), .Some("result.json".clone()), .Some("re-run the case".clone()), 2)) }
+    .Ok(crucible.output.summary_of(res, false))
+}
+
+fn handle_report(ps: Parsed) -> Result<str, CliError> needs { std.sys.Fs } {
+    if ps.pos.len() < 1 { return .Err(bad_err("usage_error".clone(), "report requires a run directory".clone(), .Some("usage".clone()), .Some("crucible report runs/<run>".clone()), 2)) }
+    let dir = ps.pos[0].clone()
+    let raw = fs_read_text(join_path(dir.clone(), "result.json"))?
+    let res = try { std.json.decode<crucible.output.ResultJson>(raw)? } catch { _ => return .Err(bad_err("io_error".clone(), "result.json could not be decoded".clone(), .Some("result.json".clone()), .Some("re-run the case".clone()), 2)) }
+    let written = Vec.with_capacity<str>(2)
+    let md = crucible.output.report_md(res.clone())
+    fs_write_text(join_path(dir.clone(), "report.md"), md)?
+    written.push("report.md".clone())
+    let html = crucible.output.report_html(res.clone())
+    fs_write_text(join_path(dir.clone(), "report.html"), html)?
+    written.push("report.html".clone())
+    let arts = Vec.with_capacity<str>(4)
+    for i in 0..res.artifacts.len() { arts.push(res.artifacts[i].path.clone()) }
+    let out = ReportOut { schema: "crucible.report.v2".clone(), run_id: res.run_id.clone(), verdict: res.verdict.clone(), written, artifacts: arts }
+    .Ok(std.json.encode(out))
+}
+
+// ---- batch / sweep / gci / convert / case scaffold (minimal implementations) --------
+
+@derive(std.Json)
+struct BatchManifest { pub schema: Option<str>, pub cases: Vec<str>, pub out_dir: Option<str>, pub threads: Option<u64>, pub memory_mb: Option<u64> }
+
+@derive(std.Json)
+struct BatchJobOut { pub case: str, pub exit_code: u8, pub out: str }
+
+@derive(std.Json)
+struct BatchOut { pub schema: str, pub jobs: Vec<BatchJobOut>, pub passed: u64, pub failed: u64 }
+
+fn handle_batch(ps: Parsed) -> Result<str, CliError> needs { std.sys.Fs } {
+    if ps.pos.len() < 1 { return .Err(bad_err("usage_error".clone(), "batch requires a manifest path".clone(), .Some("usage".clone()), .Some("crucible batch manifest.json".clone()), 2)) }
+    let mpath = ps.pos[0].clone()
+    let raw = fs_read_text(mpath.clone())?
+    let man = try { std.json.decode<BatchManifest>(raw)? } catch { _ => return .Err(bad_err("schema_error".clone(), "batch manifest could not be decoded".clone(), .Some("manifest".clone()), .Some("see docs/contract-v2.md batch manifest".clone()), 2)) }
+    let base = parent_dir(mpath)
+    let out_root = match man.out_dir { .Some(d) => join_path(base.clone(), d), .None => join_path(base.clone(), "batch_out") }
+    fs_mkdir(out_root.clone())?
+    let jobs = Vec.with_capacity<BatchJobOut>(man.cases.len())
+    let passed: u64 = 0
+    let failed: u64 = 0
+    let jsonl = std.bytes.Bytes.new()
+    for i in 0..man.cases.len() {
+        let case_path = join_path(base.clone(), man.cases[i].clone())
+        let job_out = join_path(out_root.clone(), "job_${i}")
+        let args = Vec.with_capacity<str>(6)
+        args.push("run".clone()); args.push(case_path.clone()); args.push("--out".clone()); args.push(job_out.clone())
+        if man.threads is .Some(t) { args.push("--threads".clone()); args.push("${t}") }
+        let (out, code) = dispatch(args)
+        jsonl.push_str("{\"job\":${i},\"case\":\"${man.cases[i]}\",\"exit_code\":${code}}\n")
+        jobs.push(BatchJobOut { case: man.cases[i].clone(), exit_code: code, out: job_out })
+        if code == 0 { passed += 1 } else { failed += 1 }
+        let _ = out
+    }
+    fs_write_text(join_path(out_root.clone(), "batch.jsonl"), jsonl.to_str() ?? "")?
+    let bo = BatchOut { schema: "crucible.batch.v2".clone(), jobs, passed, failed }
+    .Ok(std.json.encode(bo))
+}
+
+@derive(std.Json)
+struct SweepManifest { pub schema: Option<str>, pub cases: Vec<str>, pub out_dir: Option<str> }
+
+@derive(std.Json)
+struct SweepRow { pub case: str, pub verdict: str, pub metrics: Map<str, f64> }
+
+@derive(std.Json)
+struct SweepOut { pub schema: str, pub rows: Vec<SweepRow>, pub passed: u64, pub failed: u64, pub note: str }
+
+fn handle_sweep(ps: Parsed) -> Result<str, CliError> needs { std.sys.Fs } {
+    if ps.pos.len() < 1 { return .Err(bad_err("usage_error".clone(), "sweep requires a manifest path".clone(), .Some("usage".clone()), .Some("crucible sweep manifest.json [--compare]".clone()), 2)) }
+    let mpath = ps.pos[0].clone()
+    let raw = fs_read_text(mpath.clone())?
+    let man = try { std.json.decode<SweepManifest>(raw)? } catch { _ => return .Err(bad_err("schema_error".clone(), "sweep manifest could not be decoded".clone(), .Some("manifest".clone()), .Some("manifest: {\"schema\":\"crucible.sweep.v2\",\"cases\":[...]}".clone()), 2)) }
+    let base = parent_dir(mpath)
+    let out_root = match man.out_dir { .Some(d) => join_path(base.clone(), d), .None => join_path(base.clone(), "sweep_out") }
+    fs_mkdir(out_root.clone())?
+    let rows = Vec.with_capacity<SweepRow>(man.cases.len())
+    let passed: u64 = 0
+    let failed: u64 = 0
+    for i in 0..man.cases.len() {
+        let case_path = join_path(base.clone(), man.cases[i].clone())
+        let job_out = join_path(out_root.clone(), "case_${i}")
+        let args = Vec.with_capacity<str>(4)
+        args.push("run".clone()); args.push(case_path.clone()); args.push("--out".clone()); args.push(job_out.clone())
+        let (out, code) = dispatch(args)
+        let verdict = if code == 0 { "verified_or_caveats".clone() } else { "failed".clone() }
+        let mets = Map.new<str, f64>()
+        let rj = join_path(job_out.clone(), "result.json")
+        if fs_exists(rj.clone()) {
+            if fs_read_text(rj) is .Ok(txt) {
+                let dec = try { std.json.decode<crucible.output.ResultJson>(txt)? } catch { _ => return .Err(bad_err("io_error".clone(), "sweep result decode failed".clone(), .None, .None, 2)) }
+                let keys = dec.metrics.keys_view()
+                for k in 0..keys.len() { mets.insert(keys[k].clone(), dec.metrics.lookup(keys[k]) ?? 0.0_f64) }
+            }
+        }
+        rows.push(SweepRow { case: man.cases[i].clone(), verdict, metrics: mets })
+        if code == 0 { passed += 1 } else { failed += 1 }
+        let _ = out
+    }
+    let so = SweepOut { schema: "crucible.sweep.v2".clone(), rows, passed, failed, note: "v1 sweep runs explicit case variants; parameterized override generation is planned".clone() }
+    .Ok(std.json.encode(so))
+}
+
+@derive(std.Json)
+struct GciLevel { pub run: str, pub h: f64 }
+
+@derive(std.Json)
+struct GciManifest { pub schema: Option<str>, pub metric: str, pub tolerance: Option<f64>, pub levels: Vec<GciLevel> }
+
+@derive(std.Json)
+struct GciOut { pub schema: str, pub metric: str, pub outcome: str, pub order: f64, pub gci_fine: f64, pub extrapolated: f64, pub tolerance: f64, pub values: Vec<f64>, pub note: str }
+
+fn handle_gci(ps: Parsed) -> Result<str, CliError> needs { std.sys.Fs } {
+    if ps.pos.len() < 1 { return .Err(bad_err("usage_error".clone(), "gci requires a manifest path".clone(), .Some("usage".clone()), .Some("crucible gci manifest.json".clone()), 2)) }
+    let mpath = ps.pos[0].clone()
+    let raw = fs_read_text(mpath.clone())?
+    let man = try { std.json.decode<GciManifest>(raw)? } catch { _ => return .Err(bad_err("schema_error".clone(), "gci manifest could not be decoded".clone(), .Some("manifest".clone()), .Some("manifest: {\"metric\":\"...\",\"levels\":[{\"run\":\"...\",\"h\":1.0},...]}".clone()), 2)) }
+    if man.levels.len() < 3 { return .Err(bad_err("validation_error".clone(), "gci requires at least three mesh levels".clone(), .Some("levels".clone()), .Some("give coarse, medium and fine runs".clone()), 2)) }
+    let base = parent_dir(mpath)
+    let vals = Vec.with_capacity<f64>(man.levels.len())
+    for i in 0..man.levels.len() {
+        let rj = join_path(base.clone(), join_path(man.levels[i].run.clone(), "result.json"))
+        let txt = fs_read_text(rj)?
+        let dec = try { std.json.decode<crucible.output.ResultJson>(txt)? } catch { _ => return .Err(bad_err("io_error".clone(), "gci run result decode failed".clone(), .None, .None, 2)) }
+        let mv = dec.metrics.lookup(man.metric.clone())
+        match mv {
+            .Some(v) => vals.push(v),
+            .None => return .Err(bad_err("validation_error".clone(), "metric '${man.metric}' is not present in run ${man.levels[i].run}".clone(), .Some("metric".clone()), .Some("see result.json metrics".clone()), 2)),
+        }
+    }
+    let tol = man.tolerance ?? 0.05_f64
+    let res = vv.gci_uniform(vals.view_of(), man.levels[0].h, man.levels[1].h, man.levels[2].h, tol)
+    let outcome = if res.pass { "pass".clone() } else if res.valid { "fail".clone() } else { "unknown".clone() }
+    let go = GciOut { schema: "crucible.gci.v2".clone(), metric: man.metric.clone(), outcome: outcome.clone(), order: res.order, gci_fine: res.gci_fine, extrapolated: res.extrapolated, tolerance: tol, values: vals, note: res.note.clone() }
+    let code = if outcome == "pass" { 0u8 } else { 8u8 }
+    if code == 0 { return .Ok(std.json.encode(go)) }
+    .Err(bad_err("verification_failed".clone(), "gci outcome ${outcome}: ${res.note}".clone(), .Some("gci".clone()), .Some("inspect the three mesh levels and metric values".clone()), 8))
+}
+
+fn handle_convert(ps: Parsed) -> Result<str, CliError> needs { std.sys.Fs } {
+    if ps.pos.len() < 1 { return .Err(bad_err("usage_error".clone(), "convert requires a v1 job path".clone(), .Some("usage".clone()), .Some("crucible convert job-v1.json [--out case.json]".clone()), 2)) }
+    .Err(bad_err("not_supported".clone(), "v1 job conversion is not implemented in this build".clone(), .Some("convert".clone()), .Some("write a v2 case.json from docs/contract-v2.md and schema/case-v2.schema.json".clone()), 2))
+}
+
+fn handle_case_new(ps: Parsed) -> Result<str, CliError> needs { std.sys.Fs } {
+    if ps.pos.len() < 2 || ps.pos[0] != "new" { return .Err(bad_err("usage_error".clone(), "case new requires a directory and --mesh <file.msh>".clone(), .Some("usage".clone()), .Some("crucible case new mycase --mesh mesh.msh".clone()), 2)) }
+    let dir = ps.pos[1].clone()
+    let mesh_opt = get_opt(ps, "mesh")
+    let mesh_name = match mesh_opt { .Some(m) => m.clone(), .None => "mesh.msh".clone() }
+    fs_mkdir(dir.clone())?
+    let pkg = "Package {\n    name: \"crucible_case\"\n    version: \"0.1.0\"\n}\n"
+    fs_write_text(join_path(dir.clone(), "package.blood"), pkg)?
+    let case_src = "// Typed Crucible case. Fill in values from inspect output and docs/contract-v2.md.\nnamespace case_def\n\npub fn case() -> str {\n    \"write a typed case once the Blood case API is linked\"\n}\n"
+    fs_write_text(join_path(dir.clone(), "case.blood"), case_src)?
+    .Ok("{\"schema\":\"crucible.case-new.v2\",\"dir\":\"${dir}\",\"mesh\":\"${mesh_name}\",\"note\":\"scaffold created; JSON cases are the working machine interface in this build\"}".clone())
+}

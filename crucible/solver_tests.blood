@@ -45,7 +45,7 @@ $$Elements
 $$EndElements
 """
 
-const PLATE_JSON: str = r#"{"schema":"crucible.case.v2","name":"plate_patch","mesh":{"path":"plate.msh","format":"msh41"},"units":{"system":"si"},"analysis":{"type":"static_linear","formulation":"plane_stress","thickness":1.0},"materials":[{"id":"mat","E":1000.0,"nu":0.25}],"assignments":[{"set":"plate","material":"mat"}],"constraints":[{"type":"constraint","set":"left","dofs":["all"],"value":0.0}],"loads":[{"type":"traction","set":"right","vector":[100.0,0.0]}]}"#
+const PLATE_JSON: str = r#"{"schema":"crucible.case.v2","name":"plate_patch","mesh":{"path":"plate.msh","format":"msh41"},"units":{"system":"si"},"analysis":{"type":"static_linear","formulation":"plane_stress","thickness":1.0},"materials":[{"id":"mat","E":1000.0,"nu":0.25}],"assignments":[{"set":"plate","material":"mat"}],"constraints":[{"type":"constraint","set":"left","dofs":["ux"],"value":0.0},{"type":"constraint","nodes":[1],"dofs":["uy"],"value":0.0}],"loads":[{"type":"traction","set":"right","vector":[100.0,0.0]}]}"#
 
 test "test_plate_patch_static" {
     let msh = mesh.parse_msh(PLATE_MSH)
@@ -57,7 +57,7 @@ test "test_plate_patch_static" {
     let res = crucible.static_solver.solve_static(c, msh)
     assert res.failure_code.len() == 0
     assert res.method == "dense_cholesky"
-    assert (res.max_von_mises_pa - 100.0).abs() < 2.0
+    assert (res.max_von_mises_pa - 100.0).abs() < 1.0e-6
     assert res.reaction_balance_rel < 1.0e-9
     assert res.equilibrium_rel < 1.0e-9
     assert res.energy_balance_rel < 1.0e-9
@@ -87,3 +87,4 @@ test "test_plate_thermal_linear" {
     assert res.energy_balance_rel < 1.0e-9
     assert res.rad_converged
 }
+

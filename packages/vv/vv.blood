@@ -1,9 +1,64 @@
 namespace vv
 
-pub fn hello() -> str {
-    "vv"
+pub struct GciResult {
+    pub pass: bool
+    pub valid: bool
+    pub order: f64
+    pub gci_fine: f64
+    pub extrapolated: f64
+    pub note: str
 }
 
-test "test_hello" {
-    assert hello() == "vv"
+// Uniform or near-uniform refinement GCI (ASME V&V 20 style, safety factor 1.25).
+// vals are [coarse, medium, fine]; h are characteristic sizes coarse, medium, fine.
+pub fn gci_uniform(vals: [f64], h1: f64, h2: f64, h3: f64, tol: f64) -> GciResult {
+    if vals.len() != 3 || !(h1 > h2 && h2 > h3) || h3 <= 0.0 {
+        return GciResult { pass: false, valid: false, order: 0.0_f64, gci_fine: 0.0_f64, extrapolated: 0.0_f64, note: "need three levels with strictly decreasing positive h" }
+    }
+    let fc = vals[0]
+    let fm = vals[1]
+    let ff = vals[2]
+    let r21 = h1 / h2
+    let r32 = h2 / h3
+    let r = (r21 * r32).sqrt()
+    let d1 = fm - fc
+    let d2 = ff - fm
+    if d1 == 0.0 || d2 == 0.0 {
+        return GciResult { pass: false, valid: false, order: 0.0_f64, gci_fine: 0.0_f64, extrapolated: 0.0_f64, note: "metric is identical on adjacent levels; asymptotic range is not established" }
+    }
+    let ratio = (d1 / d2).abs()
+    if ratio <= 0.0 {
+        return GciResult { pass: false, valid: false, order: 0.0_f64, gci_fine: 0.0_f64, extrapolated: 0.0_f64, note: "logs ratio invalid" }
+    }
+    let p = std.f64.ln(ratio) / std.f64.ln(r)
+    let same_sign = (d1 > 0.0 && d2 > 0.0) || (d1 < 0.0 && d2 < 0.0)
+    if !(p > 0.0) || !same_sign {
+        return GciResult { pass: false, valid: false, order: p, gci_fine: 0.0_f64, extrapolated: 0.0_f64, note: "non-monotonic convergence or non-positive observed order" }
+    }
+    let denom = std.f64.pow(r, p) - 1.0_f64
+    if !(denom > 0.0) || ff.abs() < 1.0e-30_f64 {
+        return GciResult { pass: false, valid: false, order: p, gci_fine: 0.0_f64, extrapolated: 0.0_f64, note: "degenerate GCI denominator or near zero value" }
+    }
+    let gci = 1.25_f64 * ((ff - fm) / ff).abs() / denom
+    let extrap = ff + (ff - fm) / denom
+    let note = if r21 / r32 > 1.05_f64 || r32 / r21 > 1.05_f64 { "refinement ratios differ by more than 5 percent; near-uniform formula used" } else { "uniform refinement ratios" }
+    GciResult { pass: gci <= tol, valid: true, order: p, gci_fine: gci, extrapolated: extrap, note: note.clone() }
+}
+
+test "test_gci_analytic" {
+    // f(h) = 1 + h^2 at h = 4, 2, 1: f = 17, 5, 2 -> p = 2, GCI = 1.25*|(2-5)/2|/(4-1) = 0.625
+    let vals = [17.0_f64, 5.0, 2.0]
+    let r = gci_uniform(vals, 4.0, 2.0, 1.0, 1.0)
+    assert r.valid
+    assert (r.order - 2.0_f64).abs() < 1.0e-10
+    assert (r.gci_fine - 0.625_f64).abs() < 1.0e-10
+    assert (r.extrapolated - 1.0_f64).abs() < 1.0e-10
+    assert r.pass
+}
+
+test "test_gci_nonmonotonic" {
+    let vals = [10.0_f64, 12.0, 11.0]
+    let r = gci_uniform(vals, 4.0, 2.0, 1.0, 0.1)
+    assert !r.valid
+    assert !r.pass
 }

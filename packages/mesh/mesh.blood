@@ -253,6 +253,11 @@ pub fn parse_msh(text: str) -> Mesh {
                         if !mut_ok {
                             return fail_mesh(m, "element references a missing node or has too few nodes")
                         }
+                        if btype == 11 {
+                            let tswap = mut_nodes[8]
+                            mut_nodes[8] = mut_nodes[9]
+                            mut_nodes[9] = tswap
+                        }
                         let eidx = m.elements.len()
                         m.elements.push(Element { kind: kind_from_code(code), nodes: mut_nodes, nn, dim: edim.to_u8() })
                         for s in 0..set_ids.len() {

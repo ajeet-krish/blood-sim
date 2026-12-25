@@ -1,0 +1,1 @@
+{"code":"singular_system","message":"singular stiffness matrix; check constraints, materials and mesh","field":null,"hint":"check constraints and mesh quality","exit_code":3}

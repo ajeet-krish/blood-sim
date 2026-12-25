@@ -1,0 +1,618 @@
+namespace crucible.output
+
+@derive(std.Json)
+pub struct ApprovalJson { pub mode: str, pub plan_hash: str }
+
+@derive(std.Json)
+pub struct SolverJson {
+    pub method: str
+    pub preconditioner: str
+    pub iterations: u64
+    pub rel_residual: f64
+    pub converged: bool
+}
+
+@derive(std.Json)
+pub struct ArtifactJson { pub path: str, pub sha256: str, pub size: u64 }
+
+@derive(std.Json)
+pub struct ExplanationJson {
+    pub intent: str
+    pub method: str
+    pub verification: str
+    pub not_checked: Vec<str>
+    pub prohibited_conclusions: Vec<str>
+    pub acceptance: str
+    pub next_steps: Vec<str>
+    pub caveats: Vec<str>
+}
+
+@derive(std.Json)
+pub struct ResultJson {
+    pub schema: str
+    pub run_id: str
+    pub case_name: str
+    pub analysis: str
+    pub maturity: str
+    pub vv_pack: str
+    pub verdict: str
+    pub approval: ApprovalJson
+    pub metrics: Map<str, f64>
+    pub checks: Vec<crucible.verify.CheckRecord>
+    pub acceptance: crucible.verify.AcceptanceResult
+    pub solver: SolverJson
+    pub fields_hash: str
+    pub evidence_hash: str
+    pub explanation: ExplanationJson
+    pub limitations: Vec<str>
+    pub caveats: Vec<str>
+    pub failed_checks: Vec<str>
+    pub artifacts: Vec<ArtifactJson>
+    pub units_basis: str
+    pub case_path: Option<str>
+    pub mesh_path: str
+}
+
+@derive(std.Json)
+pub struct DeterminismJson { pub threads_used: u64, pub deterministic_fields_hash: bool }
+
+@derive(std.Json)
+pub struct SignoffJson {
+    pub schema: str
+    pub product: str
+    pub version: str
+    pub contract: str
+    pub run_id: str
+    pub case_name: str
+    pub analysis: str
+    pub maturity: str
+    pub vv_pack: str
+    pub verdict: str
+    pub approval_mode: str
+    pub plan_hash: str
+    pub case_sha256: str
+    pub mesh_sha256: str
+    pub units_basis: str
+    pub solver: SolverJson
+    pub metrics: Map<str, f64>
+    pub checks_total: u64
+    pub checks_passed: u64
+    pub failed_checks: Vec<str>
+    pub acceptance_outcome: str
+    pub acceptance: crucible.verify.AcceptanceResult
+    pub caveats: Vec<str>
+    pub limitations: Vec<str>
+    pub determinism: DeterminismJson
+    pub artifacts: Vec<ArtifactJson>
+    pub fields_hash: str
+    pub evidence_hash: str
+}
+
+@derive(std.Json)
+pub struct SummaryJson {
+    pub schema: str
+    pub run_id: str
+    pub case_name: str
+    pub analysis: str
+    pub verdict: str
+    pub metrics: Map<str, f64>
+    pub checks_total: u64
+    pub failed_checks: Vec<str>
+    pub acceptance_outcome: str
+    pub caveats: Vec<str>
+    pub fields_hash: str
+    pub artifacts: Map<str, str>
+    pub reused: bool
+}
+
+@derive(std.Json)
+pub struct CheckSummaryJson {
+    pub schema: str
+    pub run_id: str
+    pub verdict: str
+    pub acceptance_outcome: str
+    pub criteria: Vec<crucible.verify.CriterionResult>
+}
+
+pub fn metrics_map(ms: Vec<crucible.verify.Metric>) -> Map<str, f64> {
+    let m = Map.new<str, f64>()
+    for i in 0..ms.len() { m.insert(ms[i].name.clone(), ms[i].value) }
+    m
+}
+
+pub fn checks_passed_count(checks: Vec<crucible.verify.CheckRecord>) -> u64 {
+    let c: u64 = 0
+    for i in 0..checks.len() { if checks[i].status == "pass" { c += 1 } }
+    c
+}
+
+pub fn verdict_exit_class(verdict: str) -> u8 {
+    if verdict == "failed" { 8 } else { 0 }
+}
+
+// ---- deterministic field hashes -------------------------------------------------
+
+fn push_f64(mut o: std.bytes.Bytes, v: f64) {
+    o.push_str("${v}")
+    o.push_byte(44u8)
+}
+
+pub fn fields_hash_static(res: crucible.static_solver.StaticResult) -> str {
+    let o = std.bytes.Bytes.with_capacity(res.u.len() * 18 + res.elem_vm.len() * 60)
+    for i in 0..res.u.len() { push_f64(mut o, res.u[i]) }
+    o.push_str("|")
+    for i in 0..res.elem_vm.len() {
+        push_f64(mut o, res.elem_vm[i]); push_f64(mut o, res.elem_sxx[i]); push_f64(mut o, res.elem_syy[i])
+        push_f64(mut o, res.elem_szz[i]); push_f64(mut o, res.elem_sxy[i]); push_f64(mut o, res.elem_syz[i]); push_f64(mut o, res.elem_sxz[i])
+    }
+    contract.sha256_hex(o.view_of())
+}
+
+pub fn fields_hash_thermal(res: crucible.thermal_solver.ThermalResult) -> str {
+    let o = std.bytes.Bytes.with_capacity(res.T.len() * 18 + res.elem_qmag.len() * 70)
+    for i in 0..res.T.len() { push_f64(mut o, res.T[i]) }
+    o.push_str("|")
+    for i in 0..res.elem_qmag.len() {
+        push_f64(mut o, res.elem_qx[i]); push_f64(mut o, res.elem_qy[i]); push_f64(mut o, res.elem_qz[i]); push_f64(mut o, res.elem_qmag[i])
+    }
+    contract.sha256_hex(o.view_of())
+}
+
+pub fn evidence_hash(verdict: str, analysis: str, plan_hash: str, fields_hash: str, metrics: Map<str, f64>, checks: Vec<crucible.verify.CheckRecord>, acceptance_outcome: str) -> str {
+    let o = std.bytes.Bytes.with_capacity(1024)
+    o.push_str("${verdict}|${analysis}|${plan_hash}|${fields_hash}|${acceptance_outcome}|")
+    for k in metrics.keys_view() {
+        let v = metrics.lookup(k) ?? 0.0_f64
+        o.push_str("${k}=${v};")
+    }
+    o.push_str("|")
+    for i in 0..checks.len() {
+        o.push_str("${checks[i].id}:${checks[i].status}:${checks[i].value}:${checks[i].limit};")
+    }
+    contract.sha256_hex(o.view_of())
+}
+
+// ---- canonical case string and plan hash ------------------------------------------
+
+@derive(std.Json)
+pub struct CanonMaterial { pub id: str, pub E: f64, pub nu: f64, pub k: f64 }
+
+@derive(std.Json)
+pub struct CanonAssign { pub set: str, pub material: str }
+
+@derive(std.Json)
+pub struct CanonConstraint { pub nodes: Vec<u64>, pub dofs: Vec<bool>, pub value: f64 }
+
+@derive(std.Json)
+pub struct CanonLoad { pub kind: str, pub nodes: Vec<u64>, pub elems: Vec<u64>, pub value: f64, pub components: Vec<f64> }
+
+@derive(std.Json)
+pub struct CanonThermal { pub kind: str, pub nodes: Vec<u64>, pub elems: Vec<u64>, pub value: f64, pub h: f64, pub t_inf: f64, pub emissivity: f64, pub t_surround: f64 }
+
+@derive(std.Json)
+pub struct CanonHeatGen { pub elems: Vec<u64>, pub value: f64 }
+
+@derive(std.Json)
+pub struct CanonCriterion { pub metric: str, pub op: str, pub limit: f64, pub low: f64, pub high: f64, pub source: str }
+
+@derive(std.Json)
+pub struct CanonTol { pub check: str, pub limit: f64 }
+
+@derive(std.Json)
+pub struct CanonOutputs { pub vtu: bool, pub report: bool, pub plots: bool, pub display_units: str }
+
+@derive(std.Json)
+pub struct CanonResources { pub profile: str, pub threads: u64, pub memory_mb: u64, pub timeout_s: u64 }
+
+@derive(std.Json)
+pub struct CanonCase {
+    pub name: str
+    pub mesh_sha256: str
+    pub units: str
+    pub units_declared: bool
+    pub analysis: str
+    pub formulation: str
+    pub thickness_m: f64
+    pub ndim: u64
+    pub allow_zero_load: bool
+    pub materials: Vec<CanonMaterial>
+    pub assignments: Vec<CanonAssign>
+    pub constraints: Vec<CanonConstraint>
+    pub loads: Vec<CanonLoad>
+    pub thermal: Vec<CanonThermal>
+    pub heat_generation: Vec<CanonHeatGen>
+    pub acceptance: Vec<CanonCriterion>
+    pub tolerances: Vec<CanonTol>
+    pub outputs: CanonOutputs
+    pub resources: CanonResources
+    pub solver_policy: str
+}
+
+fn analysis_name(k: crucible.case.AnalysisKind) -> str { match k { .StaticLinear => "static_linear", .SteadyThermal => "steady_thermal" } }
+fn formulation_name(f: crucible.case.Formulation) -> str { match f { .Solid3d => "solid_3d", .PlaneStress => "plane_stress", .PlaneStrain => "plane_strain", .Plane2d => "plane" } }
+
+pub fn canonical_case_json(c: crucible.case.Case, mesh_sha: str) -> str {
+    let mats = Vec.with_capacity<CanonMaterial>(c.materials.len())
+    for i in 0..c.materials.len() { mats.push(CanonMaterial { id: c.materials[i].id.clone(), E: c.materials[i].E, nu: c.materials[i].nu, k: c.materials[i].k }) }
+    let asg = Vec.with_capacity<CanonAssign>(c.assignments.len())
+    for i in 0..c.assignments.len() { asg.push(CanonAssign { set: c.assignments[i].set.clone(), material: c.assignments[i].material.clone() }) }
+    let cons = Vec.with_capacity<CanonConstraint>(c.constraints.len())
+    for i in 0..c.constraints.len() {
+        let cc = c.constraints[i]
+        let dv = Vec.with_capacity<bool>(3)
+        for d in 0..3u64 { dv.push(cc.dofs[d]) }
+        cons.push(CanonConstraint { nodes: cc.nodes.clone(), dofs: dv, value: cc.value })
+    }
+    let loads = Vec.with_capacity<CanonLoad>(c.loads.len())
+    for i in 0..c.loads.len() {
+        let ld = c.loads[i]
+        let kname = match ld.kind { .NodalForce => "nodal_force", .Pressure => "pressure", .Traction => "traction" }
+        let cvec = Vec.with_capacity<f64>(3)
+        for d in 0..3u64 { cvec.push(ld.components[d]) }
+        loads.push(CanonLoad { kind: kname.clone(), nodes: ld.nodes.clone(), elems: ld.elems.clone(), value: ld.value, components: cvec })
+    }
+    let therm = Vec.with_capacity<CanonThermal>(c.thermal.len())
+    for i in 0..c.thermal.len() {
+        let tb = c.thermal[i]
+        let kname = match tb.kind { .Temperature => "temperature", .HeatFlux => "heat_flux", .Convection => "convection", .Radiation => "radiation" }
+        therm.push(CanonThermal { kind: kname.clone(), nodes: tb.nodes.clone(), elems: tb.elems.clone(), value: tb.value, h: tb.h, t_inf: tb.t_inf, emissivity: tb.emissivity, t_surround: tb.t_surround })
+    }
+    let hgen = Vec.with_capacity<CanonHeatGen>(c.heat_generation.len())
+    for i in 0..c.heat_generation.len() { hgen.push(CanonHeatGen { elems: c.heat_generation[i].elems.clone(), value: c.heat_generation[i].value }) }
+    let accs = Vec.with_capacity<CanonCriterion>(c.acceptance.len())
+    for i in 0..c.acceptance.len() {
+        let cr = c.acceptance[i]
+        let opn = match cr.op { .Le => "le", .Ge => "ge", .Between => "between" }
+        accs.push(CanonCriterion { metric: cr.metric.clone(), op: opn.clone(), limit: cr.limit, low: cr.low, high: cr.high, source: cr.source.clone() })
+    }
+    let tols = Vec.with_capacity<CanonTol>(c.tolerances.len())
+    for i in 0..c.tolerances.len() { tols.push(CanonTol { check: c.tolerances[i].check.clone(), limit: c.tolerances[i].limit }) }
+    let outs = CanonOutputs { vtu: c.outputs.vtu, report: c.outputs.report, plots: c.outputs.plots, display_units: if c.outputs.display_si { "si".clone() } else { "mm_t_s".clone() } }
+    let ress = CanonResources { profile: c.resources.profile.clone(), threads: c.resources.threads, memory_mb: c.resources.memory_mb, timeout_s: c.resources.timeout_s }
+    let cc = CanonCase {
+        name: c.name.clone(),
+        mesh_sha256: mesh_sha.clone(),
+        units: c.units.text().clone(),
+        units_declared: c.units_declared,
+        analysis: analysis_name(c.kind).clone(),
+        formulation: formulation_name(c.formulation).clone(),
+        thickness_m: c.thickness,
+        ndim: c.ndim,
+        allow_zero_load: c.allow_zero_load,
+        materials: mats,
+        assignments: asg,
+        constraints: cons,
+        loads,
+        thermal: therm,
+        heat_generation: hgen,
+        acceptance: accs,
+        tolerances: tols,
+        outputs: outs,
+        resources: ress,
+        solver_policy: "pure_blood|pcg_ic0|tol=1e-10|max_iter=4000|direct<=800".clone(),
+    }
+    std.json.encode(cc)
+}
+
+pub fn plan_hash(ccjson: str, out_path: str, overwrite: bool, force: bool) -> str {
+    contract.sha256_text("${ccjson}|out=${out_path}|overwrite=${overwrite}|force=${force}")
+}
+
+// ---- VTU export -------------------------------------------------------------------
+
+fn push_val(mut o: std.bytes.Bytes, v: f64) {
+    o.push_str("${v} ")
+}
+
+pub fn vtu_static(m: mesh.Mesh, c: crucible.case.Case, res: crucible.static_solver.StaticResult, domain: Vec<u64>) -> str {
+    let lf = c.units.length_factor()
+    let nnodes = m.nodes.len()
+    let ncell = domain.len()
+    let o = std.bytes.Bytes.with_capacity(4096 + (nnodes + ncell) * 120)
+    o.push_str("<?xml version=\"1.0\"?>\n<VTKFile type=\"UnstructuredGrid\" version=\"0.1\" byte_order=\"LittleEndian\">\n<UnstructuredGrid>\n")
+    o.push_str("<Piece NumberOfPoints=\"${nnodes}\" NumberOfCells=\"${ncell}\">\n<Points>\n<DataArray type=\"Float64\" NumberOfComponents=\"3\" format=\"ascii\">\n")
+    for i in 0..nnodes {
+        let p = crucible.common.node_xyz(m, i, lf)
+        push_val(mut o, p[0]); push_val(mut o, p[1]); push_val(mut o, p[2]); o.push_str("\n")
+    }
+    o.push_str("</DataArray>\n</Points>\n")
+    // Cells
+    o.push_str("<Cells>\n<DataArray type=\"Int32\" Name=\"connectivity\" format=\"ascii\">\n")
+    let offsets = Vec.with_capacity<u64>(ncell)
+    let types = Vec.with_capacity<u8>(ncell)
+    let run_off: u64 = 0
+    for ci in 0..ncell {
+        let el = m.elements[domain[ci]]
+        for k in 0..el.nn.to_u64() { o.push_str("${el.nodes[k]} ") }
+        o.push_str("\n")
+        run_off += el.nn.to_u64()
+        offsets.push(run_off)
+        let vtk_type: u8 = match el.kind { .Tet10 => 24, .Hex8 => 12, .Quad4 => 9, .Quad8 => 23, _ => 0 }
+        types.push(vtk_type)
+    }
+    o.push_str("</DataArray>\n<DataArray type=\"Int32\" Name=\"offsets\" format=\"ascii\">\n")
+    for i in 0..ncell { o.push_str("${offsets[i]} ") }
+    o.push_str("\n</DataArray>\n<DataArray type=\"UInt8\" Name=\"types\" format=\"ascii\">\n")
+    for i in 0..ncell { o.push_str("${types[i]} ") }
+    o.push_str("\n</DataArray>\n</Cells>\n")
+    // PointData displacement
+    o.push_str("<PointData Vectors=\"displacement_m\">\n<DataArray type=\"Float64\" Name=\"displacement_m\" NumberOfComponents=\"3\" format=\"ascii\">\n")
+    let ndim = c.ndim
+    for i in 0..nnodes {
+        let ux = res.u[i * ndim]
+        let uy = res.u[i * ndim + 1]
+        let uz = if ndim == 3 { res.u[i * 3 + 2] } else { 0.0_f64 }
+        push_val(mut o, ux); push_val(mut o, uy); push_val(mut o, uz); o.push_str("\n")
+    }
+    o.push_str("</DataArray>\n</PointData>\n")
+    // CellData stresses
+    o.push_str("<CellData Scalars=\"von_mises_pa\">\n")
+    o.push_str("<DataArray type=\"Float64\" Name=\"von_mises_pa\" format=\"ascii\">\n")
+    for ci in 0..ncell { push_val(mut o, res.elem_vm[domain[ci]]) }
+    o.push_str("\n</DataArray>\n")
+    let names: [str; 6] = ["sigma_xx_pa".clone(), "sigma_yy_pa".clone(), "sigma_zz_pa".clone(), "sigma_xy_pa".clone(), "sigma_yz_pa".clone(), "sigma_xz_pa".clone()]
+    for f in 0..6u64 {
+        o.push_str("<DataArray type=\"Float64\" Name=\"${names[f]}\" format=\"ascii\">\n")
+        for ci in 0..ncell {
+            let e = domain[ci]
+            let v = if f == 0 { res.elem_sxx[e] } else if f == 1 { res.elem_syy[e] } else if f == 2 { res.elem_szz[e] } else if f == 3 { res.elem_sxy[e] } else if f == 4 { res.elem_syz[e] } else { res.elem_sxz[e] }
+            push_val(mut o, v)
+        }
+        o.push_str("\n</DataArray>\n")
+    }
+    o.push_str("</CellData>\n</Piece>\n</UnstructuredGrid>\n</VTKFile>\n")
+    o.to_str() ?? ""
+}
+
+pub fn vtu_thermal(m: mesh.Mesh, c: crucible.case.Case, res: crucible.thermal_solver.ThermalResult, domain: Vec<u64>) -> str {
+    let lf = 1.0_f64
+    let ndim = c.ndim
+    let nnodes = m.nodes.len()
+    let ncell = domain.len()
+    let o = std.bytes.Bytes.with_capacity(4096 + (nnodes + ncell) * 120)
+    o.push_str("<?xml version=\"1.0\"?>\n<VTKFile type=\"UnstructuredGrid\" version=\"0.1\" byte_order=\"LittleEndian\">\n<UnstructuredGrid>\n")
+    o.push_str("<Piece NumberOfPoints=\"${nnodes}\" NumberOfCells=\"${ncell}\">\n<Points>\n<DataArray type=\"Float64\" NumberOfComponents=\"3\" format=\"ascii\">\n")
+    for i in 0..nnodes {
+        let p = crucible.common.node_xyz(m, i, lf)
+        push_val(mut o, p[0]); push_val(mut o, p[1]); push_val(mut o, p[2]); o.push_str("\n")
+    }
+    o.push_str("</DataArray>\n</Points>\n<Cells>\n<DataArray type=\"Int32\" Name=\"connectivity\" format=\"ascii\">\n")
+    let offsets = Vec.with_capacity<u64>(ncell)
+    let types = Vec.with_capacity<u8>(ncell)
+    let run_off: u64 = 0
+    for ci in 0..ncell {
+        let el = m.elements[domain[ci]]
+        for k in 0..el.nn.to_u64() { o.push_str("${el.nodes[k]} ") }
+        o.push_str("\n")
+        run_off += el.nn.to_u64()
+        offsets.push(run_off)
+        let vtk_type: u8 = match el.kind { .Tet10 => 24, .Hex8 => 12, .Quad4 => 9, .Quad8 => 23, _ => 0 }
+        types.push(vtk_type)
+    }
+    o.push_str("</DataArray>\n<DataArray type=\"Int32\" Name=\"offsets\" format=\"ascii\">\n")
+    for i in 0..ncell { o.push_str("${offsets[i]} ") }
+    o.push_str("\n</DataArray>\n<DataArray type=\"UInt8\" Name=\"types\" format=\"ascii\">\n")
+    for i in 0..ncell { o.push_str("${types[i]} ") }
+    o.push_str("\n</DataArray>\n</Cells>\n")
+    // nodal averaged heat flux
+    let nqx = Vec.filled(nnodes, 0.0_f64); let nqy = Vec.filled(nnodes, 0.0_f64); let nqz = Vec.filled(nnodes, 0.0_f64)
+    let ncnt = Vec.filled(nnodes, 0u64)
+    for ci in 0..ncell {
+        let e = domain[ci]
+        let el = m.elements[e]
+        for k in 0..el.nn.to_u64() {
+            let nd = el.nodes[k]
+            nqx[nd] += res.elem_qx[e]; nqy[nd] += res.elem_qy[e]; nqz[nd] += res.elem_qz[e]; ncnt[nd] += 1
+        }
+    }
+    o.push_str("<PointData Vectors=\"heat_flux_w_m2\">\n<DataArray type=\"Float64\" Name=\"temperature_k\" format=\"ascii\">\n")
+    for i in 0..nnodes { push_val(mut o, res.T[i]) }
+    o.push_str("\n</DataArray>\n<DataArray type=\"Float64\" Name=\"heat_flux_w_m2\" NumberOfComponents=\"3\" format=\"ascii\">\n")
+    for i in 0..nnodes {
+        let cdiv = if ncnt[i] > 0 { ncnt[i].to_f64() } else { 1.0_f64 }
+        push_val(mut o, nqx[i] / cdiv); push_val(mut o, nqy[i] / cdiv); push_val(mut o, nqz[i] / cdiv); o.push_str("\n")
+    }
+    o.push_str("</DataArray>\n</PointData>\n<CellData Vectors=\"heat_flux_w_m2\">\n<DataArray type=\"Float64\" Name=\"heat_flux_w_m2\" NumberOfComponents=\"3\" format=\"ascii\">\n")
+    for ci in 0..ncell {
+        let e = domain[ci]
+        push_val(mut o, res.elem_qx[e]); push_val(mut o, res.elem_qy[e]); push_val(mut o, res.elem_qz[e]); o.push_str("\n")
+    }
+    o.push_str("</DataArray>\n</CellData>\n</Piece>\n</UnstructuredGrid>\n</VTKFile>\n")
+    o.to_str() ?? ""
+}
+
+// ---- plots (prepared point sets) --------------------------------------------------
+
+pub fn plot_points_nodes_static(m: mesh.Mesh, c: crucible.case.Case, res: crucible.static_solver.StaticResult) -> (Vec<f64>, Vec<f64>, Vec<f64>) {
+    let lf = c.units.length_factor()
+    let n = m.nodes.len()
+    let xs = Vec.with_capacity<f64>(n)
+    let ys = Vec.with_capacity<f64>(n)
+    let vs = Vec.with_capacity<f64>(n)
+    for i in 0..n {
+        let p = crucible.common.node_xyz(m, i, lf)
+        xs.push(p[0]); ys.push(p[1])
+        if c.ndim == 3 { vs.push((res.u[i * 3] * res.u[i * 3] + res.u[i * 3 + 1] * res.u[i * 3 + 1] + res.u[i * 3 + 2] * res.u[i * 3 + 2]).sqrt()) }
+        else { vs.push((res.u[i * 2] * res.u[i * 2] + res.u[i * 2 + 1] * res.u[i * 2 + 1]).sqrt()) }
+    }
+    (xs, ys, vs)
+}
+
+pub fn plot_points_elems_static(m: mesh.Mesh, c: crucible.case.Case, res: crucible.static_solver.StaticResult, domain: Vec<u64>) -> (Vec<f64>, Vec<f64>, Vec<f64>) {
+    let lf = c.units.length_factor()
+    let xs = Vec.with_capacity<f64>(domain.len())
+    let ys = Vec.with_capacity<f64>(domain.len())
+    let vs = Vec.with_capacity<f64>(domain.len())
+    for di in 0..domain.len() {
+        let e = domain[di]
+        let el = m.elements[e]
+        let cnt: u64 = match el.kind { .Tet10 => 4, .Hex8 => 8, .Quad4 => 4, .Quad8 => 4, _ => 1 }
+        let cx = 0.0_f64; let cy = 0.0_f64
+        for k in 0..cnt {
+            let p = crucible.common.node_xyz(m, el.nodes[k], lf)
+            cx += p[0]; cy += p[1]
+        }
+        xs.push(cx / cnt.to_f64()); ys.push(cy / cnt.to_f64()); vs.push(res.elem_vm[e])
+    }
+    (xs, ys, vs)
+}
+
+pub fn plot_points_nodes_thermal(m: mesh.Mesh, c: crucible.case.Case, res: crucible.thermal_solver.ThermalResult) -> (Vec<f64>, Vec<f64>, Vec<f64>) {
+    let n = m.nodes.len()
+    let xs = Vec.with_capacity<f64>(n)
+    let ys = Vec.with_capacity<f64>(n)
+    for i in 0..n {
+        let p = m.nodes[i]
+        xs.push(p[0]); ys.push(p[1])
+    }
+    (xs, ys, res.T.clone())
+}
+
+pub fn plot_points_elems_thermal(m: mesh.Mesh, c: crucible.case.Case, res: crucible.thermal_solver.ThermalResult, domain: Vec<u64>) -> (Vec<f64>, Vec<f64>, Vec<f64>) {
+    let xs = Vec.with_capacity<f64>(domain.len())
+    let ys = Vec.with_capacity<f64>(domain.len())
+    let vs = Vec.with_capacity<f64>(domain.len())
+    for di in 0..domain.len() {
+        let e = domain[di]
+        let el = m.elements[e]
+        let cnt: u64 = match el.kind { .Tet10 => 4, .Hex8 => 8, .Quad4 => 4, .Quad8 => 4, _ => 1 }
+        let cx = 0.0_f64; let cy = 0.0_f64
+        for k in 0..cnt {
+            let p = m.nodes[el.nodes[k]]
+            cx += p[0]; cy += p[1]
+        }
+        xs.push(cx / cnt.to_f64()); ys.push(cy / cnt.to_f64()); vs.push(res.elem_qmag[e])
+    }
+    (xs, ys, vs)
+}
+
+// ---- report text ------------------------------------------------------------------
+
+fn push_line(mut o: std.bytes.Bytes, s: str) {
+    o.push_str(s)
+    o.push_byte(10u8)
+}
+
+pub fn report_md(r: ResultJson) -> str {
+    let o = std.bytes.Bytes.with_capacity(4096)
+    push_line(mut o, "# Crucible result: ${r.case_name}")
+    push_line(mut o, "")
+    push_line(mut o, "- Run: `${r.run_id}`")
+    push_line(mut o, "- Analysis: ${r.analysis} (${r.maturity})")
+    push_line(mut o, "- Contract: ${r.schema}")
+    push_line(mut o, "- Verdict: **${r.verdict}**")
+    push_line(mut o, "- Approval: ${r.approval.mode} (plan `${r.approval.plan_hash}`)")
+    push_line(mut o, "- Acceptance: ${r.acceptance.outcome}")
+    push_line(mut o, "- V&V pack: ${r.vv_pack}")
+    push_line(mut o, "- Fields hash: `${r.fields_hash}`")
+    push_line(mut o, "- Evidence hash: `${r.evidence_hash}`")
+    push_line(mut o, "")
+    push_line(mut o, "## Metrics (SI)")
+    for k in r.metrics.keys_view() {
+        let v = r.metrics.lookup(k) ?? 0.0_f64
+        push_line(mut o, "- `${k}`: ${v}")
+    }
+    push_line(mut o, "")
+    push_line(mut o, "## Mandatory checks")
+    for i in 0..r.checks.len() {
+        let ck = r.checks[i]
+        push_line(mut o, "- `${ck.id}`: ${ck.status} (value ${ck.value}, limit ${ck.limit} ${ck.comparison}${if ck.override { ", override" } else { "" }}) ${ck.detail}")
+    }
+    push_line(mut o, "")
+    push_line(mut o, "## Acceptance")
+    if r.acceptance.criteria.len() == 0 {
+        push_line(mut o, "No acceptance criteria were supplied; outcome is unknown.")
+    } else {
+        for i in 0..r.acceptance.criteria.len() {
+            let cr = r.acceptance.criteria[i]
+            let val = match cr.value { .Some(v) => "${v}", .None => "missing" }
+            let marg = match cr.margin { .Some(m) => "${m}", .None => "n/a" }
+            push_line(mut o, "- `${cr.metric}` ${cr.op} ${cr.limit} (low ${cr.low}, high ${cr.high}): value ${val}, margin ${marg}, source: ${cr.source}")
+        }
+    }
+    push_line(mut o, "")
+    push_line(mut o, "## Method and explanation")
+    push_line(mut o, "Intent: ${r.explanation.intent}")
+    push_line(mut o, "Method: ${r.explanation.method}")
+    push_line(mut o, "Verification: ${r.explanation.verification}")
+    for i in 0..r.explanation.not_checked.len() { push_line(mut o, "- Not checked: ${r.explanation.not_checked[i]}") }
+    for i in 0..r.explanation.prohibited_conclusions.len() { push_line(mut o, "- Do not conclude: ${r.explanation.prohibited_conclusions[i]}") }
+    for i in 0..r.caveats.len() { push_line(mut o, "- Caveat: ${r.caveats[i]}") }
+    push_line(mut o, "")
+    push_line(mut o, "## Limitations register")
+    for i in 0..r.limitations.len() { push_line(mut o, "- ${r.limitations[i]}") }
+    push_line(mut o, "")
+    push_line(mut o, "## Artifacts")
+    for i in 0..r.artifacts.len() { push_line(mut o, "- `${r.artifacts[i].path}` sha256 `${r.artifacts[i].sha256}` (${r.artifacts[i].size} bytes)") }
+    o.to_str() ?? ""
+}
+
+pub fn report_html(r: ResultJson) -> str {
+    let o = std.bytes.Bytes.with_capacity(6144)
+    push_line(mut o, "<!doctype html>")
+    push_line(mut o, "<html lang=\"en\"><head><meta charset=\"utf-8\"><title>Crucible ${r.case_name}</title>")
+    push_line(mut o, "<style>body{font-family:system-ui,sans-serif;max-width:860px;margin:2rem auto;padding:0 1rem;line-height:1.45;color:#1b1b1b}code{background:#f2f2f2;padding:1px 4px;border-radius:3px}table{border-collapse:collapse;width:100%}td,th{border:1px solid #ccc;padding:6px 8px;text-align:left}.fail{color:#a40000;font-weight:600}.pass{color:#006400}</style></head><body>")
+    push_line(mut o, "<h1>Crucible result: ${r.case_name}</h1>")
+    push_line(mut o, "<p><strong>Verdict:</strong> ${r.verdict} &middot; <strong>Analysis:</strong> ${r.analysis} &middot; <strong>Acceptance:</strong> ${r.acceptance.outcome}</p>")
+    push_line(mut o, "<p><strong>Run:</strong> <code>${r.run_id}</code><br><strong>Plan hash:</strong> <code>${r.approval.plan_hash}</code><br><strong>Fields hash:</strong> <code>${r.fields_hash}</code><br><strong>Evidence hash:</strong> <code>${r.evidence_hash}</code></p>")
+    push_line(mut o, "<h2>Metrics (SI)</h2><table><tr><th>Metric</th><th>Value</th></tr>")
+    for k in r.metrics.keys_view() {
+        let v = r.metrics.lookup(k) ?? 0.0_f64
+        push_line(mut o, "<tr><td><code>${k}</code></td><td>${v}</td></tr>")
+    }
+    push_line(mut o, "</table>")
+    push_line(mut o, "<h2>Mandatory checks</h2><table><tr><th>Check</th><th>Status</th><th>Value</th><th>Limit</th><th>Detail</th></tr>")
+    for i in 0..r.checks.len() {
+        let ck = r.checks[i]
+        let cls = if ck.status == "pass" { "pass" } else { "fail" }
+        push_line(mut o, "<tr><td><code>${ck.id}</code></td><td class=\"${cls}\">${ck.status}</td><td>${ck.value}</td><td>${ck.comparison} ${ck.limit}</td><td>${ck.detail}</td></tr>")
+    }
+    push_line(mut o, "</table>")
+    push_line(mut o, "<h2>Acceptance</h2>")
+    if r.acceptance.criteria.len() == 0 {
+        push_line(mut o, "<p>No acceptance criteria were supplied; outcome is unknown.</p>")
+    } else {
+        push_line(mut o, "<table><tr><th>Metric</th><th>Op</th><th>Value</th><th>Margin</th><th>Source</th></tr>")
+        for i in 0..r.acceptance.criteria.len() {
+            let cr = r.acceptance.criteria[i]
+            let val = match cr.value { .Some(v) => "${v}", .None => "missing" }
+            let marg = match cr.margin { .Some(m) => "${m}", .None => "n/a" }
+            push_line(mut o, "<tr><td><code>${cr.metric}</code></td><td>${cr.op}</td><td>${val}</td><td>${marg}</td><td>${cr.source}</td></tr>")
+        }
+        push_line(mut o, "</table>")
+    }
+    push_line(mut o, "<h2>Method and explanation</h2><p><strong>Intent:</strong> ${r.explanation.intent}</p><p><strong>Method:</strong> ${r.explanation.method}</p><p><strong>Verification:</strong> ${r.explanation.verification}</p>")
+    push_line(mut o, "<h3>Not checked</h3><ul>")
+    for i in 0..r.explanation.not_checked.len() { push_line(mut o, "<li>${r.explanation.not_checked[i]}</li>") }
+    push_line(mut o, "</ul><h3>Prohibited conclusions</h3><ul>")
+    for i in 0..r.explanation.prohibited_conclusions.len() { push_line(mut o, "<li>${r.explanation.prohibited_conclusions[i]}</li>") }
+    push_line(mut o, "</ul><h3>Caveats</h3><ul>")
+    for i in 0..r.caveats.len() { push_line(mut o, "<li>${r.caveats[i]}</li>") }
+    push_line(mut o, "</ul><h2>Limitations register</h2><ul>")
+    for i in 0..r.limitations.len() { push_line(mut o, "<li>${r.limitations[i]}</li>") }
+    push_line(mut o, "</ul><h2>Artifacts</h2><ul>")
+    for i in 0..r.artifacts.len() { push_line(mut o, "<li><code>${r.artifacts[i].path}</code> sha256 <code>${r.artifacts[i].sha256}</code> (${r.artifacts[i].size} bytes)</li>") }
+    push_line(mut o, "</ul></body></html>")
+    o.to_str() ?? ""
+}
+
+pub fn summary_of(r: ResultJson, reused: bool) -> str {
+    let arts = Map.new<str, str>()
+    for i in 0..r.artifacts.len() { arts.insert(r.artifacts[i].path.clone(), r.artifacts[i].sha256.clone()) }
+    let s = SummaryJson {
+        schema: "crucible.result-summary.v2".clone(),
+        run_id: r.run_id.clone(),
+        case_name: r.case_name.clone(),
+        analysis: r.analysis.clone(),
+        verdict: r.verdict.clone(),
+        metrics: r.metrics.clone(),
+        checks_total: r.checks.len(),
+        failed_checks: r.failed_checks.clone(),
+        acceptance_outcome: r.acceptance.outcome.clone(),
+        caveats: r.caveats.clone(),
+        fields_hash: r.fields_hash.clone(),
+        artifacts: arts,
+        reused,
+    }
+    std.json.encode(s)
+}

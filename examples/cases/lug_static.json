@@ -1,0 +1,12 @@
+{
+  "schema": "crucible.case.v2",
+  "name": "lug_static",
+  "mesh": { "path": "../meshes/lug_bracket.msh", "format": "msh41" },
+  "units": { "system": "si" },
+  "analysis": { "type": "static_linear", "formulation": "solid_3d" },
+  "materials": [ { "id": "al7075", "E": 71700000000.0, "nu": 0.33, "rho": 2810.0 } ],
+  "assignments": [ { "set": "lug_solid", "material": "al7075" } ],
+  "constraints": [ { "type": "constraint", "set": "fixed_base", "dofs": ["all"], "value": 0.0 } ],
+  "loads": [ { "type": "nodal_force", "set": "pin_bore", "components": [0.0, -81.52173913043478, 0.0] } ],
+  "acceptance": [ { "metric": "max_von_mises_pa", "op": "le", "limit": 503000000.0, "source": "7075-T6 yield 503 MPa" } ]
+}

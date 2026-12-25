@@ -1,9 +1,8 @@
 namespace crucible
 
-pub fn hello() -> str {
-    "crucible"
-}
-
-test "test_hello" {
-    assert hello() == "crucible"
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let args = std.os.args()
+    let (out, code) = crucible.cli.dispatch(args)
+    std.sys.Stdio.write_out("${out}\n")?
+    code
 }

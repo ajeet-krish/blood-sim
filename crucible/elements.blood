@@ -890,3 +890,19 @@ pub fn plane_flux(kind: u64, nn: u64, coords: [f64; 16], kcond: f64, T: [f64; 8]
     q[0] = -kcond * dtx; q[1] = -kcond * dty
     true
 }
+
+test "test_t10_diag_positive" {
+    let c: [f64; 30] = [
+        0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0,
+        0.5, 0.0, 0.0, 0.5, 0.5, 0.0, 0.0, 0.5, 0.0,
+        0.0, 0.0, 0.5, 0.5, 0.0, 0.5, 0.0, 0.5, 0.5,
+    ]
+    let ke = tet10_stiffness_wrap(c, 1000.0, 0.3)
+    let mn = 1.0e30_f64
+    for i in 0..30u64 {
+        let d = ke[i * 30 + i]
+        if d < mn { mn = d }
+    }
+    dbg(mn)
+    assert mn > 0.0
+}

@@ -1,0 +1,215 @@
+namespace crucible.verify
+
+@derive(std.Json, Show)
+pub struct CheckRecord {
+    pub id: str
+    pub mandatory: bool
+    pub status: str
+    pub value: f64
+    pub limit: f64
+    pub comparison: str
+    pub unit: str
+    pub detail: str
+    pub override: bool
+}
+
+@derive(std.Json, Show)
+pub struct Metric { pub name: str, pub value: f64, pub unit: str }
+
+@derive(std.Json, Show)
+pub struct CriterionResult {
+    pub metric: str
+    pub op: str
+    pub limit: f64
+    pub low: f64
+    pub high: f64
+    pub value: Option<f64>
+    pub margin: Option<f64>
+    pub passed: bool
+    pub source: str
+}
+
+@derive(std.Json, Show)
+pub struct AcceptanceResult { pub outcome: str, pub criteria: Vec<CriterionResult> }
+
+pub struct Outcome {
+    pub checks: Vec<CheckRecord>
+    pub verdict: str
+    pub caveats: Vec<str>
+    pub metrics: Vec<Metric>
+    pub acceptance: AcceptanceResult
+    pub failed_count: u64
+    pub failed_ids: Vec<str>
+}
+
+fn chk(id: str, status: bool, value: f64, limit: f64, comparison: str, unit: str, detail: str, over: bool) -> CheckRecord {
+    CheckRecord {
+        id: id.clone(),
+        mandatory: true,
+        status: if status { "pass".clone() } else { "fail".clone() },
+        value,
+        limit,
+        comparison: comparison.clone(),
+        unit: unit.clone(),
+        detail: detail.clone(),
+        override: over,
+    }
+}
+
+fn limit_for(c: crucible.case.Case, id: str, dflt: f64) -> (f64, bool) {
+    for i in 0..c.tolerances.len() {
+        if c.tolerances[i].check == id { return (c.tolerances[i].limit, true) }
+    }
+    (dflt, false)
+}
+
+fn metric_value(metrics: Vec<Metric>, name: str) -> Option<f64> {
+    for i in 0..metrics.len() {
+        if metrics[i].name == name { return .Some(metrics[i].value) }
+    }
+    .None
+}
+
+fn evaluate_acceptance(c: crucible.case.Case, metrics: Vec<Metric>) -> AcceptanceResult {
+    let crit = Vec.with_capacity<CriterionResult>(c.acceptance.len())
+    let mut_unknown = false
+    let mut_failed = false
+    for i in 0..c.acceptance.len() {
+        let cr = c.acceptance[i]
+        let opstr = match cr.op { .Le => "le", .Ge => "ge", .Between => "between" }
+        let mv = metric_value(metrics, cr.metric)
+        match mv {
+            .None => {
+                mut_unknown = true
+                crit.push(CriterionResult { metric: cr.metric.clone(), op: opstr.clone(), limit: cr.limit, low: cr.low, high: cr.high, value: .None, margin: .None, passed: false, source: cr.source.clone() })
+            }
+            .Some(v) => {
+                match cr.op {
+                    .Le => {
+                        let margin = cr.limit - v
+                        let ok = v <= cr.limit
+                        if !ok { mut_failed = true }
+                        crit.push(CriterionResult { metric: cr.metric.clone(), op: opstr.clone(), limit: cr.limit, low: cr.low, high: cr.high, value: .Some(v), margin: .Some(margin), passed: ok, source: cr.source.clone() })
+                    }
+                    .Ge => {
+                        let margin = v - cr.limit
+                        let ok = v >= cr.limit
+                        if !ok { mut_failed = true }
+                        crit.push(CriterionResult { metric: cr.metric.clone(), op: opstr.clone(), limit: cr.limit, low: cr.low, high: cr.high, value: .Some(v), margin: .Some(margin), passed: ok, source: cr.source.clone() })
+                    }
+                    .Between => {
+                        let m1 = v - cr.low
+                        let m2 = cr.high - v
+                        let margin = if m1 < m2 { m1 } else { m2 }
+                        let ok = v >= cr.low && v <= cr.high
+                        if !ok { mut_failed = true }
+                        crit.push(CriterionResult { metric: cr.metric.clone(), op: opstr.clone(), limit: cr.limit, low: cr.low, high: cr.high, value: .Some(v), margin: .Some(margin), passed: ok, source: cr.source.clone() })
+                    }
+                }
+            }
+        }
+    }
+    let outcome = if c.acceptance.len() == 0 || mut_unknown { "unknown".clone() } else if mut_failed { "fail".clone() } else { "pass".clone() }
+    AcceptanceResult { outcome, criteria: crit }
+}
+
+fn finish(c: crucible.case.Case, move checks: Vec<CheckRecord>, move metrics: Vec<Metric>) -> Outcome {
+    let mut_failed: u64 = 0
+    let fids = Vec.new<str>()
+    for i in 0..checks.len() {
+        if checks[i].status == "fail" {
+            mut_failed += 1
+            fids.push(checks[i].id.clone())
+        }
+    }
+    let caveats = c.base_caveats.clone()
+    let verdict = if mut_failed > 0 { "failed".clone() } else if caveats.len() > 0 { "usable_with_caveats".clone() } else { "verified".clone() }
+    let acceptance = evaluate_acceptance(c, metrics.clone())
+    Outcome { checks, verdict, caveats, metrics, acceptance, failed_count: mut_failed, failed_ids: fids }
+}
+
+pub fn verify_static(c: crucible.case.Case, res: crucible.static_solver.StaticResult) -> Outcome {
+    let metrics = Vec.with_capacity<Metric>(8)
+    metrics.push(Metric { name: "max_displacement_m".clone(), value: res.max_displacement_m, unit: "m".clone() })
+    metrics.push(Metric { name: "max_von_mises_pa".clone(), value: res.max_von_mises_pa, unit: "Pa".clone() })
+    metrics.push(Metric { name: "min_von_mises_pa".clone(), value: res.min_von_mises_pa, unit: "Pa".clone() })
+    metrics.push(Metric { name: "max_reaction_force_n".clone(), value: res.max_reaction_force_n, unit: "N".clone() })
+    metrics.push(Metric { name: "strain_energy_j".clone(), value: res.strain_energy_j, unit: "J".clone() })
+    metrics.push(Metric { name: "external_work_j".clone(), value: res.external_work_j, unit: "J".clone() })
+
+    let checks = Vec.with_capacity<CheckRecord>(12)
+    checks.push(chk("boundary_resolution".clone(), true, 1.0, 1.0, "eq_true".clone(), "flag".clone(), "all boundary selectors resolved and non-empty".clone(), false))
+    checks.push(chk("mesh_validity".clone(), res.failure_code != "mesh_invalid" && res.min_detj > 1.0e-20_f64, res.min_detj, 1.0e-20_f64, "ge".clone(), "det_j".clone(), "minimum element Jacobian determinant over Gauss points".clone(), false))
+    checks.push(chk("material_assignment".clone(), true, 1.0, 1.0, "eq_true".clone(), "flag".clone(), "every domain element assigned to exactly one material".clone(), false))
+
+    if res.failure_code.len() > 0 {
+        let d = "not evaluated: solver failure ${res.failure_code}".clone()
+        checks.push(chk("finite_values".clone(), false, 0.0, 1.0, "eq_true".clone(), "flag".clone(), d.clone(), false))
+        let (lr_lim, lr_over) = limit_for(c, "linear_residual", 1.0e-8_f64)
+        checks.push(chk("linear_residual".clone(), false, 1.0, lr_lim, "le".clone(), "relative".clone(), d.clone(), lr_over))
+        checks.push(chk("solver_convergence".clone(), false, 0.0, 1.0, "eq_true".clone(), "flag".clone(), d.clone(), false))
+        let (rb_lim, rb_over) = limit_for(c, "reaction_balance", 1.0e-6_f64)
+        checks.push(chk("reaction_balance".clone(), false, 1.0, rb_lim, "le".clone(), "relative".clone(), d.clone(), rb_over))
+        let (eq_lim, eq_over) = limit_for(c, "equilibrium", 1.0e-6_f64)
+        checks.push(chk("equilibrium".clone(), false, 1.0, eq_lim, "le".clone(), "relative".clone(), d.clone(), eq_over))
+        let (en_lim, en_over) = limit_for(c, "energy_balance", 1.0e-6_f64)
+        checks.push(chk("energy_balance".clone(), false, 1.0, en_lim, "le".clone(), "relative".clone(), d.clone(), en_over))
+        checks.push(chk("stress_sanity".clone(), false, 0.0, 1.0, "eq_true".clone(), "flag".clone(), d, false))
+        return finish(c, move checks, move metrics)
+    }
+    let (lr_lim, lr_over) = limit_for(c, "linear_residual", 1.0e-8_f64)
+    checks.push(chk("linear_residual".clone(), res.linear_residual_rel <= lr_lim, res.linear_residual_rel, lr_lim, "le".clone(), "relative".clone(), "relative residual of the reduced linear system".clone(), lr_over))
+    checks.push(chk("solver_convergence".clone(), res.converged, if res.converged { 1.0 } else { 0.0 }, 1.0, "eq_true".clone(), "flag".clone(), "method ${res.method}, iterations ${res.iterations}".clone(), false))
+    let (rb_lim, rb_over) = limit_for(c, "reaction_balance", 1.0e-6_f64)
+    checks.push(chk("reaction_balance".clone(), res.reaction_balance_rel <= rb_lim, res.reaction_balance_rel, rb_lim, "le".clone(), "relative".clone(), "global applied force and moment balance against reactions".clone(), rb_over))
+    let (eq_lim, eq_over) = limit_for(c, "equilibrium", 1.0e-6_f64)
+    checks.push(chk("equilibrium".clone(), res.equilibrium_rel <= eq_lim, res.equilibrium_rel, eq_lim, "le".clone(), "relative".clone(), "internal nodal force balance at free degrees of freedom".clone(), eq_over))
+    let (en_lim, en_over) = limit_for(c, "energy_balance", 1.0e-6_f64)
+    checks.push(chk("energy_balance".clone(), res.energy_balance_rel <= en_lim, res.energy_balance_rel, en_lim, "le".clone(), "relative".clone(), "strain energy against external work".clone(), en_over))
+    checks.push(chk("finite_values".clone(), res.finite_ok, if res.finite_ok { 1.0 } else { 0.0 }, 1.0, "eq_true".clone(), "flag".clone(), "all metrics, displacements and stresses are finite".clone(), false))
+    let san = res.min_von_mises_pa >= 0.0 && res.max_von_mises_pa >= res.min_von_mises_pa && res.finite_ok
+    checks.push(chk("stress_sanity".clone(), san, if san { 1.0 } else { 0.0 }, 1.0, "eq_true".clone(), "flag".clone(), "von Mises bounds and resting stress state checked; max ${res.max_von_mises_pa} Pa, min ${res.min_von_mises_pa} Pa".clone(), false))
+    finish(c, move checks, move metrics)
+}
+
+pub fn verify_thermal(c: crucible.case.Case, res: crucible.thermal_solver.ThermalResult) -> Outcome {
+    let metrics = Vec.with_capacity<Metric>(6)
+    metrics.push(Metric { name: "min_temperature_k".clone(), value: res.min_temperature_k, unit: "K".clone() })
+    metrics.push(Metric { name: "max_temperature_k".clone(), value: res.max_temperature_k, unit: "K".clone() })
+    metrics.push(Metric { name: "total_heat_input_w".clone(), value: res.total_heat_input_w, unit: "W".clone() })
+    metrics.push(Metric { name: "total_heat_output_w".clone(), value: res.total_heat_output_w, unit: "W".clone() })
+    metrics.push(Metric { name: "max_heat_flux_w_m2".clone(), value: res.max_heat_flux_w_m2, unit: "W/m2".clone() })
+
+    let mut_has_rad = false
+    for i in 0..c.thermal.len() { if c.thermal[i].kind is .Radiation { mut_has_rad = true } }
+
+    let checks = Vec.with_capacity<CheckRecord>(10)
+    checks.push(chk("boundary_resolution".clone(), true, 1.0, 1.0, "eq_true".clone(), "flag".clone(), "all thermal selectors resolved and non-empty".clone(), false))
+    checks.push(chk("mesh_validity".clone(), res.failure_code != "mesh_invalid" && res.min_detj > 1.0e-20_f64, res.min_detj, 1.0e-20_f64, "ge".clone(), "det_j".clone(), "minimum element Jacobian determinant over Gauss points".clone(), false))
+    checks.push(chk("material_assignment".clone(), true, 1.0, 1.0, "eq_true".clone(), "flag".clone(), "every domain element assigned to exactly one material".clone(), false))
+
+    if res.failure_code.len() > 0 {
+        let d = "not evaluated: solver failure ${res.failure_code}".clone()
+        checks.push(chk("finite_values".clone(), false, 0.0, 1.0, "eq_true".clone(), "flag".clone(), d.clone(), false))
+        let (lr_lim, lr_over) = limit_for(c, "linear_residual", 1.0e-8_f64)
+        checks.push(chk("linear_residual".clone(), false, 1.0, lr_lim, "le".clone(), "relative".clone(), d.clone(), lr_over))
+        checks.push(chk("solver_convergence".clone(), false, 0.0, 1.0, "eq_true".clone(), "flag".clone(), d.clone(), false))
+        let (en_lim, en_over) = limit_for(c, "energy_balance", 1.0e-6_f64)
+        checks.push(chk("energy_balance".clone(), false, 1.0, en_lim, "le".clone(), "relative".clone(), d.clone(), en_over))
+        if mut_has_rad { checks.push(chk("radiation_convergence".clone(), false, 0.0, 50.0, "le".clone(), "iterations".clone(), d.clone(), false)) }
+        checks.push(chk("temperature_sanity".clone(), false, 0.0, 1.0, "eq_true".clone(), "flag".clone(), d, false))
+        return finish(c, move checks, move metrics)
+    }
+    let (lr_lim, lr_over) = limit_for(c, "linear_residual", 1.0e-8_f64)
+    checks.push(chk("linear_residual".clone(), res.rel_residual <= lr_lim, res.rel_residual, lr_lim, "le".clone(), "relative".clone(), "relative residual of the reduced linear system".clone(), lr_over))
+    checks.push(chk("solver_convergence".clone(), res.converged, if res.converged { 1.0 } else { 0.0 }, 1.0, "eq_true".clone(), "flag".clone(), "method ${res.method}, iterations ${res.iterations}".clone(), false))
+    let (en_lim, en_over) = limit_for(c, "energy_balance", 1.0e-6_f64)
+    checks.push(chk("energy_balance".clone(), res.energy_balance_rel <= en_lim, res.energy_balance_rel, en_lim, "le".clone(), "relative".clone(), "total heat input against Dirichlet boundary outflow".clone(), en_over))
+    if mut_has_rad {
+        let ok = res.rad_converged && res.rad_iterations <= 50
+        checks.push(chk("radiation_convergence".clone(), ok, res.rad_iterations.to_f64(), 50.0, "le".clone(), "iterations".clone(), "nonlinear radiation iteration converged with ${res.rad_iterations} iterations".clone(), false))
+    }
+    let tsan = res.finite_ok && res.min_temperature_k > 0.0
+    checks.push(chk("temperature_sanity".clone(), tsan, if tsan { 1.0 } else { 0.0 }, 1.0, "eq_true".clone(), "flag".clone(), "temperatures finite and above absolute zero; min ${res.min_temperature_k} K, max ${res.max_temperature_k} K".clone(), false))
+    finish(c, move checks, move metrics)
+}

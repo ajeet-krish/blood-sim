@@ -1,0 +1,140 @@
+namespace crucible.vvbench
+
+const PLATE_MSH: str = """
+$$MeshFormat
+4.1 0 8
+$$EndMeshFormat
+$$PhysicalNames
+3
+1 3 "left"
+1 2 "right"
+2 1 "plate"
+$$EndPhysicalNames
+$$Entities
+4 4 1 0
+1 0 0 0 0
+2 1 0 0 0
+3 1 1 0 0
+4 0 1 0 0
+1 0 0 0 1 0 0 0 0 0
+2 1 0 0 1 1 0 1 2 0
+3 1 1 0 1 1 0 0 0 0
+4 0 0 0 0 1 0 1 3 0
+1 0 0 0 1 1 0 1 1 4 4 3 2 1
+$$EndEntities
+$$Nodes
+1 4 1 4
+2 1 0 4
+1
+2
+3
+4
+0 0 0
+1 0 0
+1 1 0
+0 1 0
+$$EndNodes
+$$Elements
+3 3 1 3
+1 4 1 1
+1 4 1
+1 2 1 1
+2 2 3
+2 1 3 1
+3 1 2 3 4
+$$EndElements
+"""
+
+const STATIC_PATCH_JSON: str = r#"{"schema":"crucible.case.v2","name":"vv_static_q4_patch","mesh":{"path":"plate.msh","format":"msh41"},"units":{"system":"si"},"analysis":{"type":"static_linear","formulation":"plane_stress","thickness":1.0},"materials":[{"id":"mat","E":1000.0,"nu":0.25}],"assignments":[{"set":"plate","material":"mat"}],"constraints":[{"type":"constraint","set":"left","dofs":["ux"],"value":0.0},{"type":"constraint","nodes":[1],"dofs":["uy"],"value":0.0}],"loads":[{"type":"traction","set":"right","vector":[100.0,0.0]}]}"#
+
+const THERMAL_PATCH_JSON: str = r#"{"schema":"crucible.case.v2","name":"vv_thermal_q4_gradient","mesh":{"path":"plate.msh","format":"msh41"},"units":{"system":"si"},"analysis":{"type":"steady_thermal","formulation":"plane","thickness":1.0},"materials":[{"id":"mat","k":10.0}],"assignments":[{"set":"plate","material":"mat"}],"thermal":[{"type":"temperature","set":"left","value":300.0},{"type":"temperature","set":"right","value":400.0}]}"#
+
+@derive(std.Json)
+struct PackInfo { pub id: str, pub benchmarks: Vec<str> }
+
+@derive(std.Json)
+struct VvListOut { pub schema: str, pub packs: Vec<PackInfo> }
+
+@derive(std.Json)
+struct BenchResult {
+    pub id: str,
+    pub pack: str,
+    pub analysis: str,
+    pub passed: bool,
+    pub value: f64,
+    pub expected: f64,
+    pub tolerance: f64,
+    pub unit: str,
+    pub note: str,
+}
+
+@derive(std.Json)
+struct VvRunOut { pub schema: str, pub packs: Vec<str>, pub results: Vec<BenchResult>, pub passed: u64, pub failed: u64 }
+
+fn bench_list() -> Vec<PackInfo> {
+    let p = Vec.with_capacity<PackInfo>(2)
+    let b1 = Vec.with_capacity<str>(3)
+    b1.push("vv_static_q4_patch_plane_stress".clone())
+    p.push(PackInfo { id: "vv-static-v2".clone(), benchmarks: b1 })
+    let b2 = Vec.with_capacity<str>(1)
+    b2.push("vv_thermal_q4_linear_gradient".clone())
+    p.push(PackInfo { id: "vv-thermal-v2".clone(), benchmarks: b2 })
+    p
+}
+
+pub fn handle_vv(ps: crucible.cli.Parsed) -> Result<str, crucible.cli.CliError> needs { std.sys.Fs } {
+    if ps.flags.contains("list") || (!ps.flags.contains("run") && ps.pos.len() == 0) {
+        let out = VvListOut { schema: "crucible.vv.v2".clone(), packs: bench_list() }
+        return .Ok(std.json.encode(out))
+    }
+    let results = Vec.with_capacity<BenchResult>(4)
+    let msh = mesh.parse_msh(PLATE_MSH)
+    if msh.error is .Some(msg) { return .Err(crucible.cli.CliError { code: "bad_mesh".clone(), message: "vv mesh parse failed: ${msg}".clone(), field: .None, hint: .None, exit_code: 2 }) }
+    // static patch
+    let cr = crucible.case.parse_case_json(STATIC_PATCH_JSON)
+    match cr {
+        .Err(e) => return .Err(crucible.cli.CliError { code: e.code, message: e.message, field: e.field, hint: e.hint, exit_code: 2 }),
+        .Ok(c0) => {
+            let vr = crucible.validate.validate(c0, msh)
+            match vr {
+                .Err(e) => return .Err(crucible.cli.CliError { code: e.code, message: e.message, field: e.field, hint: e.hint, exit_code: 2 }),
+                .Ok(c) => {
+                    let res = crucible.static_solver.solve_static(c, msh)
+                    let out = crucible.verify.verify_static(c, res)
+                    let ok = res.failure_code.len() == 0 && out.verdict != "failed" && (res.max_von_mises_pa - 100.0_f64).abs() < 1.0e-6_f64
+                    results.push(BenchResult { id: "vv_static_q4_patch_plane_stress".clone(), pack: "vv-static-v2".clone(), analysis: "static_linear".clone(), passed: ok, value: res.max_von_mises_pa, expected: 100.0_f64, tolerance: 1.0e-6_f64, unit: "Pa".clone(), note: "uniaxial tension Q4 plane stress patch; von Mises equals applied traction".clone() })
+                }
+            }
+        }
+    }
+    // thermal gradient
+    let cr2 = crucible.case.parse_case_json(THERMAL_PATCH_JSON)
+    match cr2 {
+        .Err(e) => return .Err(crucible.cli.CliError { code: e.code, message: e.message, field: e.field, hint: e.hint, exit_code: 2 }),
+        .Ok(c0) => {
+            let vr = crucible.validate.validate(c0, msh)
+            match vr {
+                .Err(e) => return .Err(crucible.cli.CliError { code: e.code, message: e.message, field: e.field, hint: e.hint, exit_code: 2 }),
+                .Ok(c) => {
+                    let res = crucible.thermal_solver.solve_thermal(c, msh)
+                    let out = crucible.verify.verify_thermal(c, res)
+                    let ok = res.failure_code.len() == 0 && out.verdict != "failed" && (res.max_heat_flux_w_m2 - 1000.0_f64).abs() < 10.0_f64
+                    results.push(BenchResult { id: "vv_thermal_q4_linear_gradient".clone(), pack: "vv-thermal-v2".clone(), analysis: "steady_thermal".clone(), passed: ok, value: res.max_heat_flux_w_m2, expected: 1000.0_f64, tolerance: 10.0_f64, unit: "W/m2".clone(), note: "Q4 steady conduction between 300 K and 400 K across unit length, k = 10".clone() })
+                }
+            }
+        }
+    }
+    let passed: u64 = 0
+    let failed: u64 = 0
+    let fail_ids = Vec.new<str>()
+    for i in 0..results.len() {
+        if results[i].passed { passed += 1 } else { failed += 1; fail_ids.push(results[i].id.clone()) }
+    }
+    if failed > 0 {
+        return .Err(crucible.cli.CliError { code: "verification_failed".clone(), message: "vv benchmarks failed: ${std.text.join(fail_ids, ",")}".clone(), field: .Some("vv".clone()), hint: .Some("run vv --list and inspect the benchmark definitions".clone()), exit_code: 8 })
+    }
+    let packs = Vec.with_capacity<str>(2)
+    packs.push("vv-static-v2".clone()); packs.push("vv-thermal-v2".clone())
+    let out = VvRunOut { schema: "crucible.vv-run.v2".clone(), packs, results, passed, failed }
+    .Ok(std.json.encode(out))
+}

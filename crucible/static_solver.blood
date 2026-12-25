@@ -321,18 +321,27 @@ pub fn solve_static(c: crucible.case.Case, m: mesh.Mesh) -> StaticResult {
             }
         } else {
             let opts = linalg.SolveOptions { max_iter: 4000, tol: 1.0e-10_f64, precond: .Ic0 }
-            let out = linalg.solve_pcg(amat, rhs.view_of(), opts)
-            method = out.method.clone()
-            precond = "ic0".clone()
-            iterations = out.iterations
-            if out.nonfinite {
-                mut_fail_code = "nonfinite".clone(); mut_fail_msg = "solver produced non-finite values".clone()
-            } else if out.singular {
-                mut_fail_code = "singular_system".clone(); mut_fail_msg = "system is singular or not positive definite".clone()
-            } else if !out.converged {
-                mut_fail_code = "nonconverged".clone(); mut_fail_msg = "pcg did not reach tolerance within iteration cap".clone()
+            let out0 = linalg.solve_pcg(amat, rhs.view_of(), opts)
+            if out0.converged && !out0.singular && !out0.nonfinite {
+                method = out0.method.clone()
+                precond = "ic0".clone()
+                iterations = out0.iterations
+                for i in 0..n_free { xred[i] = out0.x[i] }
             } else {
-                for i in 0..n_free { xred[i] = out.x[i] }
+                let opts2 = linalg.SolveOptions { max_iter: 8000, tol: 1.0e-10_f64, precond: .Jacobi }
+                let out1 = linalg.solve_pcg(amat, rhs.view_of(), opts2)
+                method = out1.method.clone()
+                precond = "jacobi".clone()
+                iterations = out1.iterations
+                if out1.nonfinite {
+                    mut_fail_code = "nonfinite".clone(); mut_fail_msg = "solver produced non-finite values".clone()
+                } else if out1.singular {
+                    mut_fail_code = "singular_system".clone(); mut_fail_msg = "system is singular or not positive definite".clone()
+                } else if !out1.converged {
+                    mut_fail_code = "nonconverged".clone(); mut_fail_msg = "pcg did not reach tolerance within iteration cap".clone()
+                } else {
+                    for i in 0..n_free { xred[i] = out1.x[i] }
+                }
             }
         }
     }

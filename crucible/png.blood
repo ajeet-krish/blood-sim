@@ -1,0 +1,164 @@
+namespace crucible.png
+
+fn crc32(data: [u8]) -> u32 {
+    let crc: u32 = 0xffffffffu32
+    for i in 0..data.len() {
+        crc ^= data[i].to_u32()
+        for _ in 0..8u64 {
+            if (crc & 1u32) == 1u32 {
+                crc = (crc >> 1u32) ^ 0xedb88320u32
+            } else {
+                crc = crc >> 1u32
+            }
+        }
+    }
+    crc ^ 0xffffffffu32
+}
+
+fn adler32(data: [u8]) -> u32 {
+    let a: u64 = 1
+    let b: u64 = 0
+    for i in 0..data.len() {
+        a = (a + data[i].to_u64()) % 65521u64
+        b = (b + a) % 65521u64
+    }
+    ((b << 16u64) | a).to_u32()
+}
+
+fn put_be32(mut o: std.bytes.Bytes, v: u32) {
+    o.push_byte(((v >> 24u32) & 255u32).to_u8())
+    o.push_byte(((v >> 16u32) & 255u32).to_u8())
+    o.push_byte(((v >> 8u32) & 255u32).to_u8())
+    o.push_byte((v & 255u32).to_u8())
+}
+
+pub fn chunk(kind: str, data: Vec<u8>) -> Vec<u8> {
+    let o = std.bytes.Bytes.with_capacity(data.len() + 16)
+    put_be32(mut o, data.len().to_u32())
+    o.push_str(kind)
+    o.push_bytes(data.view_of())
+    let all = std.bytes.Bytes.with_capacity(data.len() + 4)
+    all.push_str(kind)
+    all.push_bytes(data.view_of())
+    let crc = crc32(all.view_of())
+    put_be32(mut o, crc)
+    o.into_vec()
+}
+
+pub fn zlib_stored(raw: [u8]) -> Vec<u8> {
+    let o = std.bytes.Bytes.with_capacity(raw.len() + 16)
+    o.push_byte(0x78u8)
+    o.push_byte(0x01u8)
+    let total = raw.len()
+    let off: u64 = 0
+    while off < total {
+        let rem = total - off
+        let blk = if rem > 65535u64 { 65535u64 } else { rem }
+        let last = off + blk >= total
+        o.push_byte(if last { 0x01u8 } else { 0x00u8 })
+        let len = blk.to_u32()
+        o.push_byte((len & 255u32).to_u8())
+        o.push_byte(((len >> 8u32) & 255u32).to_u8())
+        let nlen = len ^ 0xffffu32
+        o.push_byte((nlen & 255u32).to_u8())
+        o.push_byte(((nlen >> 8u32) & 255u32).to_u8())
+        o.push_bytes(raw[off..off + blk])
+        off += blk
+    }
+    if total == 0 {
+        o.push_byte(0x01u8); o.push_byte(0u8); o.push_byte(0u8); o.push_byte(0xffu8); o.push_byte(0xffu8)
+    }
+    put_be32(mut o, adler32(raw))
+    o.into_vec()
+}
+
+fn set_px(mut img: Vec<u8>, w: u64, h: u64, x: i64, y: i64, r: u8, g: u8, b: u8) {
+    if x < 0 || y < 0 { return }
+    let xu = x.to_u64()
+    let yu = y.to_u64()
+    if xu >= w || yu >= h { return }
+    let idx = (yu * w + xu) * 3
+    img[idx] = r; img[idx + 1] = g; img[idx + 2] = b
+}
+
+fn filled_rect(mut img: Vec<u8>, w: u64, h: u64, x0: i64, y0: i64, x1: i64, y1: i64, r: u8, g: u8, b: u8) {
+    for y in y0..=y1 {
+        for x in x0..=x1 {
+            set_px(mut img, w, h, x, y, r, g, b)
+        }
+    }
+}
+
+pub fn scatter_png(xs: [f64], ys: [f64], vals: [f64], width: u64, height: u64) -> Vec<u8> {
+    let w = width
+    let h = height
+    let img = Vec.filled(w * h * 3, 250u8)
+    let left: i64 = 48
+    let right: i64 = w.to_i64() - 20
+    let top: i64 = 20
+    let bottom: i64 = h.to_i64() - 36
+    // border
+    filled_rect(mut img, w, h, left, top, right, top, 40, 40, 40)
+    filled_rect(mut img, w, h, left, bottom, right, bottom, 40, 40, 40)
+    filled_rect(mut img, w, h, left, top, left, bottom, 40, 40, 40)
+    filled_rect(mut img, w, h, right, top, right, bottom, 40, 40, 40)
+    let n = xs.len()
+    if n > 0 {
+        let minx = xs[0]; let maxx = xs[0]; let miny = ys[0]; let maxy = ys[0]
+        let minv = vals[0]; let maxv = vals[0]
+        for i in 1..n {
+            if xs[i] < minx { minx = xs[i] }
+            if xs[i] > maxx { maxx = xs[i] }
+            if ys[i] < miny { miny = ys[i] }
+            if ys[i] > maxy { maxy = ys[i] }
+            if vals[i] < minv { minv = vals[i] }
+            if vals[i] > maxv { maxv = vals[i] }
+        }
+        let dx = if maxx > minx { maxx - minx } else { 1.0_f64 }
+        let dy = if maxy > miny { maxy - miny } else { 1.0_f64 }
+        let dv = if maxv > minv { maxv - minv } else { 1.0_f64 }
+        let spans_x = (right - left).to_f64()
+        let spans_y = (bottom - top).to_f64()
+        for i in 0..n {
+            let fx = (xs[i] - minx) / dx
+            let fy = (ys[i] - miny) / dy
+            let fv = (vals[i] - minv) / dv
+            let fvc = if fv < 0.0 { 0.0 } else if fv > 1.0 { 1.0 } else { fv }
+            let px = left.to_f64() + fx * spans_x
+            let py = bottom.to_f64() - fy * spans_y
+            let ci = px.to_i64()
+            let cj = py.to_i64()
+            let r = (fvc * 255.0_f64).to_u8()
+            let b = ((1.0_f64 - fvc) * 255.0_f64).to_u8()
+            let g = (80.0_f64 * (1.0_f64 - (2.0_f64 * fvc - 1.0_f64).abs())).to_u8()
+            filled_rect(mut img, w, h, ci - 2, cj - 2, ci + 2, cj + 2, r, g, b)
+        }
+    }
+    // raw scanlines
+    let raw = Vec.with_capacity(h * (w * 3 + 1))
+    for y in 0..h {
+        raw.push(0u8)
+        let base = y * w * 3
+        for k in 0..(w * 3) { raw.push(img[base + k]) }
+    }
+    let out = std.bytes.Bytes.with_capacity(256 + raw.len())
+    out.push_byte(137u8); out.push_byte(80u8); out.push_byte(78u8); out.push_byte(71u8)
+    out.push_byte(13u8); out.push_byte(10u8); out.push_byte(26u8); out.push_byte(10u8)
+    let ihdr = std.bytes.Bytes.with_capacity(13)
+    put_be32(mut ihdr, w.to_u32())
+    put_be32(mut ihdr, h.to_u32())
+    ihdr.push_byte(8u8); ihdr.push_byte(2u8); ihdr.push_byte(0u8); ihdr.push_byte(0u8); ihdr.push_byte(0u8)
+    out.push_bytes(chunk("IHDR", ihdr.into_vec()))
+    out.push_bytes(chunk("IDAT", zlib_stored(raw.view_of())))
+    out.push_bytes(chunk("IEND", Vec.new<u8>()))
+    out.into_vec()
+}
+
+test "test_png_signature" {
+    let xs = [0.0_f64, 1.0, 0.5]
+    let ys = [0.0_f64, 1.0, 0.5]
+    let vs = [1.0_f64, 2.0, 3.0]
+    let p = scatter_png(xs, ys, vs, 64, 48)
+    assert p.len() > 100
+    assert p[0] == 137 && p[1] == 80 && p[2] == 78 && p[3] == 71
+}

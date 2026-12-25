@@ -649,9 +649,19 @@ fn solve_reduced(amat: linalg.Csr, rhs: Vec<f64>, n_free: u64, mut x: Vec<f64>, 
         }
     } else {
         let opts = linalg.SolveOptions { max_iter: 4000, tol: 1.0e-10_f64, precond: .Ic0 }
-        let out = linalg.solve_pcg(amat, rhs.view_of(), opts)
+        let out0 = linalg.solve_pcg(amat, rhs.view_of(), opts)
+        if out0.converged && !out0.singular && !out0.nonfinite {
+            method = out0.method.clone()
+            precond = "ic0".clone()
+            iterations = out0.iterations
+            lin_rel = out0.rel_residual
+            for i in 0..n_free { x[i] = out0.x[i] }
+            return "".clone()
+        }
+        let opts2 = linalg.SolveOptions { max_iter: 8000, tol: 1.0e-10_f64, precond: .Jacobi }
+        let out = linalg.solve_pcg(amat, rhs.view_of(), opts2)
         method = out.method.clone()
-        precond = "ic0".clone()
+        precond = "jacobi".clone()
         iterations = out.iterations
         lin_rel = out.rel_residual
         if out.nonfinite { return "nonfinite".clone() }
