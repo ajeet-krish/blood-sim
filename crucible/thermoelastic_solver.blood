@@ -1,0 +1,275 @@
+namespace crucible.thermoelastic
+
+// One-way linear thermoelastic solver for 2D Q4 plane stress/strain.
+// Assembles consistent thermal equivalent nodal loads f_th = int B^T D eps_th dV
+// and recovers thermal-strain-corrected stress sigma = D (B u - eps_th).
+
+pub struct ThermoelasticOutcome {
+    pub disp: Vec<f64>
+    pub elem_sxx: Vec<f64>
+    pub elem_syy: Vec<f64>
+    pub elem_sxy: Vec<f64>
+    pub elem_vm: Vec<f64>
+    pub max_disp_m: f64
+    pub max_vm_pa: f64
+    pub rel_residual: f64
+    pub method: str
+    pub failure_code: str
+}
+
+fn q4_shape(xi: f64, eta: f64, mut n: [f64; 4], mut dn: [f64; 8]) {
+    let xs: [f64; 4] = [-1.0, 1.0, 1.0, -1.0]
+    let es: [f64; 4] = [-1.0, -1.0, 1.0, 1.0]
+    for i in 0..4u64 {
+        n[i] = 0.25_f64 * (1.0_f64 + xs[i] * xi) * (1.0_f64 + es[i] * eta)
+        dn[i * 2u64] = 0.25_f64 * xs[i] * (1.0_f64 + es[i] * eta)
+        dn[i * 2u64 + 1u64] = 0.25_f64 * (1.0_f64 + xs[i] * xi) * es[i]
+    }
+}
+
+fn elastic_d2(E: f64, nu: f64, plane_stress: bool) -> [f64; 9] {
+    let d: [f64; 9] = [0.0_f64; 9]
+    if plane_stress {
+        let f = E / (1.0_f64 - nu * nu)
+        d[0] = f; d[1] = f * nu
+        d[3] = f * nu; d[4] = f
+        d[8] = f * (1.0_f64 - nu) * 0.5_f64
+    } else {
+        let f = E / ((1.0_f64 + nu) * (1.0_f64 - 2.0_f64 * nu))
+        d[0] = f * (1.0_f64 - nu); d[1] = f * nu
+        d[3] = f * nu; d[4] = f * (1.0_f64 - nu)
+        d[8] = f * (1.0_f64 - 2.0_f64 * nu) * 0.5_f64
+    }
+    d
+}
+
+pub fn solve_thermoelastic_q4(
+    m: mesh.Mesh,
+    E: f64,
+    nu: f64,
+    alpha_per_k: f64,
+    thickness: f64,
+    plane_stress: bool,
+    nodal_temp_k: [f64],
+    t_ref_k: f64,
+    fixed_dofs: [bool],
+    fixed_vals: [f64],
+) -> ThermoelasticOutcome {
+    let nnodes = m.nodes.len()
+    let ndof_total = nnodes * 2u64
+    let dof_map = Vec.filled(ndof_total, -1i64)
+    let n_free: u64 = 0
+    for i in 0..ndof_total {
+        if i >= fixed_dofs.len() || !fixed_dofs[i] {
+            dof_map[i] = n_free.to_i64()
+            n_free += 1u64
+        }
+    }
+    let u_full = Vec.filled(ndof_total, 0.0_f64)
+    for i in 0..ndof_total {
+        if i < fixed_dofs.len() && fixed_dofs[i] && i < fixed_vals.len() {
+            u_full[i] = fixed_vals[i]
+        }
+    }
+
+    let dmat = elastic_d2(E, nu, plane_stress)
+    let eth_scale = if plane_stress { alpha_per_k } else { alpha_per_k * (1.0_f64 + nu) }
+    let g = 0.5773502691896257_f64
+    let gx: [f64; 4] = [-g, g, g, -g]
+    let ge: [f64; 4] = [-g, -g, g, g]
+    let kt = Vec.new<linalg.Triplet>()
+    let rhs = Vec.filled(n_free, 0.0_f64)
+
+    for ei in 0..m.elements.len() {
+        let el = m.elements[ei]
+        if !(el.kind is .Quad4) { continue }
+        let coords: [f64; 8] = [0.0_f64; 8]
+        let tnode: [f64; 4] = [0.0_f64; 4]
+        for a in 0..4u64 {
+            let ni = el.nodes[a]
+            let p = m.nodes[ni]
+            coords[a * 2u64] = p[0]
+            coords[a * 2u64 + 1u64] = p[1]
+            tnode[a] = if ni < nodal_temp_k.len() { nodal_temp_k[ni] } else { t_ref_k }
+        }
+        let ke: [f64; 64] = [0.0_f64; 64]
+        let fe: [f64; 8] = [0.0_f64; 8]
+        let n: [f64; 4] = [0.0_f64; 4]
+        let dn: [f64; 8] = [0.0_f64; 8]
+        let dndx: [f64; 4] = [0.0_f64; 4]
+        let dndy: [f64; 4] = [0.0_f64; 4]
+        let bcol: [f64; 24] = [0.0_f64; 24]
+        let dbcol: [f64; 24] = [0.0_f64; 24]
+        for gp in 0..4u64 {
+            q4_shape(gx[gp], ge[gp], mut n, mut dn)
+            let j00 = 0.0_f64; let j01 = 0.0_f64; let j10 = 0.0_f64; let j11 = 0.0_f64
+            let dt = 0.0_f64
+            for a in 0..4u64 {
+                let gi = a * 2u64
+                j00 += dn[gi] * coords[gi]
+                j01 += dn[gi] * coords[gi + 1u64]
+                j10 += dn[gi + 1u64] * coords[gi]
+                j11 += dn[gi + 1u64] * coords[gi + 1u64]
+                dt += n[a] * (tnode[a] - t_ref_k)
+            }
+            let det = j00 * j11 - j01 * j10
+            let inv_det = 1.0_f64 / det
+            let i00 = j11 * inv_det; let i01 = -j01 * inv_det
+            let i10 = -j10 * inv_det; let i11 = j00 * inv_det
+            for a in 0..4u64 {
+                let gi = a * 2u64
+                dndx[a] = i00 * dn[gi] + i01 * dn[gi + 1u64]
+                dndy[a] = i10 * dn[gi] + i11 * dn[gi + 1u64]
+            }
+            for k in 0..24u64 { bcol[k] = 0.0_f64; dbcol[k] = 0.0_f64 }
+            for a in 0..4u64 {
+                let b = a * 6u64
+                bcol[b] = dndx[a]
+                bcol[b + 2u64] = dndy[a]
+                bcol[b + 4u64] = dndy[a]
+                bcol[b + 5u64] = dndx[a]
+            }
+            for a in 0..8u64 {
+                for r in 0..3u64 {
+                    dbcol[a * 3u64 + r] = dmat[r * 3u64] * bcol[a * 3u64]
+                        + dmat[r * 3u64 + 1u64] * bcol[a * 3u64 + 1u64]
+                        + dmat[r * 3u64 + 2u64] * bcol[a * 3u64 + 2u64]
+                }
+            }
+            let eth = eth_scale * dt
+            let s_th0 = dmat[0] * eth + dmat[1] * eth
+            let s_th1 = dmat[3] * eth + dmat[4] * eth
+            let wdet = det.abs() * thickness
+            for a in 0..8u64 {
+                fe[a] += wdet * (bcol[a * 3u64] * s_th0 + bcol[a * 3u64 + 1u64] * s_th1)
+                for b in 0..8u64 {
+                    let s = bcol[a * 3u64] * dbcol[b * 3u64]
+                        + bcol[a * 3u64 + 1u64] * dbcol[b * 3u64 + 1u64]
+                        + bcol[a * 3u64 + 2u64] * dbcol[b * 3u64 + 2u64]
+                    ke[a * 8u64 + b] += wdet * s
+                }
+            }
+        }
+        for a in 0..8u64 {
+            let ga = el.nodes[a / 2u64] * 2u64 + (a % 2u64)
+            let fa = dof_map[ga]
+            if fa < 0 { continue }
+            rhs[fa.to_u64()] += fe[a]
+            for b in 0..8u64 {
+                let gb = el.nodes[b / 2u64] * 2u64 + (b % 2u64)
+                let fb = dof_map[gb]
+                if fb >= 0 {
+                    kt.push(linalg.Triplet { row: fa.to_u64(), col: fb.to_u64(), val: ke[a * 8u64 + b] })
+                } else {
+                    rhs[fa.to_u64()] -= ke[a * 8u64 + b] * u_full[gb]
+                }
+            }
+        }
+    }
+
+    let method = "sparse_ldlt".clone()
+    let rel_res = 0.0_f64
+    let fail_code = "".clone()
+    if n_free > 0 {
+        let amat = linalg.build_csr(n_free, mut kt)
+        let out = if n_free <= 4000u64 {
+            linalg.solve_sparse_ldlt(amat, rhs.view_of())
+        } else {
+            linalg.solve_pcg(amat, rhs.view_of(), linalg.SolveOptions { max_iter: 4000u64, tol: 1.0e-10_f64, precond: .Amg })
+        }
+        method = out.method.clone()
+        rel_res = out.rel_residual
+        if out.nonfinite {
+            fail_code = "nonfinite".clone()
+        } else if out.singular {
+            fail_code = "singular_system".clone()
+        } else if !out.converged {
+            fail_code = "nonconverged".clone()
+        } else {
+            for i in 0..ndof_total {
+                if dof_map[i] >= 0 { u_full[i] = out.x[dof_map[i].to_u64()] }
+            }
+        }
+    }
+
+    let max_disp = 0.0_f64
+    for i in 0..nnodes {
+        let ux = u_full[i * 2u64]
+        let uy = u_full[i * 2u64 + 1u64]
+        let mag = (ux * ux + uy * uy).sqrt()
+        if mag > max_disp { max_disp = mag }
+    }
+
+    let esxx = Vec.new<f64>()
+    let esyy = Vec.new<f64>()
+    let esxy = Vec.new<f64>()
+    let evm = Vec.new<f64>()
+    let max_vm = 0.0_f64
+    let n0: [f64; 4] = [0.0_f64; 4]
+    let dn0: [f64; 8] = [0.0_f64; 8]
+    q4_shape(0.0_f64, 0.0_f64, mut n0, mut dn0)
+    for ei in 0..m.elements.len() {
+        let el = m.elements[ei]
+        if !(el.kind is .Quad4) { continue }
+        let coords: [f64; 8] = [0.0_f64; 8]
+        let ue: [f64; 8] = [0.0_f64; 8]
+        let dt = 0.0_f64
+        for a in 0..4u64 {
+            let ni = el.nodes[a]
+            let p = m.nodes[ni]
+            coords[a * 2u64] = p[0]
+            coords[a * 2u64 + 1u64] = p[1]
+            ue[a * 2u64] = u_full[ni * 2u64]
+            ue[a * 2u64 + 1u64] = u_full[ni * 2u64 + 1u64]
+            let tv = if ni < nodal_temp_k.len() { nodal_temp_k[ni] } else { t_ref_k }
+            dt += n0[a] * (tv - t_ref_k)
+        }
+        let j00 = 0.0_f64; let j01 = 0.0_f64; let j10 = 0.0_f64; let j11 = 0.0_f64
+        for a in 0..4u64 {
+            let gi = a * 2u64
+            j00 += dn0[gi] * coords[gi]
+            j01 += dn0[gi] * coords[gi + 1u64]
+            j10 += dn0[gi + 1u64] * coords[gi]
+            j11 += dn0[gi + 1u64] * coords[gi + 1u64]
+        }
+        let inv_det = 1.0_f64 / (j00 * j11 - j01 * j10)
+        let i00 = j11 * inv_det; let i01 = -j01 * inv_det
+        let i10 = -j10 * inv_det; let i11 = j00 * inv_det
+        let exx = 0.0_f64; let eyy = 0.0_f64; let gxy = 0.0_f64
+        for a in 0..4u64 {
+            let gi = a * 2u64
+            let dndx = i00 * dn0[gi] + i01 * dn0[gi + 1u64]
+            let dndy = i10 * dn0[gi] + i11 * dn0[gi + 1u64]
+            exx += dndx * ue[gi]
+            eyy += dndy * ue[gi + 1u64]
+            gxy += dndy * ue[gi] + dndx * ue[gi + 1u64]
+        }
+        let eth = eth_scale * dt
+        let mx = exx - eth
+        let my = eyy - eth
+        let sxx = dmat[0] * mx + dmat[1] * my
+        let syy = dmat[3] * mx + dmat[4] * my
+        let sxy = dmat[8] * gxy
+        let vm = if plane_stress {
+            (sxx * sxx - sxx * syy + syy * syy + 3.0_f64 * sxy * sxy).sqrt()
+        } else {
+            let szz = nu * (sxx + syy) - E * alpha_per_k * dt
+            (0.5_f64 * ((sxx - syy) * (sxx - syy) + (syy - szz) * (syy - szz) + (szz - sxx) * (szz - sxx)) + 3.0_f64 * sxy * sxy).sqrt()
+        }
+        if vm > max_vm { max_vm = vm }
+        esxx.push(sxx); esyy.push(syy); esxy.push(sxy); evm.push(vm)
+    }
+
+    ThermoelasticOutcome {
+        disp: u_full,
+        elem_sxx: esxx,
+        elem_syy: esyy,
+        elem_sxy: esxy,
+        elem_vm: evm,
+        max_disp_m: max_disp,
+        max_vm_pa: max_vm,
+        rel_residual: rel_res,
+        method,
+        failure_code: fail_code,
+    }
+}

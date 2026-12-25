@@ -1,0 +1,106 @@
+namespace crucible.multiphysics_tests
+
+fn build_rect_q4(nx: u64, ny: u64, lx: f64, ly: f64) -> mesh.Mesh {
+    let m = mesh.empty()
+    for j in 0..(ny + 1u64) {
+        let y = ly * (j.to_f64() / ny.to_f64())
+        for i in 0..(nx + 1u64) {
+            let x = lx * (i.to_f64() / nx.to_f64())
+            m.nodes.push([x, y, 0.0_f64])
+        }
+    }
+    let stride = nx + 1u64
+    for j in 0..ny {
+        for i in 0..nx {
+            let n0 = j * stride + i
+            let n1 = n0 + 1u64
+            let n2 = n1 + stride
+            let n3 = n0 + stride
+            m.elements.push(mesh.Element {
+                kind: .Quad4,
+                nodes: [n0, n1, n2, n3, 0, 0, 0, 0, 0, 0],
+                nn: 4,
+                dim: 2,
+            })
+        }
+    }
+    m
+}
+
+test "test_modal_q4_slender_cantilever" {
+    let lx = 1.0_f64
+    let h = 0.05_f64
+    let t = 0.01_f64
+    let E = 200.0e9_f64
+    let nu = 0.3_f64
+    let rho = 7850.0_f64
+    let m = build_rect_q4(40u64, 2u64, lx, h)
+    let fixed = Vec.filled(m.nodes.len() * 2u64, false)
+    for ni in 0..m.nodes.len() {
+        if m.nodes[ni][0] < 1.0e-12_f64 {
+            fixed[ni * 2u64] = true
+            fixed[ni * 2u64 + 1u64] = true
+        }
+    }
+    let (k_mat, m_mat, _, n_free) = crucible.modal.assemble_q4_km(m, E, nu, rho, t, true, fixed.view_of())
+    assert n_free > 0
+    let out = crucible.modal.solve_modal_free(k_mat, m_mat, 3u64, 80u64, 1.0e-11_f64)
+    assert out.converged
+    assert out.failure_code.is_empty()
+    assert out.max_eigenpair_residual < 1.0e-6_f64
+    assert out.max_m_ortho_error < 1.0e-6_f64
+
+    // Euler-Bernoulli first cantilever bending mode: f1 = (1.875104^2 / (2*pi*L^2)) * sqrt(E*I/(rho*A)).
+    let area = h * t
+    let inertia = t * h * h * h / 12.0_f64
+    let beta1 = 1.875104_f64
+    let f_eb = (beta1 * beta1 / (2.0_f64 * 3.14159265358979323846_f64 * lx * lx)) * (E * inertia / (rho * area)).sqrt()
+    let rel_err = (out.frequencies_hz[0] - f_eb).abs() / f_eb
+    assert rel_err < 0.12_f64
+    assert out.frequencies_hz[1] > out.frequencies_hz[0]
+}
+
+test "test_thermoelastic_q4_constrained_and_free_bar" {
+    let lx = 1.0_f64
+    let h = 0.2_f64
+    let E = 200.0e9_f64
+    let nu = 0.3_f64
+    let alpha = 1.2e-5_f64
+    let t_ref = 300.0_f64
+    let dt = 100.0_f64
+    let m = build_rect_q4(4u64, 1u64, lx, h)
+    let temps = Vec.filled(m.nodes.len(), t_ref + dt)
+
+    // Case 1: Fully constrained plate -> sigma_xx = sigma_yy = -E*alpha*dT / (1 - nu).
+    let fix_all = Vec.filled(m.nodes.len() * 2u64, true)
+    let vals_zero = Vec.filled(m.nodes.len() * 2u64, 0.0_f64)
+    let r1 = crucible.thermoelastic.solve_thermoelastic_q4(m, E, nu, alpha, 1.0_f64, true, temps.view_of(), t_ref, fix_all.view_of(), vals_zero.view_of())
+    assert r1.failure_code.is_empty()
+    let s_exact = -E * alpha * dt / (1.0_f64 - nu)
+    for ei in 0..r1.elem_sxx.len() {
+        assert (r1.elem_sxx[ei] - s_exact).abs() / s_exact.abs() < 1.0e-10_f64
+        assert (r1.elem_syy[ei] - s_exact).abs() / s_exact.abs() < 1.0e-10_f64
+        assert r1.elem_sxy[ei].abs() < 1.0e-6_f64
+    }
+
+    // Case 2: Statically determinate free expansion -> zero stress, ux = alpha*dT*L at right edge.
+    let fix_det = Vec.filled(m.nodes.len() * 2u64, false)
+    for ni in 0..m.nodes.len() {
+        if m.nodes[ni][0] < 1.0e-12_f64 {
+            fix_det[ni * 2u64] = true
+            if m.nodes[ni][1] < 1.0e-12_f64 {
+                fix_det[ni * 2u64 + 1u64] = true
+            }
+        }
+    }
+    let r2 = crucible.thermoelastic.solve_thermoelastic_q4(m, E, nu, alpha, 1.0_f64, true, temps.view_of(), t_ref, fix_det.view_of(), vals_zero.view_of())
+    assert r2.failure_code.is_empty()
+    assert r2.max_vm_pa < 1.0e-3_f64
+    let ux_exact = alpha * dt * lx
+    for ni in 0..m.nodes.len() {
+        if (m.nodes[ni][0] - lx).abs() < 1.0e-12_f64 {
+            let ux = r2.disp[ni * 2u64]
+            assert (ux - ux_exact).abs() / ux_exact < 1.0e-10_f64
+        }
+    }
+}

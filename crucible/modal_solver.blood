@@ -1,0 +1,438 @@
+namespace crucible.modal
+
+// Pure Blood modal eigensolver (subspace iteration with shift-invert LDLt/AMG
+// and dense Jacobi Rayleigh-Ritz extraction) plus consistent mass assembly.
+
+const PI: f64 = 3.14159265358979323846_f64
+
+pub struct ModalOutcome {
+    pub eigenvalues: Vec<f64>
+    pub frequencies_hz: Vec<f64>
+    pub modes: Vec<Vec<f64>>
+    pub iterations: u64
+    pub max_eigenpair_residual: f64
+    pub max_m_ortho_error: f64
+    pub converged: bool
+    pub method: str
+    pub failure_code: str
+}
+
+fn plane_q4_shape(xi: f64, eta: f64, mut n: [f64; 4], mut dn: [f64; 8]) {
+    let xs: [f64; 4] = [-1.0, 1.0, 1.0, -1.0]
+    let es: [f64; 4] = [-1.0, -1.0, 1.0, 1.0]
+    for i in 0..4u64 {
+        n[i] = 0.25_f64 * (1.0_f64 + xs[i] * xi) * (1.0_f64 + es[i] * eta)
+        dn[i * 2u64] = 0.25_f64 * xs[i] * (1.0_f64 + es[i] * eta)
+        dn[i * 2u64 + 1u64] = 0.25_f64 * (1.0_f64 + xs[i] * xi) * es[i]
+    }
+}
+
+fn plane_elastic_d(E: f64, nu: f64, plane_stress: bool) -> [f64; 9] {
+    let d: [f64; 9] = [0.0_f64; 9]
+    if plane_stress {
+        let f = E / (1.0_f64 - nu * nu)
+        d[0] = f; d[1] = f * nu
+        d[3] = f * nu; d[4] = f
+        d[8] = f * (1.0_f64 - nu) * 0.5_f64
+    } else {
+        let f = E / ((1.0_f64 + nu) * (1.0_f64 - 2.0_f64 * nu))
+        d[0] = f * (1.0_f64 - nu); d[1] = f * nu
+        d[3] = f * nu; d[4] = f * (1.0_f64 - nu)
+        d[8] = f * (1.0_f64 - 2.0_f64 * nu) * 0.5_f64
+    }
+    d
+}
+
+// Assemble reduced symmetric stiffness K and consistent mass M for a Q4 mesh.
+pub fn assemble_q4_km(
+    m: mesh.Mesh,
+    E: f64,
+    nu: f64,
+    rho: f64,
+    thickness: f64,
+    plane_stress: bool,
+    fixed_dofs: [bool],
+) -> (linalg.Csr, linalg.Csr, Vec<i64>, u64) {
+    let nnodes = m.nodes.len()
+    let ndof_total = nnodes * 2u64
+    let dof_map = Vec.filled(ndof_total, -1i64)
+    let n_free: u64 = 0
+    for i in 0..ndof_total {
+        if i >= fixed_dofs.len() || !fixed_dofs[i] {
+            dof_map[i] = n_free.to_i64()
+            n_free += 1u64
+        }
+    }
+    let dmat = plane_elastic_d(E, nu, plane_stress)
+    let g = 0.5773502691896257_f64
+    let gx: [f64; 4] = [-g, g, g, -g]
+    let ge: [f64; 4] = [-g, -g, g, g]
+    let kt = Vec.new<linalg.Triplet>()
+    let mt = Vec.new<linalg.Triplet>()
+    for ei in 0..m.elements.len() {
+        let el = m.elements[ei]
+        if !(el.kind is .Quad4) { continue }
+        let coords: [f64; 8] = [0.0_f64; 8]
+        for a in 0..4u64 {
+            let p = m.nodes[el.nodes[a]]
+            coords[a * 2u64] = p[0]
+            coords[a * 2u64 + 1u64] = p[1]
+        }
+        let ke: [f64; 64] = [0.0_f64; 64]
+        let me: [f64; 64] = [0.0_f64; 64]
+        let n: [f64; 4] = [0.0_f64; 4]
+        let dn: [f64; 8] = [0.0_f64; 8]
+        let dndx: [f64; 4] = [0.0_f64; 4]
+        let dndy: [f64; 4] = [0.0_f64; 4]
+        let bcol: [f64; 24] = [0.0_f64; 24]
+        let dbcol: [f64; 24] = [0.0_f64; 24]
+        for gp in 0..4u64 {
+            plane_q4_shape(gx[gp], ge[gp], mut n, mut dn)
+            let j00 = 0.0_f64; let j01 = 0.0_f64; let j10 = 0.0_f64; let j11 = 0.0_f64
+            for a in 0..4u64 {
+                let gi = a * 2u64
+                j00 += dn[gi] * coords[gi]
+                j01 += dn[gi] * coords[gi + 1u64]
+                j10 += dn[gi + 1u64] * coords[gi]
+                j11 += dn[gi + 1u64] * coords[gi + 1u64]
+            }
+            let det = j00 * j11 - j01 * j10
+            let inv_det = 1.0_f64 / det
+            let i00 = j11 * inv_det; let i01 = -j01 * inv_det
+            let i10 = -j10 * inv_det; let i11 = j00 * inv_det
+            for a in 0..4u64 {
+                let gi = a * 2u64
+                dndx[a] = i00 * dn[gi] + i01 * dn[gi + 1u64]
+                dndy[a] = i10 * dn[gi] + i11 * dn[gi + 1u64]
+            }
+            for k in 0..24u64 { bcol[k] = 0.0_f64; dbcol[k] = 0.0_f64 }
+            for a in 0..4u64 {
+                let b = a * 6u64
+                bcol[b] = dndx[a]
+                bcol[b + 2u64] = dndy[a]
+                bcol[b + 4u64] = dndy[a]
+                bcol[b + 5u64] = dndx[a]
+            }
+            for a in 0..8u64 {
+                for r in 0..3u64 {
+                    dbcol[a * 3u64 + r] = dmat[r * 3u64] * bcol[a * 3u64]
+                        + dmat[r * 3u64 + 1u64] * bcol[a * 3u64 + 1u64]
+                        + dmat[r * 3u64 + 2u64] * bcol[a * 3u64 + 2u64]
+                }
+            }
+            let wdet = det.abs() * thickness
+            for a in 0..8u64 {
+                for b in 0..8u64 {
+                    let s = bcol[a * 3u64] * dbcol[b * 3u64]
+                        + bcol[a * 3u64 + 1u64] * dbcol[b * 3u64 + 1u64]
+                        + bcol[a * 3u64 + 2u64] * dbcol[b * 3u64 + 2u64]
+                    ke[a * 8u64 + b] += wdet * s
+                }
+            }
+            for a in 0..4u64 {
+                for b in 0..4u64 {
+                    let mval = rho * wdet * n[a] * n[b]
+                    let r0 = a * 2u64
+                    let c0 = b * 2u64
+                    me[r0 * 8u64 + c0] += mval
+                    me[(r0 + 1u64) * 8u64 + (c0 + 1u64)] += mval
+                }
+            }
+        }
+        for a in 0..8u64 {
+            let gdof_a = el.nodes[a / 2u64] * 2u64 + (a % 2u64)
+            let fa = dof_map[gdof_a]
+            if fa < 0 { continue }
+            for b in 0..8u64 {
+                let gdof_b = el.nodes[b / 2u64] * 2u64 + (b % 2u64)
+                let fb = dof_map[gdof_b]
+                if fb < 0 { continue }
+                kt.push(linalg.Triplet { row: fa.to_u64(), col: fb.to_u64(), val: ke[a * 8u64 + b] })
+                let mv = me[a * 8u64 + b]
+                if mv != 0.0_f64 {
+                    mt.push(linalg.Triplet { row: fa.to_u64(), col: fb.to_u64(), val: mv })
+                }
+            }
+        }
+    }
+    (linalg.build_csr(n_free, mut kt), linalg.build_csr(n_free, mut mt), dof_map, n_free)
+}
+
+// Cyclic Jacobi symmetric eigensolver for small dense n x n matrices.
+// Returns eigenvalues sorted ascending and eigenvectors stored column-major: v[col * n + row].
+pub fn jacobi_sym_eig(a_in: [f64], n: u64) -> (Vec<f64>, Vec<f64>) {
+    let a = Vec.with_capacity<f64>(n * n)
+    for i in 0..(n * n) { a.push(a_in[i]) }
+    let v = Vec.filled(n * n, 0.0_f64)
+    for i in 0..n { v[i * n + i] = 1.0_f64 }
+    let max_sweeps: u64 = 60
+    for _ in 0..max_sweeps {
+        let max_off = 0.0_f64
+        for p in 0..n {
+            for q in (p + 1u64)..n {
+                let apq = a[p * n + q].abs()
+                if apq > max_off { max_off = apq }
+            }
+        }
+        if max_off <= 1.0e-14_f64 { break }
+        for p in 0..n {
+            for q in (p + 1u64)..n {
+                let apq = a[p * n + q]
+                if apq.abs() <= 1.0e-15_f64 { continue }
+                let app = a[p * n + p]
+                let aqq = a[q * n + q]
+                let tau = (aqq - app) / (2.0_f64 * apq)
+                let t = if tau >= 0.0_f64 {
+                    1.0_f64 / (tau + (1.0_f64 + tau * tau).sqrt())
+                } else {
+                    -1.0_f64 / (-tau + (1.0_f64 + tau * tau).sqrt())
+                }
+                let c = 1.0_f64 / (1.0_f64 + t * t).sqrt()
+                let s = t * c
+                a[p * n + p] = app - t * apq
+                a[q * n + q] = aqq + t * apq
+                a[p * n + q] = 0.0_f64
+                a[q * n + p] = 0.0_f64
+                for r in 0..n {
+                    if r != p && r != q {
+                        let arp = a[r * n + p]
+                        let arq = a[r * n + q]
+                        let np = c * arp - s * arq
+                        let nq = s * arp + c * arq
+                        a[r * n + p] = np; a[p * n + r] = np
+                        a[r * n + q] = nq; a[q * n + r] = nq
+                    }
+                }
+                for r in 0..n {
+                    let vrp = v[p * n + r]
+                    let vrq = v[q * n + r]
+                    v[p * n + r] = c * vrp - s * vrq
+                    v[q * n + r] = s * vrp + c * vrq
+                }
+            }
+        }
+    }
+    let evals = Vec.with_capacity<f64>(n)
+    for i in 0..n { evals.push(a[i * n + i]) }
+    // Deterministic selection sort ascending.
+    for i in 0..n {
+        let best = i
+        for j in (i + 1u64)..n {
+            if evals[j] < evals[best] { best = j }
+        }
+        if best != i {
+            let te = evals[i]; evals[i] = evals[best]; evals[best] = te
+            for r in 0..n {
+                let tv = v[i * n + r]
+                v[i * n + r] = v[best * n + r]
+                v[best * n + r] = tv
+            }
+        }
+    }
+    (evals, v)
+}
+
+fn m_orthonormalize(m_mat: linalg.Csr, mut basis: Vec<Vec<f64>>, p: u64, n: u64) -> bool {
+    for j in 0..p {
+        // Two passes of modified Gram-Schmidt in the M inner product.
+        for _ in 0..2u64 {
+            let mvj = linalg.matvec(m_mat, basis[j].view_of())
+            for k in 0..j {
+                let ip = linalg.dot(basis[k].view_of(), mvj.view_of())
+                for i in 0..n {
+                    basis[j][i] -= ip * basis[k][i]
+                }
+            }
+        }
+        let mvj2 = linalg.matvec(m_mat, basis[j].view_of())
+        let nrm2 = linalg.dot(basis[j].view_of(), mvj2.view_of())
+        if !(nrm2 > 0.0_f64) || !nrm2.is_finite() { return false }
+        let inv = 1.0_f64 / nrm2.sqrt()
+        for i in 0..n { basis[j][i] *= inv }
+    }
+    true
+}
+
+// Solve generalized SPD eigenproblem K phi = lambda M phi via subspace iteration.
+pub fn solve_modal_free(
+    k_mat: linalg.Csr,
+    m_mat: linalg.Csr,
+    n_modes: u64,
+    max_iter: u64,
+    tol: f64,
+) -> ModalOutcome {
+    let n = k_mat.nrows
+    if n == 0 || m_mat.nrows != n || n_modes == 0 {
+        return ModalOutcome {
+            eigenvalues: Vec.new<f64>(),
+            frequencies_hz: Vec.new<f64>(),
+            modes: Vec.new<Vec<f64>>(),
+            iterations: 0,
+            max_eigenpair_residual: 1.0_f64,
+            max_m_ortho_error: 1.0_f64,
+            converged: false,
+            method: "subspace_iter".clone(),
+            failure_code: "invalid_modal_input".clone(),
+        }
+    }
+    let nm = if n_modes < n { n_modes } else { n }
+    let p_want = if nm + 4u64 > 2u64 * nm { nm + 4u64 } else { 2u64 * nm }
+    let p = if p_want < n { p_want } else { n }
+
+    let use_direct = n <= 4000u64
+    let k_fac = if use_direct { linalg.factor_sparse_ldlt(k_mat) } else { linalg.empty_ldlt() }
+    if use_direct && !k_fac.ok {
+        return ModalOutcome {
+            eigenvalues: Vec.new<f64>(),
+            frequencies_hz: Vec.new<f64>(),
+            modes: Vec.new<Vec<f64>>(),
+            iterations: 0,
+            max_eigenpair_residual: 1.0_f64,
+            max_m_ortho_error: 1.0_f64,
+            converged: false,
+            method: "subspace_ldlt".clone(),
+            failure_code: "singular_system".clone(),
+        }
+    }
+    let method = if use_direct { "subspace_ldlt".clone() } else { "subspace_amg".clone() }
+
+    // Deterministic linearly independent starting subspace.
+    let v = Vec.with_capacity<Vec<f64>>(p)
+    for j in 0..p {
+        let col = Vec.with_capacity<f64>(n)
+        for i in 0..n {
+            let phase = (i + 1u64).to_f64() * (j + 1u64).to_f64() * 0.731_f64
+            col.push(phase.sin() + 0.15_f64 * ((i * 7u64 + j * 13u64) % 11u64).to_f64())
+        }
+        v.push(col)
+    }
+    let ok0 = m_orthonormalize(m_mat, mut v, p, n)
+    if !ok0 {
+        return ModalOutcome {
+            eigenvalues: Vec.new<f64>(),
+            frequencies_hz: Vec.new<f64>(),
+            modes: Vec.new<Vec<f64>>(),
+            iterations: 0,
+            max_eigenpair_residual: 1.0_f64,
+            max_m_ortho_error: 1.0_f64,
+            converged: false,
+            method,
+            failure_code: "singular_mass".clone(),
+        }
+    }
+
+    let prev_evals = Vec.filled(nm, 0.0_f64)
+    let evals_out = Vec.filled(nm, 0.0_f64)
+    let converged = false
+    let it: u64 = 0
+    while it < max_iter {
+        let y = Vec.with_capacity<Vec<f64>>(p)
+        for j in 0..p {
+            let rhs = linalg.matvec(m_mat, v[j].view_of())
+            if use_direct {
+                y.push(linalg.solve_sparse_ldlt_factor(k_fac, rhs.view_of()))
+            } else {
+                let sol = linalg.solve_pcg(k_mat, rhs.view_of(), linalg.SolveOptions { max_iter: 4000u64, tol: 1.0e-10_f64, precond: .Amg })
+                y.push(sol.x)
+            }
+        }
+        let oky = m_orthonormalize(m_mat, mut y, p, n)
+        if !oky {
+            return ModalOutcome {
+                eigenvalues: Vec.new<f64>(),
+                frequencies_hz: Vec.new<f64>(),
+                modes: Vec.new<Vec<f64>>(),
+                iterations: it,
+                max_eigenpair_residual: 1.0_f64,
+                max_m_ortho_error: 1.0_f64,
+                converged: false,
+                method,
+                failure_code: "singular_mass".clone(),
+            }
+        }
+        // Rayleigh-Ritz matrix K_r = Y^T K Y.
+        let kr = Vec.filled(p * p, 0.0_f64)
+        for j in 0..p {
+            let kyj = linalg.matvec(k_mat, y[j].view_of())
+            for i in 0..p {
+                kr[i * p + j] = linalg.dot(y[i].view_of(), kyj.view_of())
+            }
+        }
+        // Symmetrize numerically.
+        for i in 0..p {
+            for j in (i + 1u64)..p {
+                let avg = 0.5_f64 * (kr[i * p + j] + kr[j * p + i])
+                kr[i * p + j] = avg
+                kr[j * p + i] = avg
+            }
+        }
+        let (ev, q) = jacobi_sym_eig(kr.view_of(), p)
+        // Rotate subspace V = Y * Q.
+        let vnext = Vec.with_capacity<Vec<f64>>(p)
+        for j in 0..p {
+            let col = Vec.filled(n, 0.0_f64)
+            for k in 0..p {
+                let qkj = q[j * p + k]
+                for i in 0..n {
+                    col[i] += y[k][i] * qkj
+                }
+            }
+            vnext.push(col)
+        }
+        v = vnext
+        it += 1u64
+        let max_rel_chg = 0.0_f64
+        for i in 0..nm {
+            evals_out[i] = ev[i]
+            let denom = if ev[i].abs() > 1.0e-12_f64 { ev[i].abs() } else { 1.0e-12_f64 }
+            let chg = (ev[i] - prev_evals[i]).abs() / denom
+            if chg > max_rel_chg { max_rel_chg = chg }
+            prev_evals[i] = ev[i]
+        }
+        if it >= 2u64 && max_rel_chg <= tol {
+            converged = true
+            break
+        }
+    }
+
+    let modes = Vec.with_capacity<Vec<f64>>(nm)
+    let freqs = Vec.with_capacity<f64>(nm)
+    let max_res = 0.0_f64
+    for i in 0..nm {
+        let phi = v[i].clone()
+        let lam = evals_out[i]
+        let f = if lam > 0.0_f64 { lam.sqrt() / (2.0_f64 * PI) } else { 0.0_f64 }
+        freqs.push(f)
+        let kphi = linalg.matvec(k_mat, phi.view_of())
+        let mphi = linalg.matvec(m_mat, phi.view_of())
+        let rvec = Vec.with_capacity<f64>(n)
+        for r in 0..n { rvec.push(kphi[r] - lam * mphi[r]) }
+        let denom = lam.abs() * linalg.norm2(mphi.view_of())
+        let rel = if denom > 0.0_f64 { linalg.norm2(rvec.view_of()) / denom } else { linalg.norm2(rvec.view_of()) }
+        if rel > max_res { max_res = rel }
+        modes.push(phi)
+    }
+
+    let max_ortho = 0.0_f64
+    for i in 0..nm {
+        let mphi_i = linalg.matvec(m_mat, modes[i].view_of())
+        for j in 0..nm {
+            let ip = linalg.dot(modes[j].view_of(), mphi_i.view_of())
+            let target = if i == j { 1.0_f64 } else { 0.0_f64 }
+            let err = (ip - target).abs()
+            if err > max_ortho { max_ortho = err }
+        }
+    }
+
+    ModalOutcome {
+        eigenvalues: evals_out,
+        frequencies_hz: freqs,
+        modes,
+        iterations: it,
+        max_eigenpair_residual: max_res,
+        max_m_ortho_error: max_ortho,
+        converged,
+        method,
+        failure_code: if converged { "".clone() } else { "nonconverged".clone() },
+    }
+}
