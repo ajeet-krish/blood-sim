@@ -1,0 +1,70 @@
+namespace crucible.transient_tests
+
+test "test_transient_lumped_capacitance_cooling" {
+    // C * dT/dt + G * (T - T_inf) = 0 => C * dT/dt + G * T = G * T_inf
+    // tau = C / G = 10.0 s, T(0) = 400 K, T_inf = 300 K.
+    let cap = 100.0_f64
+    let g = 10.0_f64
+    let t_inf = 300.0_f64
+    let t_init = 400.0_f64
+    let ts_c = Vec.new<linalg.Triplet>()
+    ts_c.push(linalg.Triplet { row: 0, col: 0, val: cap })
+    let c_mat = linalg.build_csr(1u64, mut ts_c)
+    let ts_k = Vec.new<linalg.Triplet>()
+    ts_k.push(linalg.Triplet { row: 0, col: 0, val: g })
+    let k_mat = linalg.build_csr(1u64, mut ts_k)
+    let q: [f64; 1] = [g * t_inf]
+    let t0: [f64; 1] = [t_init]
+
+    let dt = 0.1_f64
+    let n_steps: u64 = 100
+    let cn = crucible.transient_thermal.solve_transient_thermal(c_mat, k_mat, q, t0, dt, n_steps, .CrankNicolson)
+    assert cn.converged
+    assert cn.failure_code.is_empty()
+    assert cn.max_step_residual < 1.0e-12_f64
+    let t_end_exact = t_inf + (t_init - t_inf) * std.f64.exp(-1.0_f64)
+    let rel_err = (cn.t_final[0] - t_end_exact).abs() / t_end_exact
+    assert rel_err < 1.0e-4_f64
+
+    let be = crucible.transient_thermal.solve_transient_thermal(c_mat, k_mat, q, t0, dt, n_steps, .BackwardEuler)
+    assert be.converged
+    for i in 1..be.t_max_history.len() {
+        assert be.t_max_history[i] <= be.t_max_history[i - 1u64]
+    }
+}
+
+test "test_transient_1d_conduction_sine_decay" {
+    // 1D bar L = 1.0 m, alpha = k / (rho * cp) = 1.0, T(0) = T(L) = 0 (eliminated).
+    // Initial condition T(x, 0) = sin(pi * x). Exact T(x, t) = exp(-pi^2 * t) * sin(pi * x).
+    let n_elem: u64 = 20
+    let n_free = n_elem - 1u64
+    let dx = 1.0_f64 / n_elem.to_f64()
+    let ts_c = Vec.new<linalg.Triplet>()
+    let ts_k = Vec.new<linalg.Triplet>()
+    let t0 = Vec.with_capacity<f64>(n_free)
+    let q = Vec.filled(n_free, 0.0_f64)
+    let pi = 3.14159265358979323846_f64
+
+    // Lumped mass C_ii = dx, 1D FD stiffness K_ii = 2/dx, K_{i,i+-1} = -1/dx.
+    for i in 0..n_free {
+        let x = (i + 1u64).to_f64() * dx
+        t0.push((pi * x).sin())
+        ts_c.push(linalg.Triplet { row: i, col: i, val: dx })
+        ts_k.push(linalg.Triplet { row: i, col: i, val: 2.0_f64 / dx })
+        if i > 0 { ts_k.push(linalg.Triplet { row: i, col: i - 1u64, val: -1.0_f64 / dx }) }
+        if i + 1u64 < n_free { ts_k.push(linalg.Triplet { row: i, col: i + 1u64, val: -1.0_f64 / dx }) }
+    }
+    let c_mat = linalg.build_csr(n_free, mut ts_c)
+    let k_mat = linalg.build_csr(n_free, mut ts_k)
+    let dt = 0.001_f64
+    let n_steps: u64 = 50
+    let out = crucible.transient_thermal.solve_transient_thermal(c_mat, k_mat, q.view_of(), t0.view_of(), dt, n_steps, .CrankNicolson)
+    assert out.converged
+    assert out.max_step_residual < 1.0e-12_f64
+
+    let t_total = dt * n_steps.to_f64()
+    let decay_exact = std.f64.exp(-pi * pi * t_total)
+    let mid = n_free / 2u64
+    let rel_err = (out.t_final[mid] - decay_exact).abs() / decay_exact
+    assert rel_err < 0.02_f64
+}

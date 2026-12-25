@@ -1,0 +1,161 @@
+namespace crucible.transient_thermal
+
+// Transient heat conduction solver (Backward Euler and Crank-Nicolson)
+// with one-time sparse LDLt pre-factorization for n <= 4000 or PCG AMG.
+
+@derive(Show, Eq, Copy)
+pub enum TimeScheme { BackwardEuler, CrankNicolson }
+
+pub struct TransientThermalOutcome {
+    pub times: Vec<f64>
+    pub t_final: Vec<f64>
+    pub t_min_history: Vec<f64>
+    pub t_max_history: Vec<f64>
+    pub steps: u64
+    pub max_step_residual: f64
+    pub converged: bool
+    pub failure_code: str
+}
+
+fn add_scaled_csr(a: linalg.Csr, scale: f64, mut ts: Vec<linalg.Triplet>) {
+    if scale == 0.0_f64 { return }
+    for r in 0..a.nrows {
+        for p in a.row_ptr[r]..a.row_ptr[r + 1u64] {
+            ts.push(linalg.Triplet { row: r, col: a.col_idx[p], val: scale * a.vals[p] })
+        }
+    }
+}
+
+pub fn solve_transient_thermal(
+    c_mat: linalg.Csr,
+    k_mat: linalg.Csr,
+    q_load: [f64],
+    t0: [f64],
+    dt: f64,
+    n_steps: u64,
+    scheme: TimeScheme,
+) -> TransientThermalOutcome {
+    let n = k_mat.nrows
+    if n == 0 || c_mat.nrows != n || t0.len() != n || q_load.len() != n || !(dt > 0.0_f64) {
+        return TransientThermalOutcome {
+            times: Vec.new<f64>(),
+            t_final: Vec.new<f64>(),
+            t_min_history: Vec.new<f64>(),
+            t_max_history: Vec.new<f64>(),
+            steps: 0,
+            max_step_residual: 1.0_f64,
+            converged: false,
+            failure_code: "invalid_transient_input".clone(),
+        }
+    }
+    let theta = match scheme {
+        .BackwardEuler => 1.0_f64,
+        .CrankNicolson => 0.5_f64,
+    }
+    let inv_dt = 1.0_f64 / dt
+
+    // Build constant effective matrix A_eff = (1/dt) C + theta K and RHS matrix B_eff = (1/dt) C - (1 - theta) K.
+    let ts_a = Vec.with_capacity<linalg.Triplet>(c_mat.vals.len() + k_mat.vals.len())
+    add_scaled_csr(c_mat, inv_dt, mut ts_a)
+    add_scaled_csr(k_mat, theta, mut ts_a)
+    let a_eff = linalg.build_csr(n, mut ts_a)
+
+    let ts_b = Vec.with_capacity<linalg.Triplet>(c_mat.vals.len() + k_mat.vals.len())
+    add_scaled_csr(c_mat, inv_dt, mut ts_b)
+    add_scaled_csr(k_mat, -(1.0_f64 - theta), mut ts_b)
+    let b_eff = linalg.build_csr(n, mut ts_b)
+
+    let use_direct = n <= 4000u64
+    let a_fac = if use_direct { linalg.factor_sparse_ldlt(a_eff) } else { linalg.empty_ldlt() }
+    if use_direct && !a_fac.ok {
+        return TransientThermalOutcome {
+            times: Vec.new<f64>(),
+            t_final: Vec.new<f64>(),
+            t_min_history: Vec.new<f64>(),
+            t_max_history: Vec.new<f64>(),
+            steps: 0,
+            max_step_residual: 1.0_f64,
+            converged: false,
+            failure_code: "singular_system".clone(),
+        }
+    }
+
+    let t_cur = Vec.with_capacity<f64>(n)
+    for i in 0..n { t_cur.push(t0[i]) }
+    let times = Vec.with_capacity<f64>(n_steps + 1u64)
+    let t_mins = Vec.with_capacity<f64>(n_steps + 1u64)
+    let t_maxs = Vec.with_capacity<f64>(n_steps + 1u64)
+
+    let t0_min = t_cur[0]
+    let t0_max = t_cur[0]
+    for i in 1..n {
+        if t_cur[i] < t0_min { t0_min = t_cur[i] }
+        if t_cur[i] > t0_max { t0_max = t_cur[i] }
+    }
+    times.push(0.0_f64)
+    t_mins.push(t0_min)
+    t_maxs.push(t0_max)
+
+    let max_res = 0.0_f64
+    for step in 0..n_steps {
+        let rhs = linalg.matvec(b_eff, t_cur.view_of())
+        for i in 0..n { rhs[i] += q_load[i] }
+        let t_next = if use_direct {
+            linalg.solve_sparse_ldlt_factor(a_fac, rhs.view_of())
+        } else {
+            let sol = linalg.solve_pcg(a_eff, rhs.view_of(), linalg.SolveOptions { max_iter: 4000u64, tol: 1.0e-11_f64, precond: .Amg })
+            if !sol.converged || sol.singular || sol.nonfinite {
+                return TransientThermalOutcome {
+                    times,
+                    t_final: t_cur,
+                    t_min_history: t_mins,
+                    t_max_history: t_maxs,
+                    steps: step,
+                    max_step_residual: sol.rel_residual,
+                    converged: false,
+                    failure_code: "nonconverged".clone(),
+                }
+            }
+            sol.x
+        }
+        let ax = linalg.matvec(a_eff, t_next.view_of())
+        let r_diff = Vec.with_capacity<f64>(n)
+        for i in 0..n { r_diff.push(rhs[i] - ax[i]) }
+        let bnorm = linalg.norm2(rhs.view_of())
+        let rel = if bnorm > 0.0_f64 { linalg.norm2(r_diff.view_of()) / bnorm } else { linalg.norm2(r_diff.view_of()) }
+        if !rel.is_finite() {
+            return TransientThermalOutcome {
+                times,
+                t_final: t_next,
+                t_min_history: t_mins,
+                t_max_history: t_maxs,
+                steps: step,
+                max_step_residual: 1.0_f64,
+                converged: false,
+                failure_code: "nonfinite".clone(),
+            }
+        }
+        if rel > max_res { max_res = rel }
+        t_cur = t_next
+        let tmin = t_cur[0]
+        let tmax = t_cur[0]
+        for i in 1..n {
+            if t_cur[i] < tmin { tmin = t_cur[i] }
+            if t_cur[i] > tmax { tmax = t_cur[i] }
+        }
+        times.push((step + 1u64).to_f64() * dt)
+        t_mins.push(tmin)
+        t_maxs.push(tmax)
+    }
+
+    TransientThermalOutcome {
+        times,
+        t_final: t_cur,
+        t_min_history: t_mins,
+        t_max_history: t_maxs,
+        steps: n_steps,
+        max_step_residual: max_res,
+        converged: true,
+        failure_code: "".clone(),
+    }
+}
