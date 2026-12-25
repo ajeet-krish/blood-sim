@@ -1,0 +1,121 @@
+namespace contract
+
+// Shared contract records reusable across crucible, bloodcfd, anvil, and exchange.
+@derive(std.Json, Show)
+pub struct Ack {
+    pub accept: bool
+    pub reason: str
+}
+
+@derive(std.Json, Show)
+pub struct Confirmation {
+    pub id: str
+    pub severity: str
+    pub field: str
+    pub message: str
+    pub resolution: str
+}
+
+@derive(std.Json, Show)
+pub struct ArtifactRecord {
+    pub path: str
+    pub media_type: str
+    pub size: u64
+    pub sha256: str
+}
+
+@derive(std.Json, Show)
+pub struct StrictError {
+    pub path: str
+    pub code: str
+    pub message: str
+}
+
+fn csv_contains(csv: str, key: str) -> bool {
+    if csv.is_empty() { return false }
+    let parts = csv.split(",")
+    for i in 0..parts.len() {
+        if parts[i].trim() == key { return true }
+    }
+    false
+}
+
+fn join_field(base: str, key: str) -> str {
+    if base.is_empty() { key.clone() } else { "${base}.${key}" }
+}
+
+pub fn parse_json_value(text: str) -> Result<std.json.Value, StrictError> {
+    let bytes = std.bytes.of_str(text)
+    try {
+        .Ok(std.json.decode_value_bytes(bytes, std.json.MAX_VALUE_DEPTH)?)
+    } catch {
+        std.json.Bad { .. } => .Err(StrictError {
+            path: "".clone(),
+            code: "schema_error".clone(),
+            message: "invalid JSON syntax or nesting depth exceeded".clone(),
+        }),
+    }
+}
+
+pub fn check_non_null(v: std.json.Value, path: str) -> Result<(), StrictError> {
+    match v {
+        .Null => .Err(StrictError {
+            path: path.clone(),
+            code: "schema_error".clone(),
+            message: "null is not allowed for this field".clone(),
+        }),
+        _ => .Ok(()),
+    }
+}
+
+// Reject non-objects, unknown keys not listed in allowed_csv, and missing keys
+// listed in required_csv.
+pub fn check_object_keys(v: std.json.Value, path: str, allowed_csv: str, required_csv: str) -> Result<(), StrictError> {
+    match v {
+        .Object { keys, .. } => {
+            for i in 0..keys.len() {
+                let k = keys[i]
+                if !csv_contains(allowed_csv, k) {
+                    return .Err(StrictError {
+                        path: join_field(path, k),
+                        code: "unknown_key".clone(),
+                        message: "unknown key '${k}' is not permitted".clone(),
+                    })
+                }
+            }
+            if !required_csv.is_empty() {
+                let req = required_csv.split(",")
+                for r in 0..req.len() {
+                    let rk = req[r].trim()
+                    if rk.is_empty() { continue }
+                    let found = false
+                    for i in 0..keys.len() {
+                        if keys[i] == rk { found = true; break }
+                    }
+                    if !found {
+                        return .Err(StrictError {
+                            path: join_field(path, rk),
+                            code: "missing_field".clone(),
+                            message: "required field '${rk}' is missing".clone(),
+                        })
+                    }
+                }
+            }
+            .Ok(())
+        }
+        _ => .Err(StrictError {
+            path: path.clone(),
+            code: "schema_error".clone(),
+            message: "expected a JSON object".clone(),
+        }),
+    }
+}
+
+// Deterministic SHA-256 over IEEE-754 little-endian 8-byte encodings.
+pub fn sha256_f64_slice(vals: [f64]) -> str {
+    let b = std.bytes.Bytes.with_capacity(vals.len() * 8u64)
+    for i in 0..vals.len() {
+        b.push_u64_le(vals[i].to_bits())
+    }
+    sha256_hex(b.view_of())
+}

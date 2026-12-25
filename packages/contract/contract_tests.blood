@@ -1,0 +1,86 @@
+namespace contract
+
+test "test_strict_object_keys_valid_and_rejects" {
+    let ok_val = match parse_json_value("{\"name\":\"plate\",\"nx\":4}") {
+        .Ok(v) => v,
+        .Err(_) => { assert false; return }
+    }
+    let ok_res = check_object_keys(ok_val, "case", "name,nx,ny", "name,nx")
+    assert ok_res is .Ok(())
+
+    let unk_val = match parse_json_value("{\"name\":\"plate\",\"nx\":4,\"bogus\":1}") {
+        .Ok(v) => v,
+        .Err(_) => { assert false; return }
+    }
+    match check_object_keys(unk_val, "case", "name,nx", "name") {
+        .Err(e) => {
+            assert e.code == "unknown_key"
+            assert e.path == "case.bogus"
+        }
+        .Ok(()) => { assert false }
+    }
+
+    let miss_val = match parse_json_value("{\"name\":\"plate\"}") {
+        .Ok(v) => v,
+        .Err(_) => { assert false; return }
+    }
+    match check_object_keys(miss_val, "case", "name,nx", "name,nx") {
+        .Err(e) => {
+            assert e.code == "missing_field"
+            assert e.path == "case.nx"
+        }
+        .Ok(()) => { assert false }
+    }
+
+    let arr_val = match parse_json_value("[1,2,3]") {
+        .Ok(v) => v,
+        .Err(_) => { assert false; return }
+    }
+    match check_object_keys(arr_val, "root", "a", "a") {
+        .Err(e) => { assert e.code == "schema_error" }
+        .Ok(()) => { assert false }
+    }
+
+    match parse_json_value("{bad json") {
+        .Err(e) => { assert e.code == "schema_error" }
+        .Ok(_) => { assert false }
+    }
+
+    let null_val = match parse_json_value("null") {
+        .Ok(v) => v,
+        .Err(_) => { assert false; return }
+    }
+    assert check_non_null(null_val, "x") is .Err(_)
+}
+
+test "test_sha256_f64_slice_determinism" {
+    let a: [f64; 3] = [1.0, 2.5, -3.75]
+    let b: [f64; 3] = [1.0, 2.5, -3.75]
+    let c: [f64; 3] = [1.0, 2.5, -3.750000000001]
+    let ha = sha256_f64_slice(a)
+    let hb = sha256_f64_slice(b)
+    let hc = sha256_f64_slice(c)
+    assert ha.len() == 64
+    assert ha == hb
+    assert ha != hc
+}
+
+test "test_shared_contract_records_json" {
+    let cf = Confirmation {
+        id: "units_defaulted".clone(),
+        severity: "blocking".clone(),
+        field: "units".clone(),
+        message: "units assumed SI".clone(),
+        resolution: "declare units.system".clone(),
+    }
+    let s = std.json.encode(cf)
+    assert s.contains("\"id\":\"units_defaulted\"")
+    let ar = ArtifactRecord {
+        path: "result.json".clone(),
+        media_type: "application/json".clone(),
+        size: 128u64,
+        sha256: sha256_text("ok"),
+    }
+    let s2 = std.json.encode(ar)
+    assert s2.contains("\"size\":128")
+}
