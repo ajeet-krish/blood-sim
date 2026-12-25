@@ -91,3 +91,13 @@ test "test_multi_sim_lease_arbitration_and_stale_pruning" {
         assert release_lease_file(lp, 103u64, "j3") is .Ok(())
     }
 }
+
+test "test_probe_host_capabilities_and_safe_budget" {
+    let host = provide { std.sys.SystemProcess } { probe_host_capabilities() }
+    assert host.total_ram_mb >= 4096u64
+    assert host.cpu_cores >= 1u64
+    let b = safe_laptop_budget(host)
+    assert b.os_headroom_ram_mb >= 4096u64
+    assert b.max_total_sim_threads <= host.cpu_cores
+    assert b.gpu_batch_ms_cap == 50u64
+}

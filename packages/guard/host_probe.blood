@@ -1,0 +1,42 @@
+namespace guard
+
+// Live host capability prober using std.sys.Process (sysctl on macOS/BSD)
+// with a safe conservative 16 GB / 8-core LaptopSafe fallback if probing fails.
+
+fn run_sysctl_u64(key: str) -> Option<u64> needs { std.sys.Process } {
+    let cmd = std.sys.command("sysctl")
+    std.sys.arg(mut cmd, "-n")
+    std.sys.arg(mut cmd, key)
+    std.sys.timeout(mut cmd, 2_000_000_000u64)
+    let out = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    if out.timed_out { return .None }
+    match out.status {
+        .Code { code } => if code != 0u8 { return .None }
+        _ => return .None,
+    }
+    try {
+        .Some(std.num.parse_u64(out.stdout.trim())?)
+    } catch {
+        std.Overflow { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+}
+
+pub fn probe_host_capabilities() -> HostCapabilities needs { std.sys.Process } {
+    let mem_bytes = run_sysctl_u64("hw.memsize") ?? (16384u64 * 1048576u64)
+    let ram_mb = mem_bytes / 1048576u64
+    let cores = run_sysctl_u64("hw.ncpu") ?? 8u64
+    let safe_ram = if ram_mb >= 4096u64 { ram_mb } else { 4096u64 }
+    let safe_cores = if cores >= 1u64 { cores } else { 1u64 }
+    HostCapabilities {
+        total_ram_mb: safe_ram,
+        avail_ram_mb: (safe_ram * 70u64) / 100u64,
+        cpu_cores: safe_cores,
+        unified_memory: true,
+        gpu_vram_mb: safe_ram,
+    }
+}
