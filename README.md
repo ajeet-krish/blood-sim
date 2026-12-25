@@ -5,9 +5,10 @@ Agent-first simulation workspace written in Blood: finite element analysis
 (`anvil`), and a unified orchestrator (`blood-sim`), backed by eight shared
 packages (`contract`, `linalg`, `mesh`, `vv`, `exchange`, `guard`, `gpu`, `sdk`).
 
-Status: Wave 4 industrial baseline implemented and verified (97/97 Blood tests,
-28 integration checks, 6/6 built-in `vv` benchmarks). See
-`docs/master-architecture-roadmap.md` and `docs/implementation-status.md`.
+Status: Wave 5 industrial release verified (102/102 Blood tests, 28 integration
+checks, 8/8 `crucible vv --run`, 3/3 `bloodcfd vv --run`, live Apple Silicon
+Metal GPU LBM up to 379.66 MLUPS). See `docs/master-architecture-roadmap.md`
+and `docs/wave5-parity-and-gpu-report.md`.
 
 ## Quick start
 
@@ -96,6 +97,7 @@ docs/                  roadmap, contract, verification, flagship benchmarks, sta
 - `docs/verification.md`: measured evidence and 205k DOF benchmark history.
 - `docs/flagship-coldplate-benchmark.md`: Flagship #1 avionics liquid cold-plate CAD benchmark and parity report.
 - `docs/flagship-benchmarks.md`: All 5 flagship CAD benchmarks, ParaView VTU meshes, and engineering plots.
+- `docs/wave5-parity-and-gpu-report.md`: Wave 5 live Metal GPU MLUPS, curvature-adaptive STEP meshing, and expanded V&V report.
 - `docs/implementation-status.md`: current implemented scope and open items.
 - `docs/agent-usage.md`: agent workflow and case format.
 - `docs/limitations.md`: known limitations register.

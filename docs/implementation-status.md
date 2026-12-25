@@ -7,7 +7,7 @@ scope across `crucible`, `bloodcfd`, `anvil`, and `blood-sim`.
 
 | Area | Status | Evidence |
 |---|---|---|
-| Blood workspace (`crucible`, `bloodcfd`, `anvil`, `contract`, `linalg`, `mesh`, `vv`, `exchange`, `guard`, `gpu`, `sdk`) | Implemented | `blood check`, `blood test` (97/97 pass) |
+| Blood workspace (`crucible`, `bloodcfd`, `anvil`, `contract`, `linalg`, `mesh`, `vv`, `exchange`, `guard`, `gpu`, `sdk`) | Implemented | `blood check`, `blood test` (102/102 pass) |
 | Toolchain pin | Implemented | `workspace.blood` toolchain 0.0.22 |
 | MSH 4.1, MSH 2.2, and SU2 readers, BVH, quality metrics | Implemented | `packages/mesh` tests, `verify.py` |
 | Direct-to-CSR assembly (`build_csr_from_rows` + `csr_add`), sparse LDLt, BiCGSTAB/ILU0, 3-DOF block AMG, SIMD/parallel PCG | Implemented | `packages/linalg` (30/30 tests), 205k DOF beam |
