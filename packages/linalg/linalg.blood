@@ -1,0 +1,9 @@
+namespace linalg
+
+pub fn hello() -> str {
+    "linalg:${contract.hello()}"
+}
+
+test "test_hello" {
+    assert hello() == "linalg:contract"
+}

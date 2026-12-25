@@ -1,0 +1,5 @@
+Package {
+    name: "vv"
+    version: "0.2.0"
+    deps: [Dep { name: "contract" }, Dep { name: "linalg" }, Dep { name: "mesh" }]
+}

@@ -1,0 +1,9 @@
+namespace blood_cfd
+
+pub fn status() -> str {
+    "scaffold"
+}
+
+test "test_status" {
+    assert status() == "scaffold"
+}

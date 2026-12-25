@@ -1,0 +1,11 @@
+Package {
+    name: "crucible"
+    version: "0.2.0"
+    entry: "crucible.main"
+    deps: [
+        Dep { name: "contract" },
+        Dep { name: "linalg" },
+        Dep { name: "mesh" },
+        Dep { name: "vv" },
+    ]
+}

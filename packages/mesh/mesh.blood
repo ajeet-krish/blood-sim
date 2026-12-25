@@ -1,0 +1,9 @@
+namespace mesh
+
+pub fn hello() -> str {
+    "mesh"
+}
+
+test "test_hello" {
+    assert hello() == "mesh"
+}

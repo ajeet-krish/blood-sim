@@ -1,0 +1,5 @@
+Package {
+    name: "mesh"
+    version: "0.2.0"
+    deps: [Dep { name: "contract" }]
+}
