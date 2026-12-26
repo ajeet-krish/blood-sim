@@ -20,10 +20,10 @@ Unlike legacy simulation stacks that wrap heavy C++ binaries in fragile Python g
 | Apple M5 Metal GPU LBM (WMLES D3Q19) | `603.59` to `630.62 MLUPS` (`64x64x64`, `100` steps, `79.70` to `83.8 MB` peak RSS) |
 | 3D Spalart-Allmaras RANS CFD (CPU) | `0.3980 s` wall time, `10.09 MB` peak RSS (`24x12x8`, `40` steps, `verdict: verified`) |
 | Laptop-safe default guardrails | `<= 50%` CPU cores, `<= 50%` concurrent RAM, `<= 35%` single-job RAM, `50 ms` GPU batch cap |
-| Automated verification suite | `103/103` Blood unit/property tests, `28/28` integration checks, `8/8` `crucible vv`, `3/3` `bloodcfd vv` |
+| Automated verification suite | `109/109` Blood unit/property tests, `28/28` integration checks, `8/8` `crucible vv`, `3/3` `bloodcfd vv` |
 | Validation status | Solution-verified against analytical, NAFEMS/NASA benchmarks, and cross-solver parity; hardware test validation is out of scope for the solver repository |
 
-<p align="center"><em><strong>Table 1.</strong> Summary of binary footprint, solver throughput, resource guardrails, and verification status for Blood-Sim (Wave 6).</em></p>
+<p align="center"><em><strong>Table 1.</strong> Summary of binary footprint, solver throughput, resource guardrails, and verification status for Blood-Sim (Wave 7).</em></p>
 
 ## 2. System Architecture and Workflow
 
@@ -48,9 +48,9 @@ flowchart LR
 
 | Component | Role | Key Capabilities |
 |---|---|---|
-| `crucible` | 2D/3D FEA binary (`2.04 MB`) | Static linear (`T10`, `H8`, `Q4`, `Q8`), steady thermal (conduction, flux, convection, radiation), `thermoelastic_3d`, `modal_3d`, `plasticity_3d` (J2), `thermal_contact_3d`, CLT, buckling, fatigue, MCP |
+| `crucible` | 2D/3D FEA binary (`2.04 MB`) | Static linear (`T10`, `H8`, `Q4`, `Q8`), steady thermal (conduction, flux, convection, radiation), `thermoelastic_3d`, `modal_3d`, `plasticity_3d` (J2), `thermal_contact_3d`, `assembly_contact_3d` (tied/frictionless/Coulomb), `nonlinear_static_3d` (Total Lagrangian), CLT, buckling, fatigue, MCP |
 | `bloodcfd` | 3D CFD & LBM binary (`0.88 MB`) | 3D FVM SIMPLE, Spalart-Allmaras RANS, multi-region CHT, compressible Euler HLLC, unstructured FVM CLI, SoA Metal/Vulkan GPU D3Q19 WMLES LBM, MCP |
-| `anvil` | Mesher binary (`0.80 MB`) | Pure-Blood `Hex8`/`Tet4`/`Tet10`/`Prism6` boundary-layer stacks, MSH 4.1/2.2 & SU2 export, STL, NURBS, curvature-adaptive STEP bridge, auto physical-group tagging, MCP |
+| `anvil` | Mesher binary (`0.80 MB`) | Pure-Blood `Hex8`/`Tet4`/`Tet10`/`Prism6` boundary-layer stacks, Stage 2 pure-Blood STEP B-Rep mesher (`--pure-blood`), MSH 4.1/2.2 & SU2 export, STL, NURBS, curvature-adaptive STEP bridge, auto physical-group tagging, MCP |
 | `blood-sim` | Orchestrator binary (`0.43 MB`) | Unified multiphysics CLI, `doctor` host diagnostics, `fsi-cht-exchange-v2` surface mapper and Aitken coupler |
 | `packages/linalg` | Linear algebra library | Direct-to-CSR two-pass assembly, sparse LDLt, BiCGSTAB/ILU(0), 3-DOF block AMG, deterministic parallel SpMV, SIMD `f64x4` PCG |
 | `packages/guard` | Device safety library | Live `sysctl` RAM/CPU probe, `laptop_safe` and `workstation` budgets, cross-process lease file, RSS watchdog |
@@ -134,9 +134,9 @@ Every agent run follows the guarded `sim-contract-v2` lifecycle:
 
 | Domain | Supported Solvers, Elements, and Physics |
 |---|---|
-| Structural & Thermal FEA (`crucible`) | 3D `Tet10`, `Hex8` and 2D `Quad4`, `Quad8`; linear static; steady thermal (conduction, volumetric generation, flux, convection, nonlinear radiation); `thermoelastic_3d`; lumped-mass `modal_3d`; incremental 3D J2 radial-return `plasticity_3d`; `thermal_contact_3d`; CLT composite laminates; linear buckling; 2D axisymmetric; fatigue |
+| Structural & Thermal FEA (`crucible`) | 3D `Tet10`, `Hex8` and 2D `Quad4`, `Quad8`; linear static; steady thermal (conduction, volumetric generation, flux, convection, nonlinear radiation); `thermoelastic_3d`; lumped-mass `modal_3d`; incremental 3D J2 radial-return `plasticity_3d`; `thermal_contact_3d`; `assembly_contact_3d` (surface-to-surface tied, frictionless, Coulomb stick/slip); `nonlinear_static_3d` (Total Lagrangian finite strain + Newton-Raphson); CLT composite laminates; linear buckling; 2D axisymmetric; fatigue |
 | Fluid Dynamics & Thermal Coupling (`bloodcfd`) | 3D FVM SIMPLE; 3D Spalart-Allmaras RANS; 3D multi-region liquid/solid CHT; 3D compressible Euler HLLC; unstructured FVM (`--mode unstructured_fvm`); coalesced SoA Metal & Vulkan GPU D3Q19 WMLES LBM (`lbm_3d`) |
-| CAD Meshing & Interop (`anvil`) | Pure-Blood `Hex8`/`Tet4`/`Tet10` box and y+ channel meshers; `Prism6` geometric boundary-layer stack (`generate_prism_bl_stack`); MSH 4.1, MSH 2.2, and `SU2` export; ASCII STL reader; NURBS evaluator; curvature-adaptive `.step`/`.stp` meshing and bounding-box group tagging |
+| CAD Meshing & Interop (`anvil`) | Pure-Blood `Hex8`/`Tet4`/`Tet10` box and y+ channel meshers; `Prism6` geometric boundary-layer stack (`generate_prism_bl_stack`); Stage 2 pure-Blood STEP B-Rep parser, ear-clipping triangulator, and volume mesher (`--pure-blood`); MSH 4.1, MSH 2.2, and `SU2` export; ASCII STL reader; NURBS evaluator; curvature-adaptive `.step`/`.stp` meshing and bounding-box group tagging |
 
 <p align="center"><em><strong>Table 3.</strong> Implemented physics solvers, element families, and mesh formats across Blood-Sim.</em></p>
 
@@ -180,7 +180,7 @@ All parity timings below were measured on Apple M5 macOS under `laptop_safe` cap
 
 Verification gates run on every commit via `sh scripts/verify.sh`:
 - `blood check` workspace type and effect check: **ok**
-- `blood test` Blood-native unit and property suite: **103/103 passed**
+- `blood test` Blood-native unit and property suite: **109/109 passed**
 - `scripts/verify.py` CLI contract, schema lint, and fail-closed exit-code `8` suite: **28/28 passed**
 - Built-in solver V&V packs (`crucible vv --run`, `bloodcfd vv --run`): **8/8** FEA and **3/3** CFD verified
 
