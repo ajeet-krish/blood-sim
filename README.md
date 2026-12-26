@@ -20,10 +20,10 @@ Unlike legacy simulation stacks that wrap heavy C++ binaries in fragile Python g
 | Apple M5 Metal GPU LBM (WMLES D3Q19) | `603.59` to `630.62 MLUPS` (`64x64x64`, `100` steps, `79.70` to `83.8 MB` peak RSS) |
 | 3D Spalart-Allmaras RANS CFD (CPU) | `0.3980 s` wall time, `10.09 MB` peak RSS (`24x12x8`, `40` steps, `verdict: verified`) |
 | Laptop-safe default guardrails | `<= 50%` CPU cores, `<= 50%` concurrent RAM, `<= 35%` single-job RAM, `50 ms` GPU batch cap |
-| Automated verification suite | `109/109` Blood unit/property tests, `28/28` integration checks, `8/8` `crucible vv`, `3/3` `bloodcfd vv` |
+| Automated verification suite | `113/113` Blood unit/property tests, `28/28` integration checks, `8/8` `crucible vv`, `3/3` `bloodcfd vv` |
 | Validation status | Solution-verified against analytical, NAFEMS/NASA benchmarks, and cross-solver parity; hardware test validation is out of scope for the solver repository |
 
-<p align="center"><em><strong>Table 1.</strong> Summary of binary footprint, solver throughput, resource guardrails, and verification status for Blood-Sim (Wave 7).</em></p>
+<p align="center"><em><strong>Table 1.</strong> Summary of binary footprint, solver throughput, resource guardrails, and verification status for Blood-Sim (Wave 8).</em></p>
 
 ## 2. System Architecture and Workflow
 
@@ -51,7 +51,7 @@ flowchart LR
 | `crucible` | 2D/3D FEA binary (`2.04 MB`) | Static linear (`T10`, `H8`, `Q4`, `Q8`), steady thermal (conduction, flux, convection, radiation), `thermoelastic_3d`, `modal_3d`, `plasticity_3d` (J2), `thermal_contact_3d`, `assembly_contact_3d` (tied/frictionless/Coulomb), `nonlinear_static_3d` (Total Lagrangian), CLT, buckling, fatigue, MCP |
 | `bloodcfd` | 3D CFD & LBM binary (`0.88 MB`) | 3D FVM SIMPLE, Spalart-Allmaras RANS, multi-region CHT, compressible Euler HLLC, unstructured FVM CLI, SoA Metal/Vulkan GPU D3Q19 WMLES LBM, MCP |
 | `anvil` | Mesher binary (`0.80 MB`) | Pure-Blood `Hex8`/`Tet4`/`Tet10`/`Prism6` boundary-layer stacks, Stage 2 pure-Blood STEP B-Rep mesher (`--pure-blood`), MSH 4.1/2.2 & SU2 export, STL, NURBS, curvature-adaptive STEP bridge, auto physical-group tagging, MCP |
-| `blood-sim` | Orchestrator binary (`0.43 MB`) | Unified multiphysics CLI, `doctor` host diagnostics, `fsi-cht-exchange-v2` surface mapper and Aitken coupler |
+| `blood-sim` | Orchestrator binary (`0.43 MB`) | Unified multiphysics CLI, `init` one-command CAD scaffolding, `plot` 3D multi-view VTU contour PNG renderer, `doctor` host diagnostics, `fsi-cht-exchange-v2` surface mapper |
 | `packages/linalg` | Linear algebra library | Direct-to-CSR two-pass assembly, sparse LDLt, BiCGSTAB/ILU(0), 3-DOF block AMG, deterministic parallel SpMV, SIMD `f64x4` PCG |
 | `packages/guard` | Device safety library | Live `sysctl` RAM/CPU probe, `laptop_safe` and `workstation` budgets, cross-process lease file, RSS watchdog |
 | `packages/gpu` | GPU compute shims | Coalesced SoA Metal D3Q19 WMLES kernel (`lbm_d3q19_soa_step`), GPU `.vtu` export, Linux Vulkan compute runner, CPU reference |
@@ -116,14 +116,15 @@ Every agent run follows the guarded `sim-contract-v2` lifecycle:
 ./build/crucible vv --run
 ./build/bloodcfd vv --run
 
-# Mesh a STEP CAD file with automatic bounding-box physical groups
-./build/anvil run path/to/part.step --tag-groups --out runs/part.msh
+# One-command cross-repo setup from any CAD STEP file + multi-view VTU plot
+./build/blood-sim init path/to/part.step --physics static --material al7075 --pure-blood --out sim
+./build/crucible check sim/case.json
+./build/crucible plan sim/case.json --out sim/out
+./build/crucible run sim/case.json --approve <plan_hash> --out sim/out
+./build/blood-sim plot sim/out/fields.vtu --out sim/out/multiview.png
 
-# Run a 3D FEA case through the full plan -> approve -> run workflow
-./build/crucible inspect examples/meshes/lug_bracket.msh
-./build/crucible check examples/cases/lug_static.json
-./build/crucible plan examples/cases/lug_static.json --out runs/lug
-./build/crucible run examples/cases/lug_static.json --approve <plan_hash> --out runs/lug
+# Or invoke anvil directly with automatic bounding-box physical groups and body splitting
+./build/anvil run path/to/part.step --tag-groups --split-bodies --out runs/part.msh
 
 # Run 3D Spalart-Allmaras RANS and Metal GPU LBM (macOS)
 ./build/bloodcfd run --mode rans_sa_3d --nx 24 --ny 12 --nz 8 --steps 40
@@ -180,7 +181,7 @@ All parity timings below were measured on Apple M5 macOS under `laptop_safe` cap
 
 Verification gates run on every commit via `sh scripts/verify.sh`:
 - `blood check` workspace type and effect check: **ok**
-- `blood test` Blood-native unit and property suite: **109/109 passed**
+- `blood test` Blood-native unit and property suite: **113/113 passed**
 - `scripts/verify.py` CLI contract, schema lint, and fail-closed exit-code `8` suite: **28/28 passed**
 - Built-in solver V&V packs (`crucible vv --run`, `bloodcfd vv --run`): **8/8** FEA and **3/3** CFD verified
 

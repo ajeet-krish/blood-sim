@@ -50,9 +50,9 @@ pub fn build_case_json_text(
     let bc_block = if physics == "thermal" {
         "\"thermal\":[{\"type\":\"temperature\",\"set\":\"xmin\",\"value\":300.0},{\"type\":\"heat_flux\",\"set\":\"xmax\",\"value\":5000.0}]".clone()
     } else if physics == "modal" {
-        "\"constraints\":[{\"type\":\"fixed\",\"set\":\"xmin\",\"dofs\":[\"x\",\"y\",\"z\"],\"value\":0.0}]".clone()
+        "\"constraints\":[{\"type\":\"constraint\",\"set\":\"xmin\",\"dofs\":[\"ux\",\"uy\",\"uz\"],\"value\":0.0}]".clone()
     } else {
-        "\"constraints\":[{\"type\":\"fixed\",\"set\":\"xmin\",\"dofs\":[\"x\",\"y\",\"z\"],\"value\":0.0}],\"loads\":[{\"type\":\"nodal_force\",\"set\":\"xmax\",\"components\":[0.0,0.0,-100.0]}]".clone()
+        "\"constraints\":[{\"type\":\"constraint\",\"set\":\"xmin\",\"dofs\":[\"ux\",\"uy\",\"uz\"],\"value\":0.0}],\"loads\":[{\"type\":\"nodal_force\",\"set\":\"xmax\",\"components\":[0.0,0.0,-100.0]}]".clone()
     }
 
     let contacts_block = if contacts.len() > 0u64 {
@@ -124,7 +124,7 @@ pub fn run_init(
     let _ = try { std.sys.write_text(mesh_out.clone(), msh_text)? } catch { _ => return .Err("cannot write ${mesh_out}".clone()) }
 
     let mat = material_preset(material)
-    let case_text = build_case_json_text("cad_study".clone(), mesh_out.clone(), physics.clone(), mat, detected.view_of())
+    let case_text = build_case_json_text("cad_study".clone(), "mesh.msh".clone(), physics.clone(), mat, detected.view_of())
     let _ = try { std.sys.write_text(case_out.clone(), case_text)? } catch { _ => return .Err("cannot write ${case_out}".clone()) }
 
     .Ok("{\"schema\":\"blood-sim.init.v2\",\"verdict\":\"ready\",\"mesh_path\":\"${mesh_out}\",\"case_path\":\"${case_out}\",\"nodes\":${m.nodes.len()},\"elements\":${m.elements.len()},\"detected_contacts\":${detected.len()},\"next_commands\":[\"crucible check ${case_out}\",\"crucible plan ${case_out} --out ${out_dir}/run\"]}".clone())
@@ -187,13 +187,9 @@ pub fn plot_vtu_to_png(vtu_path: str, out_png: str) -> Result<str, str> needs { 
     }
 
     let cells_pos = try { raw.find("<Cells")? } catch { _ => return .Err("missing <Cells> in VTU".clone()) }
-    let cells_sub = raw[cells_pos..]
-    let conn_pos = try { cells_sub.find("Name=\"connectivity\"")? } catch { _ => 0u64 }
-    let conn_str = extract_tag_inner(raw.clone(), "<DataArray", "</DataArray>", cells_pos + if conn_pos > 20u64 { conn_pos - 20u64 } else { 0u64 })
-    let off_pos = try { cells_sub.find("Name=\"offsets\"")? } catch { _ => 0u64 }
-    let off_str = extract_tag_inner(raw.clone(), "<DataArray", "</DataArray>", cells_pos + if off_pos > 20u64 { off_pos - 20u64 } else { 0u64 })
-    let typ_pos = try { cells_sub.find("Name=\"types\"")? } catch { _ => 0u64 }
-    let typ_str = extract_tag_inner(raw.clone(), "<DataArray", "</DataArray>", cells_pos + if typ_pos > 20u64 { typ_pos - 20u64 } else { 0u64 })
+    let conn_str = extract_tag_inner(raw.clone(), "Name=\"connectivity\"", "</DataArray>", cells_pos)
+    let off_str = extract_tag_inner(raw.clone(), "Name=\"offsets\"", "</DataArray>", cells_pos)
+    let typ_str = extract_tag_inner(raw.clone(), "Name=\"types\"", "</DataArray>", cells_pos)
 
     let conn = parse_u64_tokens(conn_str)
     let offs = parse_u64_tokens(off_str)
