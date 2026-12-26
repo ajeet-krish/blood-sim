@@ -40,3 +40,17 @@ test "test_coupled_cold_plate_pipeline_verified_and_guarded" {
     assert ref_res.failure_code == "resource_budget_exceeded"
     assert ref_res.mesh_elements == 0u64
 }
+
+test "test_sdk_init_material_presets_and_case_scaffold" {
+    let al = sdk.init.material_preset("al7075")
+    assert al.id == "Al_7075_T6"
+    assert (al.e_pa - 71.7e9_f64).abs() < 1.0_f64
+    let contacts = Vec.new<anvil.assembly_detect.DetectedContactPair>()
+    contacts.push(anvil.assembly_detect.DetectedContactPair {
+        slave_set: "body_1_surf".clone(), master_set: "body_0_surf".clone(), min_gap: 0.0_f64, pair_nodes: 4u64,
+    })
+    let cj = sdk.init.build_case_json_text("demo".clone(), "sim/mesh.msh".clone(), "contact".clone(), al, contacts.view_of())
+    assert cj.contains("assembly_contact_3d")
+    assert cj.contains("body_1_surf")
+    assert cj.contains("Al_7075_T6")
+}

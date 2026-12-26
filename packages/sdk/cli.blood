@@ -23,13 +23,46 @@ fn bin_exists(path: str) -> bool needs { std.sys.Fs } {
     try { std.sys.Fs.exists(path)? } catch { _ => false }
 }
 
-fn delegate_bin(bin_path: str, tail: Vec<str>) -> (str, u8) needs { std.sys.Process } {
-    let cmd = std.sys.command(bin_path)
+fn delegate_bin(local_path: str, fallback_name: str, tail: Vec<str>) -> (str, u8) needs { std.sys.Fs, std.sys.Process } {
+    let bin_path = if bin_exists(local_path.clone()) { local_path } else { fallback_name }
+    let cmd = std.sys.command(bin_path.clone())
     for i in 0..tail.len() { std.sys.arg(mut cmd, tail[i].clone()) }
     let out = try { std.sys.Process.run_status(cmd)? } catch { _ => return ("{\"error\":{\"code\":\"io_error\",\"message\":\"failed to launch ${bin_path}\"}}".clone(), 2u8) }
     let code: u8 = match out.status { .Code { code } => code, _ => 1u8 }
     let text = if out.stdout.trim().len() > 0 { out.stdout.trim().clone() } else { out.stderr.trim().clone() }
     (text, code)
+}
+
+fn opt_after(args: Vec<str>, flag: str) -> Option<str> {
+    for i in 0..args.len() {
+        if args[i] == flag && i + 1u64 < args.len() {
+            return .Some(args[i + 1u64].clone())
+        }
+    }
+    .None
+}
+
+fn has_flag(args: Vec<str>, flag: str) -> bool {
+    for i in 0..args.len() {
+        if args[i] == flag { return true }
+    }
+    false
+}
+
+fn first_pos(args: Vec<str>) -> Option<str> {
+    let i: u64 = 1
+    while i < args.len() {
+        let a = args[i]
+        if a == "--physics" || a == "--material" || a == "--out" {
+            i += 2u64
+            continue
+        }
+        if !a.starts_with("-") {
+            return .Some(a.clone())
+        }
+        i += 1u64
+    }
+    .None
 }
 
 pub fn dispatch(args: Vec<str>) -> (str, u8) needs { std.sys.Fs, std.sys.Process } {
@@ -61,13 +94,39 @@ pub fn dispatch(args: Vec<str>) -> (str, u8) needs { std.sys.Fs, std.sys.Process
         let raw = try { std.sys.Fs.read_text(lp)? } catch { _ => "{\"schema\":\"blood-sim.guard-lease.v1\",\"leases\":[]}".clone() }
         return (raw, 0u8)
     }
+    if verb == "init" {
+        let inp = match first_pos(args.clone()) {
+            .Some(p) => p,
+            .None => return ("{\"error\":{\"code\":\"usage_error\",\"message\":\"usage: blood-sim init <file.step|mesh.msh> [--physics static|thermal|modal|contact|nonlinear] [--material al7075|steel174ph|ti64|copper] [--pure-blood] [--split-bodies] [--out DIR]\"}}".clone(), 2u8),
+        }
+        let phys = opt_after(args.clone(), "--physics".clone()) ?? "static".clone()
+        let mat = opt_after(args.clone(), "--material".clone()) ?? "al7075".clone()
+        let out_d = opt_after(args.clone(), "--out".clone()) ?? "sim".clone()
+        let pure_b = has_flag(args.clone(), "--pure-blood".clone())
+        let split_b = has_flag(args, "--split-bodies".clone())
+        return match sdk.init.run_init(inp, phys, mat, out_d, pure_b, split_b) {
+            .Ok(j) => (j, 0u8),
+            .Err(e) => ("{\"error\":{\"code\":\"init_error\",\"message\":\"${e}\"}}".clone(), 2u8),
+        }
+    }
+    if verb == "plot" {
+        let vtu_p = match first_pos(args.clone()) {
+            .Some(p) => p,
+            .None => return ("{\"error\":{\"code\":\"usage_error\",\"message\":\"usage: blood-sim plot <fields.vtu> [--out plot.png]\"}}".clone(), 2u8),
+        }
+        let out_p = opt_after(args, "--out".clone()) ?? "multiview.png".clone()
+        return match sdk.init.plot_vtu_to_png(vtu_p, out_p) {
+            .Ok(j) => (j, 0u8),
+            .Err(e) => ("{\"error\":{\"code\":\"plot_error\",\"message\":\"${e}\"}}".clone(), 2u8),
+        }
+    }
     let tail = Vec.with_capacity<str>(args.len())
     for i in 1..args.len() { tail.push(args[i].clone()) }
-    if verb == "fea" { return delegate_bin("./build/crucible".clone(), tail) }
-    if verb == "cfd" { return delegate_bin("./build/bloodcfd".clone(), tail) }
-    if verb == "mesh" { return delegate_bin("./build/anvil".clone(), tail) }
+    if verb == "fea" { return delegate_bin("./build/crucible".clone(), "crucible".clone(), tail) }
+    if verb == "cfd" { return delegate_bin("./build/bloodcfd".clone(), "bloodcfd".clone(), tail) }
+    if verb == "mesh" { return delegate_bin("./build/anvil".clone(), "anvil".clone(), tail) }
     if verb == "help" || verb == "--help" || verb == "-h" {
-        return ("{\"schema\":\"blood-sim.help.v2\",\"product\":\"blood-sim\",\"verbs\":[\"version\",\"doctor\",\"guard\",\"fea\",\"cfd\",\"mesh\",\"help\"]}".clone(), 0u8)
+        return ("{\"schema\":\"blood-sim.help.v2\",\"product\":\"blood-sim\",\"verbs\":[\"version\",\"doctor\",\"guard\",\"init\",\"plot\",\"fea\",\"cfd\",\"mesh\",\"help\"]}".clone(), 0u8)
     }
     ("{\"error\":{\"code\":\"usage_error\",\"message\":\"unknown subcommand '${verb}'\"}}".clone(), 2u8)
 }

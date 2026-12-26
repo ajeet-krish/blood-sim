@@ -1,0 +1,276 @@
+namespace sdk.init
+
+// One-command cross-repo CAD scaffolding (`blood-sim init`) and
+// native 3D multi-view VTU contour PNG renderer (`blood-sim plot`).
+
+pub struct MaterialPreset {
+    pub id: str
+    pub e_pa: f64
+    pub nu: f64
+    pub k_w_mk: f64
+    pub rho: f64
+}
+
+pub fn material_preset(name: str) -> MaterialPreset {
+    if name == "steel174ph" || name == "steel" {
+        return MaterialPreset { id: "17-4PH_H900".clone(), e_pa: 197.0e9_f64, nu: 0.272_f64, k_w_mk: 18.4_f64, rho: 7800.0_f64 }
+    }
+    if name == "ti64" || name == "titanium" {
+        return MaterialPreset { id: "Ti-6Al-4V".clone(), e_pa: 113.8e9_f64, nu: 0.342_f64, k_w_mk: 6.7_f64, rho: 4430.0_f64 }
+    }
+    if name == "copper" || name == "cu" {
+        return MaterialPreset { id: "Cu_OFHC".clone(), e_pa: 117.0e9_f64, nu: 0.34_f64, k_w_mk: 385.0_f64, rho: 8960.0_f64 }
+    }
+    MaterialPreset { id: "Al_7075_T6".clone(), e_pa: 71.7e9_f64, nu: 0.33_f64, k_w_mk: 130.0_f64, rho: 2810.0_f64 }
+}
+
+fn join_p(a: str, b: str) -> str {
+    if a.ends_with("/") { "${a}${b}".clone() } else { "${a}/${b}".clone() }
+}
+
+pub fn build_case_json_text(
+    case_name: str,
+    mesh_path: str,
+    physics: str,
+    mat: MaterialPreset,
+    contacts: [anvil.assembly_detect.DetectedContactPair],
+) -> str {
+    let atype = if physics == "thermal" { "steady_thermal".clone() }
+        else if physics == "modal" { "modal_3d".clone() }
+        else if physics == "contact" { "assembly_contact_3d".clone() }
+        else if physics == "nonlinear" { "nonlinear_static_3d".clone() }
+        else { "static_linear".clone() }
+
+    let mat_block = if physics == "thermal" {
+        "{\"id\":\"${mat.id}\",\"k\":${mat.k_w_mk}}".clone()
+    } else {
+        "{\"id\":\"${mat.id}\",\"E\":${mat.e_pa},\"nu\":${mat.nu},\"rho\":${mat.rho}}".clone()
+    }
+
+    let bc_block = if physics == "thermal" {
+        "\"thermal\":[{\"type\":\"temperature\",\"set\":\"xmin\",\"value\":300.0},{\"type\":\"heat_flux\",\"set\":\"xmax\",\"value\":5000.0}]".clone()
+    } else if physics == "modal" {
+        "\"constraints\":[{\"type\":\"fixed\",\"set\":\"xmin\",\"dofs\":[\"x\",\"y\",\"z\"],\"value\":0.0}]".clone()
+    } else {
+        "\"constraints\":[{\"type\":\"fixed\",\"set\":\"xmin\",\"dofs\":[\"x\",\"y\",\"z\"],\"value\":0.0}],\"loads\":[{\"type\":\"nodal_force\",\"set\":\"xmax\",\"components\":[0.0,0.0,-100.0]}]".clone()
+    }
+
+    let contacts_block = if contacts.len() > 0u64 {
+        let s = ",\"contacts\":[".clone()
+        for i in 0..contacts.len() {
+            if i > 0u64 { s.push(",") }
+            let cp = contacts[i]
+            s.push("{\"slave\":\"${cp.slave_set}\",\"master\":\"${cp.master_set}\",\"mode\":\"tied\",\"penalty\":1.0e11,\"search_radius\":0.05}")
+        }
+        s.push("]")
+        s
+    } else {
+        "".clone()
+    }
+
+    """
+{
+  "schema": "crucible.case.v2",
+  "name": "${case_name}",
+  "mesh": { "path": "${mesh_path}", "format": "msh41" },
+  "units": { "system": "si", "display": "si" },
+  "analysis": { "type": "${atype}", "formulation": "solid_3d" },
+  "materials": [${mat_block}],
+  "assignments": [{ "set": "solid", "material": "${mat.id}" }],
+  ${bc_block}${contacts_block},
+  "outputs": { "vtu": true, "report": true, "plots": true },
+  "resources": { "profile": "balanced", "threads": 3, "memory_mb": 2048 }
+}
+""".clone()
+}
+
+pub fn run_init(
+    input_path: str,
+    physics: str,
+    material: str,
+    out_dir: str,
+    pure_blood: bool,
+    split_bodies: bool,
+) -> Result<str, str> needs { std.sys.Fs, std.sys.Process } {
+    let _ = try { std.sys.Fs.make_dir_all(out_dir.clone())? } catch { _ => return .Err("failed to create ${out_dir}".clone()) }
+    let mesh_out = join_p(out_dir.clone(), "mesh.msh".clone())
+    let case_out = join_p(out_dir.clone(), "case.json".clone())
+
+    let is_step = input_path.ends_with(".step") || input_path.ends_with(".stp") || input_path.ends_with(".STEP") || input_path.ends_with(".STP")
+    let m = if is_step {
+        if pure_blood || !anvil.cad.probe_gmsh_available() {
+            let sraw = try { std.sys.Fs.read_text(input_path.clone())? } catch { _ => return .Err("cannot read ${input_path}".clone()) }
+            anvil.step_brep.mesh_step_pure_blood(sraw, 8u64, 8u64, 6u64, 2u64, "solid".clone())
+        } else {
+            let gm = anvil.cad.mesh_step_via_gmsh_opts(input_path.clone(), mesh_out.clone(), 0.01_f64, 0.0025_f64, 2u64, true)?
+            anvil.cad.tag_bbox_physical_groups(mut gm, "solid".clone(), 0.03_f64)
+            gm
+        }
+    } else {
+        let mraw = try { std.sys.Fs.read_text(input_path.clone())? } catch { _ => return .Err("cannot read ${input_path}".clone()) }
+        let parsed = mesh.parse_auto(mraw)
+        if parsed.error is .Some(msg) { return .Err("mesh parse error: ${msg}".clone()) }
+        parsed
+    }
+
+    let detected = Vec.new<anvil.assembly_detect.DetectedContactPair>()
+    if split_bodies || physics == "contact" {
+        let surfs = anvil.assembly_detect.split_connected_bodies(mut m, 3u8)
+        let pairs = anvil.assembly_detect.detect_contact_pairs(m.clone(), surfs.view_of(), 0.05_f64)
+        for pi in 0..pairs.len() { detected.push(pairs[pi].clone()) }
+    }
+
+    let msh_text = anvil.mesher.write_msh41(m.clone())
+    let _ = try { std.sys.write_text(mesh_out.clone(), msh_text)? } catch { _ => return .Err("cannot write ${mesh_out}".clone()) }
+
+    let mat = material_preset(material)
+    let case_text = build_case_json_text("cad_study".clone(), mesh_out.clone(), physics.clone(), mat, detected.view_of())
+    let _ = try { std.sys.write_text(case_out.clone(), case_text)? } catch { _ => return .Err("cannot write ${case_out}".clone()) }
+
+    .Ok("{\"schema\":\"blood-sim.init.v2\",\"verdict\":\"ready\",\"mesh_path\":\"${mesh_out}\",\"case_path\":\"${case_out}\",\"nodes\":${m.nodes.len()},\"elements\":${m.elements.len()},\"detected_contacts\":${detected.len()},\"next_commands\":[\"crucible check ${case_out}\",\"crucible plan ${case_out} --out ${out_dir}/run\"]}".clone())
+}
+
+fn parse_f64_or(s: str, def_val: f64) -> f64 {
+    try { std.num.parse_f64(s.trim())? } catch { _ => def_val }
+}
+
+fn parse_u64_or(s: str, def_val: u64) -> u64 {
+    try { std.num.parse_u64(s.trim())? } catch { _ => def_val }
+}
+
+fn extract_tag_inner(text: str, start_marker: str, end_marker: str, after_pos: u64) -> str {
+    let sub = text[after_pos..]
+    let p0 = try { sub.find(start_marker)? } catch { _ => return "".clone() }
+    let rest = sub[p0..]
+    let gt = try { rest.find(">")? } catch { _ => return "".clone() }
+    let body = rest[gt + 1u64..]
+    let p1 = try { body.find(end_marker)? } catch { _ => return "".clone() }
+    body[0..p1].trim().clone()
+}
+
+fn parse_f64_tokens(s: str) -> Vec<f64> {
+    let out = Vec.new<f64>()
+    let lines = s.split("\n")
+    for li in 0..lines.len() {
+        let parts = lines[li].trim().split(" ")
+        for pi in 0..parts.len() {
+            let tok = parts[pi].trim()
+            if tok.len() > 0u64 { out.push(parse_f64_or(tok, 0.0_f64)) }
+        }
+    }
+    out
+}
+
+fn parse_u64_tokens(s: str) -> Vec<u64> {
+    let out = Vec.new<u64>()
+    let lines = s.split("\n")
+    for li in 0..lines.len() {
+        let parts = lines[li].trim().split(" ")
+        for pi in 0..parts.len() {
+            let tok = parts[pi].trim()
+            if tok.len() > 0u64 { out.push(parse_u64_or(tok, 0u64)) }
+        }
+    }
+    out
+}
+
+pub fn plot_vtu_to_png(vtu_path: str, out_png: str) -> Result<str, str> needs { std.sys.Fs } {
+    let raw = try { std.sys.Fs.read_text(vtu_path.clone())? } catch { _ => return .Err("cannot read ${vtu_path}".clone()) }
+    let pts_pos = try { raw.find("<Points")? } catch { _ => return .Err("missing <Points> in VTU".clone()) }
+    let pts_str = extract_tag_inner(raw.clone(), "<DataArray", "</DataArray>", pts_pos)
+    let coords_flat = parse_f64_tokens(pts_str)
+    let nnode = coords_flat.len() / 3u64
+    if nnode == 0u64 { return .Err("empty <Points> in VTU".clone()) }
+    let nodes = Vec.with_capacity<[f64; 3]>(nnode)
+    for i in 0..nnode {
+        nodes.push([coords_flat[i * 3u64], coords_flat[i * 3u64 + 1u64], coords_flat[i * 3u64 + 2u64]])
+    }
+
+    let cells_pos = try { raw.find("<Cells")? } catch { _ => return .Err("missing <Cells> in VTU".clone()) }
+    let cells_sub = raw[cells_pos..]
+    let conn_pos = try { cells_sub.find("Name=\"connectivity\"")? } catch { _ => 0u64 }
+    let conn_str = extract_tag_inner(raw.clone(), "<DataArray", "</DataArray>", cells_pos + if conn_pos > 20u64 { conn_pos - 20u64 } else { 0u64 })
+    let off_pos = try { cells_sub.find("Name=\"offsets\"")? } catch { _ => 0u64 }
+    let off_str = extract_tag_inner(raw.clone(), "<DataArray", "</DataArray>", cells_pos + if off_pos > 20u64 { off_pos - 20u64 } else { 0u64 })
+    let typ_pos = try { cells_sub.find("Name=\"types\"")? } catch { _ => 0u64 }
+    let typ_str = extract_tag_inner(raw.clone(), "<DataArray", "</DataArray>", cells_pos + if typ_pos > 20u64 { typ_pos - 20u64 } else { 0u64 })
+
+    let conn = parse_u64_tokens(conn_str)
+    let offs = parse_u64_tokens(off_str)
+    let typs = parse_u64_tokens(typ_str)
+
+    let tris = Vec.new<[u64; 3]>()
+    let prev_off: u64 = 0
+    for ci in 0..offs.len() {
+        let end_off = offs[ci]
+        let ctype = if ci < typs.len() { typs[ci] } else { 0u64 }
+        if end_off > prev_off && end_off <= conn.len() {
+            let cnt = end_off - prev_off
+            if (ctype == 5u64 || ctype == 22u64) && cnt >= 3u64 {
+                tris.push([conn[prev_off], conn[prev_off + 1u64], conn[prev_off + 2u64]])
+            } else if (ctype == 9u64 || ctype == 23u64) && cnt >= 4u64 {
+                tris.push([conn[prev_off], conn[prev_off + 1u64], conn[prev_off + 2u64]])
+                tris.push([conn[prev_off], conn[prev_off + 2u64], conn[prev_off + 3u64]])
+            } else if (ctype == 10u64 || ctype == 24u64) && cnt >= 4u64 {
+                let a = conn[prev_off]; let b = conn[prev_off + 1u64]; let c = conn[prev_off + 2u64]; let d = conn[prev_off + 3u64]
+                tris.push([a, b, c]); tris.push([a, b, d]); tris.push([b, c, d]); tris.push([a, c, d])
+            } else if ctype == 12u64 && cnt >= 8u64 {
+                let n0 = conn[prev_off]; let n1 = conn[prev_off + 1u64]; let n2 = conn[prev_off + 2u64]; let n3 = conn[prev_off + 3u64]
+                let n4 = conn[prev_off + 4u64]; let n5 = conn[prev_off + 5u64]; let n6 = conn[prev_off + 6u64]; let n7 = conn[prev_off + 7u64]
+                tris.push([n0, n1, n2]); tris.push([n0, n2, n3])
+                tris.push([n4, n5, n6]); tris.push([n4, n6, n7])
+                tris.push([n0, n1, n5]); tris.push([n0, n5, n4])
+                tris.push([n2, n3, n7]); tris.push([n2, n7, n6])
+            }
+        }
+        prev_off = end_off
+    }
+    if tris.len() == 0u64 { return .Err("no supported triangles or solid cells found in VTU".clone()) }
+
+    let vals = Vec.filled(nnode, 0.0_f64)
+    let has_pd = false
+    let pd_pos_opt: Option<u64> = try { .Some(raw.find("<PointData")?) } catch { _ => .None }
+    if pd_pos_opt is .Some(pd_pos) {
+        let pds = extract_tag_inner(raw.clone(), "<DataArray", "</DataArray>", pd_pos)
+        let pv = parse_f64_tokens(pds)
+        if pv.len() >= nnode {
+            let comp = pv.len() / nnode
+            if comp == 3u64 {
+                for i in 0..nnode {
+                    let vx = pv[i * 3u64]; let vy = pv[i * 3u64 + 1u64]; let vz = pv[i * 3u64 + 2u64]
+                    vals[i] = (vx * vx + vy * vy + vz * vz).sqrt()
+                }
+            } else {
+                for i in 0..nnode { vals[i] = pv[i * comp] }
+            }
+            has_pd = true
+        }
+    }
+    if !has_pd {
+        let cd_pos_opt: Option<u64> = try { .Some(raw.find("<CellData")?) } catch { _ => .None }
+        if cd_pos_opt is .Some(cd_pos) {
+            let cds = extract_tag_inner(raw.clone(), "<DataArray", "</DataArray>", cd_pos)
+            let cv = parse_f64_tokens(cds)
+            if cv.len() >= offs.len() && offs.len() > 0u64 {
+                let cnts = Vec.filled(nnode, 0.0_f64)
+                let p0: u64 = 0
+                for ci in 0..offs.len() {
+                    let p1 = offs[ci]
+                    let v = cv[ci]
+                    for k in p0..p1 {
+                        if k < conn.len() && conn[k] < nnode {
+                            vals[conn[k]] += v
+                            cnts[conn[k]] += 1.0_f64
+                        }
+                    }
+                    p0 = p1
+                }
+                for i in 0..nnode { if cnts[i] > 0.0_f64 { vals[i] /= cnts[i] } }
+            }
+        }
+    }
+
+    let png_bytes = crucible.png.multiview_contour_png(nodes.view_of(), tris.view_of(), vals.view_of(), 1024u64, 768u64)
+    let _ = try { std.sys.Fs.write(out_png.clone(), png_bytes)? } catch { _ => return .Err("cannot write ${out_png}".clone()) }
+    .Ok("{\"schema\":\"blood-sim.plot.v2\",\"verdict\":\"ok\",\"vtu_path\":\"${vtu_path}\",\"out_png\":\"${out_png}\",\"nodes\":${nnode},\"triangles\":${tris.len()}}".clone())
+}
