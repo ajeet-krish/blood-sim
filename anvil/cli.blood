@@ -205,7 +205,7 @@ fn handle_plan(ps: Parsed) -> Result<str, CliError> needs { std.sys.Process } {
 @derive(std.Json)
 struct RunOut {
     pub schema: str, pub kind: str, pub verdict: str, pub nodes: u64, pub elements: u64,
-    pub min_scaled_jacobian: f64, pub max_aspect_ratio: f64, pub out_path: str,
+    pub min_scaled_jacobian: f64, pub max_aspect_ratio: f64, pub bodies: u64, pub detected_contacts: u64, pub out_path: str,
 }
 
 fn handle_run(ps: Parsed) -> Result<str, CliError> needs { std.sys.Fs, std.sys.Process } {
@@ -275,11 +275,20 @@ fn handle_run(ps: Parsed) -> Result<str, CliError> needs { std.sys.Fs, std.sys.P
         anvil.cad.tag_bbox_physical_groups(mut m, "solid".clone(), 0.03_f64)
     }
 
+    let bodies_count: u64 = 1
+    let contacts_count: u64 = 0
+    if ps.flags.contains("split-bodies") {
+        let surfs = anvil.assembly_detect.split_connected_bodies(mut m, 3u8)
+        bodies_count = surfs.len()
+        let pairs = anvil.assembly_detect.detect_contact_pairs(m.clone(), surfs.view_of(), 0.05_f64)
+        contacts_count = pairs.len()
+    }
+
     let qsum = mesh.mesh_quality_summary(m.clone(), 3u8)
     if qsum.min_scaled_jacobian < 0.01_f64 && !ps.flags.contains("allow-low-quality") {
         return .Err(bad_err("verification_failed".clone(), "mesh quality gate failed".clone(), .Some("quality_gates".clone()), .None, 8))
     }
-    if out_path.len() > 0 && (!is_step || ps.flags.contains("tag-groups") || ps.flags.contains("pure-blood")) {
+    if out_path.len() > 0 && (!is_step || ps.flags.contains("tag-groups") || ps.flags.contains("pure-blood") || ps.flags.contains("split-bodies")) {
         let text = if fmt == "msh22" {
             anvil.mesher.write_msh22(m.clone())
         } else if fmt == "su2" {
@@ -292,7 +301,8 @@ fn handle_run(ps: Parsed) -> Result<str, CliError> needs { std.sys.Fs, std.sys.P
     .Ok(std.json.encode(RunOut {
         schema: "anvil.result.v2".clone(), kind, verdict: "verified".clone(),
         nodes: m.nodes.len(), elements: m.elements.len(),
-        min_scaled_jacobian: qsum.min_scaled_jacobian, max_aspect_ratio: qsum.max_aspect_ratio, out_path,
+        min_scaled_jacobian: qsum.min_scaled_jacobian, max_aspect_ratio: qsum.max_aspect_ratio,
+        bodies: bodies_count, detected_contacts: contacts_count, out_path,
     }))
 }
 

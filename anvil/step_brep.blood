@@ -8,6 +8,9 @@ pub struct BrepFace {
     pub surface_kind: str
     pub loop_pts: Vec<[f64; 3]>
     pub normal: [f64; 3]
+    pub radius: f64
+    pub origin: [f64; 3]
+    pub axis_z: [f64; 3]
 }
 
 pub struct StepBrep {
@@ -118,6 +121,8 @@ pub fn parse_step_brep(text: str) -> StepBrep {
     }
 
     let points = Map.new<u64, [f64; 3]>()
+    let dirs = Map.new<u64, [f64; 3]>()
+    let axes = Map.new<u64, ([f64; 3], [f64; 3])>()
     let vertices = Map.new<u64, u64>()
     let edges = Map.new<u64, [u64; 2]>()
     let oriented_edges = Map.new<u64, (u64, bool)>()
@@ -141,6 +146,17 @@ pub fn parse_step_brep(text: str) -> StepBrep {
                     if p[d] < lo[d] { lo[d] = p[d] }
                     if p[d] > hi[d] { hi[d] = p[d] }
                 }
+            }
+        } else if stmt.starts_with("DIRECTION") {
+            if extract_inner_parens_coords(stmt.clone()) is .Some(raw_d) {
+                dirs.insert(id, vec3_norm(raw_d))
+            }
+        } else if stmt.starts_with("AXIS2_PLACEMENT_3D") {
+            let refs = collect_refs(stmt.clone())
+            if refs.len() >= 2u64 {
+                let org = points.lookup(refs[0]) ?? [0.0_f64; 3]
+                let ax = dirs.lookup(refs[1]) ?? [0.0_f64, 0.0_f64, 1.0_f64]
+                axes.insert(id, (org, ax))
             }
         } else if stmt.starts_with("VERTEX_POINT") {
             let refs = collect_refs(stmt.clone())
@@ -182,11 +198,25 @@ pub fn parse_step_brep(text: str) -> StepBrep {
             else if surf_stmt.starts_with("B_SPLINE_SURFACE") { "nurbs".clone() }
             else { "surface".clone() }
 
+        let surf_refs = collect_refs(surf_stmt.clone())
+        let (s_org, s_ax) = if surf_refs.len() >= 1u64 {
+            axes.lookup(surf_refs[0]) ?? ([0.0_f64; 3], [0.0_f64, 0.0_f64, 1.0_f64])
+        } else {
+            ([0.0_f64; 3], [0.0_f64, 0.0_f64, 1.0_f64])
+        }
+        let s_rad = if skind == "cylinder" || skind == "sphere" {
+            let p_close = try { surf_stmt.rfind(")")? } catch { _ => surf_stmt.len() }
+            let p_comma = try { surf_stmt[0..p_close].rfind(",")? } catch { _ => 0u64 }
+            if p_comma > 0u64 && p_comma + 1u64 < p_close {
+                parse_f64_or(surf_stmt[p_comma + 1u64..p_close], 0.0_f64) * units_scale
+            } else { 0.0_f64 }
+        } else { 0.0_f64 }
+
         let bound_id = refs[0]
         let loop_id = bounds.lookup(bound_id) ?? 0u64
-        if loop_id == 0u64 { continue }
-        let oe_list = loops.lookup(loop_id) ?? Vec.new<u64>()
-        if oe_list.len() < 3u64 { continue }
+        if loop_id == 0u64 && skind != "cylinder" && skind != "sphere" { continue }
+        let oe_list = if loop_id != 0u64 { loops.lookup(loop_id) ?? Vec.new<u64>() } else { Vec.new<u64>() }
+        if oe_list.len() < 3u64 && skind != "cylinder" && skind != "sphere" { continue }
 
         let loop_pts = Vec.new<[f64; 3]>()
         for oi in 0..oe_list.len() {
@@ -197,7 +227,6 @@ pub fn parse_step_brep(text: str) -> StepBrep {
             let p_id = vertices.lookup(v_id) ?? 0u64
             if p_id != 0u64 {
                 if points.lookup(p_id) is .Some(pt) {
-                    // Skip near-duplicate consecutive vertices
                     let dup = false
                     if loop_pts.len() > 0u64 {
                         let prev = loop_pts[loop_pts.len() - 1u64]
@@ -208,7 +237,7 @@ pub fn parse_step_brep(text: str) -> StepBrep {
                 }
             }
         }
-        if loop_pts.len() < 3u64 { continue }
+        if loop_pts.len() < 3u64 && skind != "cylinder" && skind != "sphere" { continue }
 
         // Newell normal from loop vertices
         let nx = 0.0_f64; let ny = 0.0_f64; let nz = 0.0_f64
@@ -220,8 +249,8 @@ pub fn parse_step_brep(text: str) -> StepBrep {
             ny += (a[2] - b[2]) * (a[0] + b[0])
             nz += (a[0] - b[0]) * (a[1] + b[1])
         }
-        let normal = vec3_norm([nx, ny, nz])
-        faces.push(BrepFace { id: fid, surface_kind: skind, loop_pts, normal })
+        let normal = if npts >= 3u64 { vec3_norm([nx, ny, nz]) } else { s_ax }
+        faces.push(BrepFace { id: fid, surface_kind: skind, loop_pts, normal, radius: s_rad, origin: s_org, axis_z: s_ax })
     }
 
     StepBrep {
@@ -305,11 +334,102 @@ pub fn triangulate_polygon_2d(xs: [f64], ys: [f64]) -> Vec<[u64; 3]> {
     tris
 }
 
-// Triangulate all B-Rep faces into 3D triangles.
+// Tessellate a cylindrical patch around axis_z with given radius and axial span [z_lo, z_hi].
+pub fn tessellate_cylinder_patch(origin: [f64; 3], axis_z: [f64; 3], radius: f64, z_lo: f64, z_hi: f64, n_theta: u64, n_z: u64) -> Vec<anvil.cad.StlTriangle> {
+    let out = Vec.new<anvil.cad.StlTriangle>()
+    if radius <= 0.0_f64 || n_theta < 3u64 || n_z == 0u64 { return out }
+    let ax = vec3_norm(axis_z)
+    let ref_v = if ax[0].abs() < 0.9_f64 { [1.0_f64, 0.0_f64, 0.0_f64] } else { [0.0_f64, 1.0_f64, 0.0_f64] }
+    let u_ax = vec3_norm(vec3_cross(ref_v, ax))
+    let v_ax = vec3_cross(ax, u_ax)
+    let two_pi = 6.283185307179586_f64
+    let dz = (z_hi - z_lo) / n_z.to_f64()
+
+    for kz in 0..n_z {
+        let z0 = z_lo + kz.to_f64() * dz
+        let z1 = z0 + dz
+        for kt in 0..n_theta {
+            let t0 = two_pi * (kt.to_f64() / n_theta.to_f64())
+            let t1 = two_pi * ((kt + 1u64).to_f64() / n_theta.to_f64())
+            let c0 = t0.cos(); let s0 = t0.sin()
+            let c1 = t1.cos(); let s1 = t1.sin()
+            let p00 = [
+                origin[0] + radius * (c0 * u_ax[0] + s0 * v_ax[0]) + z0 * ax[0],
+                origin[1] + radius * (c0 * u_ax[1] + s0 * v_ax[1]) + z0 * ax[1],
+                origin[2] + radius * (c0 * u_ax[2] + s0 * v_ax[2]) + z0 * ax[2],
+            ]
+            let p10 = [
+                origin[0] + radius * (c1 * u_ax[0] + s1 * v_ax[0]) + z0 * ax[0],
+                origin[1] + radius * (c1 * u_ax[1] + s1 * v_ax[1]) + z0 * ax[1],
+                origin[2] + radius * (c1 * u_ax[2] + s1 * v_ax[2]) + z0 * ax[2],
+            ]
+            let p11 = [
+                origin[0] + radius * (c1 * u_ax[0] + s1 * v_ax[0]) + z1 * ax[0],
+                origin[1] + radius * (c1 * u_ax[1] + s1 * v_ax[1]) + z1 * ax[1],
+                origin[2] + radius * (c1 * u_ax[2] + s1 * v_ax[2]) + z1 * ax[2],
+            ]
+            let p01 = [
+                origin[0] + radius * (c0 * u_ax[0] + s0 * v_ax[0]) + z1 * ax[0],
+                origin[1] + radius * (c0 * u_ax[1] + s0 * v_ax[1]) + z1 * ax[1],
+                origin[2] + radius * (c0 * u_ax[2] + s0 * v_ax[2]) + z1 * ax[2],
+            ]
+            out.push(anvil.cad.StlTriangle { v0: p00, v1: p10, v2: p11 })
+            out.push(anvil.cad.StlTriangle { v0: p00, v1: p11, v2: p01 })
+        }
+    }
+    out
+}
+
+// Tessellate a spherical surface centered at `center` with `radius`.
+pub fn tessellate_sphere_patch(center: [f64; 3], radius: f64, n_theta: u64, n_phi: u64) -> Vec<anvil.cad.StlTriangle> {
+    let out = Vec.new<anvil.cad.StlTriangle>()
+    if radius <= 0.0_f64 || n_theta < 3u64 || n_phi < 2u64 { return out }
+    let pi = 3.141592653589793_f64
+    let two_pi = 6.283185307179586_f64
+    for kp in 0..n_phi {
+        let p0 = pi * (kp.to_f64() / n_phi.to_f64())
+        let p1 = pi * ((kp + 1u64).to_f64() / n_phi.to_f64())
+        for kt in 0..n_theta {
+            let t0 = two_pi * (kt.to_f64() / n_theta.to_f64())
+            let t1 = two_pi * ((kt + 1u64).to_f64() / n_theta.to_f64())
+            let q00 = [center[0] + radius * p0.sin() * t0.cos(), center[1] + radius * p0.sin() * t0.sin(), center[2] + radius * p0.cos()]
+            let q10 = [center[0] + radius * p0.sin() * t1.cos(), center[1] + radius * p0.sin() * t1.sin(), center[2] + radius * p0.cos()]
+            let q11 = [center[0] + radius * p1.sin() * t1.cos(), center[1] + radius * p1.sin() * t1.sin(), center[2] + radius * p1.cos()]
+            let q01 = [center[0] + radius * p1.sin() * t0.cos(), center[1] + radius * p1.sin() * t0.sin(), center[2] + radius * p1.cos()]
+            out.push(anvil.cad.StlTriangle { v0: q00, v1: q10, v2: q11 })
+            out.push(anvil.cad.StlTriangle { v0: q00, v1: q11, v2: q01 })
+        }
+    }
+    out
+}
+
+// Triangulate all B-Rep faces into 3D triangles (planar ear-clipping + curved cylinder/sphere tessellation).
 pub fn triangulate_brep_faces(brep: StepBrep) -> Vec<anvil.cad.StlTriangle> {
     let out = Vec.new<anvil.cad.StlTriangle>()
     for fi in 0..brep.faces.len() {
         let f = brep.faces[fi]
+        if f.surface_kind == "cylinder" && f.radius > 0.0_f64 {
+            let z_lo = 0.0_f64
+            let z_hi = f.radius * 2.0_f64
+            if f.loop_pts.len() > 0u64 {
+                z_lo = 1.0e30_f64
+                z_hi = -1.0e30_f64
+                for k in 0..f.loop_pts.len() {
+                    let h = vec3_dot(vec3_sub(f.loop_pts[k], f.origin), f.axis_z)
+                    if h < z_lo { z_lo = h }
+                    if h > z_hi { z_hi = h }
+                }
+                if (z_hi - z_lo).abs() < 1.0e-9_f64 { z_hi = z_lo + f.radius * 2.0_f64 }
+            }
+            let ctris = tessellate_cylinder_patch(f.origin, f.axis_z, f.radius, z_lo, z_hi, 16u64, 4u64)
+            for ti in 0..ctris.len() { out.push(ctris[ti].clone()) }
+            continue
+        }
+        if f.surface_kind == "sphere" && f.radius > 0.0_f64 {
+            let stris = tessellate_sphere_patch(f.origin, f.radius, 16u64, 8u64)
+            for ti in 0..stris.len() { out.push(stris[ti].clone()) }
+            continue
+        }
         let n = f.loop_pts.len()
         if n < 3u64 { continue }
         let origin = f.loop_pts[0]

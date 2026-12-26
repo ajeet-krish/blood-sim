@@ -1,0 +1,187 @@
+namespace anvil.assembly_detect
+
+// Multi-body assembly connected-component splitter and touching contact pair detector.
+
+pub struct DetectedContactPair {
+    pub slave_set: str
+    pub master_set: str
+    pub min_gap: f64
+    pub pair_nodes: u64
+}
+
+fn face_node_key(nodes: [u64; 4], cnt: u64) -> str {
+    let arr = nodes
+    for i in 0..cnt {
+        for j in 0..(cnt - 1u64 - i) {
+            if arr[j] > arr[j + 1u64] {
+                let tmp = arr[j]
+                arr[j] = arr[j + 1u64]
+                arr[j + 1u64] = tmp
+            }
+        }
+    }
+    if cnt == 3u64 {
+        "${arr[0]},${arr[1]},${arr[2]}".clone()
+    } else {
+        "${arr[0]},${arr[1]},${arr[2]},${arr[3]}".clone()
+    }
+}
+
+fn elem_face_nodes(el: mesh.Element, f: u64) -> (u64, [u64; 4], mesh.ElemKind) {
+    if (el.kind is .Tet4) || (el.kind is .Tet10) {
+        let k: [u64; 4] = if f == 0u64 { [el.nodes[0], el.nodes[1], el.nodes[2], 0u64] }
+            else if f == 1u64 { [el.nodes[0], el.nodes[1], el.nodes[3], 0u64] }
+            else if f == 2u64 { [el.nodes[1], el.nodes[2], el.nodes[3], 0u64] }
+            else { [el.nodes[0], el.nodes[2], el.nodes[3], 0u64] }
+        return (3u64, k, .Tri3)
+    }
+    let k: [u64; 4] = if f == 0u64 { [el.nodes[0], el.nodes[1], el.nodes[2], el.nodes[3]] }
+        else if f == 1u64 { [el.nodes[4], el.nodes[5], el.nodes[6], el.nodes[7]] }
+        else if f == 2u64 { [el.nodes[0], el.nodes[1], el.nodes[5], el.nodes[4]] }
+        else if f == 3u64 { [el.nodes[1], el.nodes[2], el.nodes[6], el.nodes[5]] }
+        else if f == 4u64 { [el.nodes[2], el.nodes[3], el.nodes[7], el.nodes[6]] }
+        else { [el.nodes[3], el.nodes[0], el.nodes[4], el.nodes[7]] }
+    (4u64, k, .Quad4)
+}
+
+// Split disconnected 3D bodies via shared-node BFS and tag body_i + body_i_surf sets.
+pub fn split_connected_bodies(mut m: mesh.Mesh, domain_dim: u8) -> Vec<str> {
+    let ne = m.elements.len()
+    let nn = m.nodes.len()
+    let node_to_elems = Vec.with_capacity<Vec<u64>>(nn)
+    for _ in 0..nn { node_to_elems.push(Vec.new<u64>()) }
+    for ei in 0..ne {
+        let el = m.elements[ei]
+        if el.dim == domain_dim {
+            for a in 0..el.nn.to_u64() {
+                let nid = el.nodes[a]
+                if nid < nn { node_to_elems[nid].push(ei) }
+            }
+        }
+    }
+
+    let comp = Vec.filled(ne, -1i64)
+    let n_comp: u64 = 0
+    let surf_names = Vec.new<str>()
+
+    for seed in 0..ne {
+        if m.elements[seed].dim != domain_dim || comp[seed] >= 0 { continue }
+        let cid = n_comp
+        n_comp += 1u64
+        let queue = Vec.new<u64>()
+        let body_elems = Vec.new<u64>()
+        comp[seed] = cid.to_i64()
+        queue.push(seed)
+        let qhead: u64 = 0
+        while qhead < queue.len() {
+            let cur = queue[qhead]
+            qhead += 1u64
+            body_elems.push(cur)
+            let el = m.elements[cur]
+            for a in 0..el.nn.to_u64() {
+                let nid = el.nodes[a]
+                if nid >= nn { continue }
+                let nbrs = node_to_elems[nid].view_of()
+                for ni in 0..nbrs.len() {
+                    let nb = nbrs[ni]
+                    if comp[nb] < 0 {
+                        comp[nb] = cid.to_i64()
+                        queue.push(nb)
+                    }
+                }
+            }
+        }
+
+        // Extract exposed boundary faces of this connected body
+        let face_counts = Map.new<str, u64>()
+        let face_keys = Vec.new<str>()
+        let face_data = Vec.new<(u64, [u64; 4], mesh.ElemKind)>()
+        for bi in 0..body_elems.len() {
+            let el = m.elements[body_elems[bi]]
+            let nf: u64 = if (el.kind is .Tet4) || (el.kind is .Tet10) { 4u64 }
+                else if el.kind is .Hex8 { 6u64 }
+                else { 0u64 }
+            for f in 0..nf {
+                let (cnt, fnodes, fkind) = elem_face_nodes(el, f)
+                let key = face_node_key(fnodes, cnt)
+                let prev = face_counts.lookup(key.clone()) ?? 0u64
+                if prev == 0u64 {
+                    face_keys.push(key.clone())
+                    face_data.push((cnt, fnodes, fkind))
+                }
+                face_counts.insert(key, prev + 1u64)
+            }
+        }
+
+        let surf_elems = Vec.new<u64>()
+        let surf_nodes_seen = Vec.filled(nn, false)
+        let surf_nodes = Vec.new<u64>()
+        for fi in 0..face_keys.len() {
+            let c = face_counts.lookup(face_keys[fi].clone()) ?? 0u64
+            if c == 1u64 {
+                let (cnt, fnodes, fkind) = face_data[fi]
+                let sei = m.elements.len()
+                m.elements.push(mesh.Element {
+                    kind: fkind,
+                    nodes: [fnodes[0], fnodes[1], fnodes[2], fnodes[3], 0, 0, 0, 0, 0, 0],
+                    nn: cnt.to_u8(),
+                    dim: 2u8,
+                })
+                surf_elems.push(sei)
+                for k in 0..cnt {
+                    if fnodes[k] < nn && !surf_nodes_seen[fnodes[k]] {
+                        surf_nodes_seen[fnodes[k]] = true
+                        surf_nodes.push(fnodes[k])
+                    }
+                }
+            }
+        }
+
+        let bname = "body_${cid}".clone()
+        let sname = "body_${cid}_surf".clone()
+        m.sets.push(mesh.SetInfo { name: bname, dim: domain_dim, elems: body_elems, nodes: Vec.new<u64>() })
+        m.sets.push(mesh.SetInfo { name: sname.clone(), dim: 2u8, elems: surf_elems, nodes: surf_nodes })
+        surf_names.push(sname)
+    }
+    surf_names
+}
+
+// Detect touching/near-touching interface pairs between body surface sets.
+pub fn detect_contact_pairs(m: mesh.Mesh, body_surf_names: [str], search_radius: f64) -> Vec<DetectedContactPair> {
+    let out = Vec.new<DetectedContactPair>()
+    let nb = body_surf_names.len()
+    if nb < 2u64 { return out }
+    let r2 = search_radius * search_radius
+
+    for i in 0..nb {
+        let s1_idx = match m.set_index(body_surf_names[i].clone()) { .Some(idx) => idx, .None => continue }
+        let n1 = m.sets[s1_idx].nodes.view_of()
+        for j in (i + 1u64)..nb {
+            let s2_idx = match m.set_index(body_surf_names[j].clone()) { .Some(idx) => idx, .None => continue }
+            let n2 = m.sets[s2_idx].nodes.view_of()
+            let min_d2 = 1.0e30_f64
+            let pair_cnt: u64 = 0
+            for a in 0..n1.len() {
+                let pa = m.nodes[n1[a]]
+                let node_near = false
+                for b in 0..n2.len() {
+                    let pb = m.nodes[n2[b]]
+                    let dx = pa[0] - pb[0]; let dy = pa[1] - pb[1]; let dz = pa[2] - pb[2]
+                    let d2 = dx * dx + dy * dy + dz * dz
+                    if d2 < min_d2 { min_d2 = d2 }
+                    if d2 <= r2 { node_near = true }
+                }
+                if node_near { pair_cnt += 1u64 }
+            }
+            if pair_cnt > 0u64 {
+                out.push(DetectedContactPair {
+                    slave_set: body_surf_names[j].clone(),
+                    master_set: body_surf_names[i].clone(),
+                    min_gap: min_d2.sqrt(),
+                    pair_nodes: pair_cnt,
+                })
+            }
+        }
+    }
+    out
+}

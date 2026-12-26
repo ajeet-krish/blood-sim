@@ -69,3 +69,54 @@ test "test_ear_clipping_concave_l_polygon" {
     let tris = anvil.step_brep.triangulate_polygon_2d(xs, ys)
     assert tris.len() == 4u64
 }
+
+test "test_curved_cylinder_step_tessellation" {
+    let step_cyl = """
+ISO-10303-21;
+HEADER;
+FILE_SCHEMA(('AP242'));
+ENDSEC;
+DATA;
+#1=SI_UNIT(.MILLI.,.METRE.);
+#10=CARTESIAN_POINT('',(0.0,0.0,0.0));
+#11=DIRECTION('',(0.0,0.0,1.0));
+#12=AXIS2_PLACEMENT_3D('',#10,#11,#11);
+#20=CYLINDRICAL_SURFACE('',#12,10.0);
+#30=ADVANCED_FACE('',(#99),#20,.T.);
+ENDSEC;
+END-ISO-10303-21;
+""".clone()
+    let brep = anvil.step_brep.parse_step_brep(step_cyl)
+    assert brep.faces.len() == 1u64
+    assert brep.faces[0].surface_kind == "cylinder"
+    assert (brep.faces[0].radius - 0.01_f64).abs() < 1.0e-12_f64
+    let tris = anvil.step_brep.triangulate_brep_faces(brep)
+    assert tris.len() == 128u64
+    let r = (tris[0].v0[0] * tris[0].v0[0] + tris[0].v0[1] * tris[0].v0[1]).sqrt()
+    assert (r - 0.01_f64).abs() < 1.0e-9_f64
+}
+
+test "test_split_connected_bodies_and_contact_detection" {
+    let m = mesh.empty()
+    let coords: [[f64; 3]; 16] = [
+        [0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 1.0, 0.0], [0.0, 1.0, 0.0],
+        [0.0, 0.0, 1.0], [1.0, 0.0, 1.0], [1.0, 1.0, 1.0], [0.0, 1.0, 1.0],
+        [0.0, 0.0, 1.0], [1.0, 0.0, 1.0], [1.0, 1.0, 1.0], [0.0, 1.0, 1.0],
+        [0.0, 0.0, 2.0], [1.0, 0.0, 2.0], [1.0, 1.0, 2.0], [0.0, 1.0, 2.0],
+    ]
+    for i in 0..16u64 {
+        let tag = i + 1u64
+        m.node_tags.push(tag)
+        m.node_map.insert(tag, i)
+        m.nodes.push(coords[i])
+    }
+    m.elements.push(mesh.Element { kind: .Hex8, nodes: [0, 1, 2, 3, 4, 5, 6, 7, 0, 0], nn: 8u8, dim: 3u8 })
+    m.elements.push(mesh.Element { kind: .Hex8, nodes: [8, 9, 10, 11, 12, 13, 14, 15, 0, 0], nn: 8u8, dim: 3u8 })
+
+    let surfs = anvil.assembly_detect.split_connected_bodies(mut m, 3u8)
+    assert surfs.len() == 2u64
+    let pairs = anvil.assembly_detect.detect_contact_pairs(m, surfs.view_of(), 0.01_f64)
+    assert pairs.len() == 1u64
+    assert pairs[0].min_gap < 1.0e-9_f64
+    assert pairs[0].pair_nodes == 4u64
+}
