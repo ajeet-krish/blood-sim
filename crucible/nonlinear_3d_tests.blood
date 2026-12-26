@@ -1,0 +1,73 @@
+namespace crucible.nonlinear_3d_tests
+
+test "test_total_lagrangian_finite_rotation_zero_strain" {
+    let th = 0.7853981633974483_f64 // 45 deg
+    let cs = th.cos()
+    let sn = th.sin()
+    // Pure 3D rotation around Z: F = R
+    let f: [f64; 9] = [cs, -sn, 0.0, sn, cs, 0.0, 0.0, 0.0, 1.0]
+    let e = crucible.nonlinear_3d.green_lagrange_strain_from_f(f)
+    for i in 0..6u64 {
+        assert e[i].abs() < 1.0e-12_f64
+    }
+}
+
+fn cantilever_hex8_mesh(nx: u64, lx: f64, ly: f64, lz: f64) -> mesh.Mesh {
+    let m = mesh.empty()
+    for i in 0..(nx + 1u64) {
+        let x = lx * (i.to_f64() / nx.to_f64())
+        let pts: [[f64; 3]; 4] = [[x, 0.0, 0.0], [x, ly, 0.0], [x, ly, lz], [x, 0.0, lz]]
+        for k in 0..4u64 {
+            let idx = m.nodes.len()
+            let tag = idx + 1u64
+            m.node_tags.push(tag)
+            m.node_map.insert(tag, idx)
+            m.nodes.push(pts[k])
+        }
+    }
+    let solid_e = Vec.new<u64>()
+    for i in 0..nx {
+        let b = i * 4u64
+        let n = (i + 1u64) * 4u64
+        let ei = m.elements.len()
+        m.elements.push(mesh.Element { kind: .Hex8, nodes: [b, b + 1u64, b + 2u64, b + 3u64, n, n + 1u64, n + 2u64, n + 3u64, 0, 0], nn: 8u8, dim: 3u8 })
+        solid_e.push(ei)
+    }
+    let xmin_n = Vec.new<u64>(); for k in 0..4u64 { xmin_n.push(k) }
+    let xmax_n = Vec.new<u64>(); for k in 0..4u64 { xmax_n.push(nx * 4u64 + k) }
+    m.sets.push(mesh.SetInfo { name: "solid".clone(), dim: 3u8, elems: solid_e, nodes: Vec.new<u64>() })
+    m.sets.push(mesh.SetInfo { name: "xmin".clone(), dim: 2u8, elems: Vec.new<u64>(), nodes: xmin_n })
+    m.sets.push(mesh.SetInfo { name: "xmax".clone(), dim: 2u8, elems: Vec.new<u64>(), nodes: xmax_n })
+    m
+}
+
+test "test_nonlinear_static_3d_hex8_cantilever_converges" {
+    let m = cantilever_hex8_mesh(4u64, 1.0_f64, 0.1_f64, 0.1_f64)
+    let mat = crucible.case_build.material_static("steel", 2.0e8_f64, 0.3_f64)
+    let c = crucible.case_build.static_case("nl_cantilever", "mem.msh", .Solid3d, 0.0_f64, move mat, "solid")
+
+    if m.set_index("xmin") is .Some(si) {
+        let ns = m.sets[si].nodes.clone()
+        c.constraints.push(crucible.case.Constraint {
+            target: crucible.case.Target { kind: .Nodes, set: "xmin".clone(), ids: ns.clone() },
+            nodes: ns, dofs: [true, true, true], value: 0.0_f64,
+        })
+    }
+    if m.set_index("xmax") is .Some(si2) {
+        let ns2 = m.sets[si2].nodes.clone()
+        c.loads.push(crucible.case.Load {
+            kind: .NodalForce,
+            target: crucible.case.Target { kind: .Nodes, set: "xmax".clone(), ids: ns2.clone() },
+            nodes: ns2, elems: Vec.new<u64>(), value: 0.0_f64, components: [0.0_f64, 0.0_f64, -500.0_f64],
+        })
+    }
+
+    let empty_c = Vec.new<crucible.assembly_contact.ContactPairSpec>()
+    let nr = provide { std.tasks.PoolTasks } {
+        crucible.nonlinear_3d.solve_nonlinear_static_3d(c, m, empty_c.view_of(), 4u64, 15u64)
+    }
+    assert nr.converged
+    assert nr.steps_completed == 4u64
+    assert nr.final_rel_residual < 1.0e-7_f64
+    assert nr.max_displacement_m > 0.01_f64
+}

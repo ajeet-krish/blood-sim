@@ -1,0 +1,120 @@
+namespace crucible.assembly_contact_tests
+
+fn two_stacked_hex8_mesh(gap_z: f64) -> mesh.Mesh {
+    // Block A: z in [0, 1], nodes 0..7
+    // Block B: z in [1 + gap_z, 2 + gap_z], nodes 8..15
+    let m = mesh.empty()
+    let coords: [[f64; 3]; 16] = [
+        [0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 1.0, 0.0], [0.0, 1.0, 0.0],
+        [0.0, 0.0, 1.0], [1.0, 0.0, 1.0], [1.0, 1.0, 1.0], [0.0, 1.0, 1.0],
+        [0.0, 0.0, 1.0 + gap_z], [1.0, 0.0, 1.0 + gap_z], [1.0, 1.0, 1.0 + gap_z], [0.0, 1.0, 1.0 + gap_z],
+        [0.0, 0.0, 2.0 + gap_z], [1.0, 0.0, 2.0 + gap_z], [1.0, 1.0, 2.0 + gap_z], [0.0, 1.0, 2.0 + gap_z],
+    ]
+    for i in 0..16u64 {
+        let tag = i + 1u64
+        m.node_tags.push(tag)
+        m.node_map.insert(tag, i)
+        m.nodes.push(coords[i])
+    }
+    m.elements.push(mesh.Element { kind: .Hex8, nodes: [0, 1, 2, 3, 4, 5, 6, 7, 0, 0], nn: 8u8, dim: 3u8 })
+    m.elements.push(mesh.Element { kind: .Hex8, nodes: [8, 9, 10, 11, 12, 13, 14, 15, 0, 0], nn: 8u8, dim: 3u8 })
+    // Master surface (top of Block A: 4, 5, 6, 7) -> elem 2
+    m.elements.push(mesh.Element { kind: .Quad4, nodes: [4, 5, 6, 7, 0, 0, 0, 0, 0, 0], nn: 4u8, dim: 2u8 })
+    // Slave surface (bottom of Block B: 8, 9, 10, 11) -> elem 3
+    m.elements.push(mesh.Element { kind: .Quad4, nodes: [8, 9, 10, 11, 0, 0, 0, 0, 0, 0], nn: 4u8, dim: 2u8 })
+
+    let solid_e = Vec.new<u64>(); solid_e.push(0u64); solid_e.push(1u64)
+    let m_e = Vec.new<u64>(); m_e.push(2u64)
+    let s_e = Vec.new<u64>(); s_e.push(3u64)
+    m.sets.push(mesh.SetInfo { name: "solid".clone(), dim: 3u8, elems: solid_e, nodes: Vec.new<u64>() })
+    m.sets.push(mesh.SetInfo { name: "master_if".clone(), dim: 2u8, elems: m_e, nodes: Vec.new<u64>() })
+    m.sets.push(mesh.SetInfo { name: "slave_if".clone(), dim: 2u8, elems: s_e, nodes: Vec.new<u64>() })
+    m
+}
+
+fn base_two_block_case(fz_top: f64, fx_top: f64) -> crucible.case.Case {
+    let mat = crucible.case_build.material_static("steel", 2.0e11_f64, 0.3_f64)
+    let c = crucible.case_build.static_case("two_block", "mem.msh", .Solid3d, 0.0_f64, move mat, "solid")
+    // Fix bottom of Block A (0,1,2,3)
+    let bot = Vec.new<u64>()
+    for i in 0..4u64 { bot.push(i) }
+    c.constraints.push(crucible.case.Constraint {
+        target: crucible.case.Target { kind: .Nodes, set: "".clone(), ids: bot.clone() },
+        nodes: bot, dofs: [true, true, true], value: 0.0_f64,
+    })
+    // Weak lateral stabilization on top of Block B (12..15) so pure separation doesn't go singular if needed
+    let top = Vec.new<u64>()
+    for i in 12..16u64 { top.push(i) }
+    c.loads.push(crucible.case.Load {
+        kind: .NodalForce,
+        target: crucible.case.Target { kind: .Nodes, set: "".clone(), ids: top.clone() },
+        nodes: top, elems: Vec.new<u64>(), value: 0.0_f64, components: [fx_top, 0.0_f64, fz_top],
+    })
+    c
+}
+
+test "test_assembly_contact_3d_tied_patch" {
+    let m = two_stacked_hex8_mesh(0.0_f64)
+    let c = base_two_block_case(1.0e6_f64, 0.0_f64)
+    let specs = Vec.new<crucible.assembly_contact.ContactPairSpec>()
+    specs.push(crucible.assembly_contact.ContactPairSpec {
+        slave_set: "slave_if".clone(), master_set: "master_if".clone(),
+        mode: .Tied, penalty: 1.0e14_f64, mu: 0.0_f64, search_radius: 0.05_f64,
+    })
+    let res = provide { std.tasks.PoolTasks } {
+        crucible.assembly_contact.solve_assembly_contact_3d(c, m, specs.view_of(), 8u64)
+    }
+    assert res.converged
+    assert res.active_contacts == 4u64
+    // Interface node 4 (Block A top) and node 8 (Block B bottom) must match in Z
+    let uz4 = res.u[4u64 * 3u64 + 2u64]
+    let uz8 = res.u[8u64 * 3u64 + 2u64]
+    assert (uz4 - uz8).abs() < 1.0e-7_f64
+    assert uz4 > 0.0_f64
+}
+
+test "test_assembly_contact_3d_coulomb_stick_and_slip" {
+    let m = two_stacked_hex8_mesh(0.0_f64)
+    let specs = Vec.new<crucible.assembly_contact.ContactPairSpec>()
+    specs.push(crucible.assembly_contact.ContactPairSpec {
+        slave_set: "slave_if".clone(), master_set: "master_if".clone(),
+        mode: .Frictional, penalty: 1.0e13_f64, mu: 0.05_f64, search_radius: 0.05_f64,
+    })
+
+    // Small prescribed X shear (1e-6 m) under 10 MN/node compression -> all 4 interface nodes stick
+    let c_stick = base_two_block_case(-1.0e7_f64, 0.0_f64)
+    let top_xy = Vec.new<u64>()
+    for i in 12..16u64 { top_xy.push(i) }
+    c_stick.constraints.push(crucible.case.Constraint {
+        target: crucible.case.Target { kind: .Nodes, set: "".clone(), ids: top_xy.clone() },
+        nodes: top_xy.clone(), dofs: [false, true, false], value: 0.0_f64,
+    })
+    c_stick.constraints.push(crucible.case.Constraint {
+        target: crucible.case.Target { kind: .Nodes, set: "".clone(), ids: top_xy.clone() },
+        nodes: top_xy.clone(), dofs: [true, false, false], value: 1.0e-7_f64,
+    })
+    let r_stick = provide { std.tasks.PoolTasks } {
+        crucible.assembly_contact.solve_assembly_contact_3d(c_stick, m.clone(), specs.view_of(), 10u64)
+    }
+    assert r_stick.converged
+    assert r_stick.active_contacts == 4u64
+    assert r_stick.stick_contacts == 4u64
+    assert r_stick.slip_contacts == 0u64
+
+    // Larger prescribed X shear (1e-4 m) under 10 MN/node compression -> all 4 interface nodes slip without liftoff
+    let c_slip = base_two_block_case(-1.0e7_f64, 0.0_f64)
+    c_slip.constraints.push(crucible.case.Constraint {
+        target: crucible.case.Target { kind: .Nodes, set: "".clone(), ids: top_xy.clone() },
+        nodes: top_xy.clone(), dofs: [false, true, false], value: 0.0_f64,
+    })
+    c_slip.constraints.push(crucible.case.Constraint {
+        target: crucible.case.Target { kind: .Nodes, set: "".clone(), ids: top_xy.clone() },
+        nodes: top_xy, dofs: [true, false, false], value: 5.0e-4_f64,
+    })
+    let r_slip = provide { std.tasks.PoolTasks } {
+        crucible.assembly_contact.solve_assembly_contact_3d(c_slip, m, specs.view_of(), 10u64)
+    }
+    assert r_slip.converged
+    assert r_slip.active_contacts == 4u64
+    assert r_slip.slip_contacts == 4u64
+}

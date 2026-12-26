@@ -1,0 +1,412 @@
+namespace crucible.nonlinear_3d
+
+// Total Lagrangian 3D geometric nonlinear FEA (Saint Venant-Kirchhoff
+// hyperelasticity: Green-Lagrange strain E, 2nd Piola-Kirchhoff stress S,
+// nonlinear B_NL, material tangent K_M + geometric initial-stress tangent K_G)
+// with incremental Newton-Raphson and optional multi-body surface contact.
+
+pub struct NonlinearStatic3DResult {
+    pub failure_code: str
+    pub u: Vec<f64>
+    pub max_displacement_m: f64
+    pub max_von_mises_pa: f64
+    pub steps_completed: u64
+    pub total_newton_iters: u64
+    pub final_rel_residual: f64
+    pub converged: bool
+    pub static_res: crucible.static_solver.StaticResult
+}
+
+fn gauss_rule_3d(kcode: u64) -> (u64, [f64; 24], [f64; 8]) {
+    let gp: [f64; 24] = [0.0_f64; 24]
+    let gw: [f64; 8] = [0.0_f64; 8]
+    if kcode == 10u64 {
+        let alpha = 0.5854101966249685_f64
+        let beta = 0.13819660112501052_f64
+        let pts: [f64; 12] = [beta, beta, beta, alpha, beta, beta, beta, alpha, beta, beta, beta, alpha]
+        for g in 0..4u64 {
+            gp[g * 3] = pts[g * 3]; gp[g * 3 + 1] = pts[g * 3 + 1]; gp[g * 3 + 2] = pts[g * 3 + 2]
+            gw[g] = 1.0_f64 / 24.0_f64
+        }
+        return (4u64, gp, gw)
+    }
+    let p_val = 0.5773502691896257_f64
+    let pts1: [f64; 2] = [-p_val, p_val]
+    let idx: u64 = 0
+    for i in 0..2u64 {
+        for j in 0..2u64 {
+            for k in 0..2u64 {
+                gp[idx * 3] = pts1[i]; gp[idx * 3 + 1] = pts1[j]; gp[idx * 3 + 2] = pts1[k]
+                gw[idx] = 1.0_f64
+                idx += 1u64
+            }
+        }
+    }
+    (8u64, gp, gw)
+}
+
+fn eval_shape_grad_xyz(kcode: u64, nn: u64, coords: [f64; 30], xi: f64, eta: f64, zeta: f64, mut dndx: [f64; 10], mut dndy: [f64; 10], mut dndz: [f64; 10]) -> f64 {
+    let n: [f64; 10] = [0.0_f64; 10]
+    let dn: [f64; 30] = [0.0_f64; 30]
+    crucible.elements.shape_solid(kcode, xi, eta, zeta, mut n, mut dn)
+    let j: [f64; 9] = [0.0_f64; 9]
+    for i in 0..nn {
+        let gi = i * 3u64
+        j[0] += dn[gi] * coords[gi]; j[1] += dn[gi] * coords[gi + 1u64]; j[2] += dn[gi] * coords[gi + 2u64]
+        j[3] += dn[gi + 1u64] * coords[gi]; j[4] += dn[gi + 1u64] * coords[gi + 1u64]; j[5] += dn[gi + 1u64] * coords[gi + 2u64]
+        j[6] += dn[gi + 2u64] * coords[gi]; j[7] += dn[gi + 2u64] * coords[gi + 1u64]; j[8] += dn[gi + 2u64] * coords[gi + 2u64]
+    }
+    let det = crucible.elements.det3(j)
+    if det <= 1.0e-20_f64 { return det }
+    let inv = crucible.elements.inv3(j, det)
+    for i in 0..nn {
+        let gi = i * 3u64
+        dndx[i] = inv[0] * dn[gi] + inv[1] * dn[gi + 1u64] + inv[2] * dn[gi + 2u64]
+        dndy[i] = inv[3] * dn[gi] + inv[4] * dn[gi + 1u64] + inv[5] * dn[gi + 2u64]
+        dndz[i] = inv[6] * dn[gi] + inv[7] * dn[gi + 1u64] + inv[8] * dn[gi + 2u64]
+    }
+    det
+}
+
+// Compute Green-Lagrange strain Voigt [Exx, Eyy, Ezz, 2Exy, 2Eyz, 2Exz] from F.
+pub fn green_lagrange_strain_from_f(f: [f64; 9]) -> [f64; 6] {
+    // C = F^T F, E = 0.5 * (C - I)
+    let c00 = f[0] * f[0] + f[3] * f[3] + f[6] * f[6]
+    let c11 = f[1] * f[1] + f[4] * f[4] + f[7] * f[7]
+    let c22 = f[2] * f[2] + f[5] * f[5] + f[8] * f[8]
+    let c01 = f[0] * f[1] + f[3] * f[4] + f[6] * f[7]
+    let c12 = f[1] * f[2] + f[4] * f[5] + f[7] * f[8]
+    let c02 = f[0] * f[2] + f[3] * f[5] + f[6] * f[8]
+    [
+        0.5_f64 * (c00 - 1.0_f64),
+        0.5_f64 * (c11 - 1.0_f64),
+        0.5_f64 * (c22 - 1.0_f64),
+        c01,
+        c12,
+        c02,
+    ]
+}
+
+// Element internal force f_int (3*nn) and consistent tangent K_T = K_M + K_G (900).
+fn total_lagrangian_elem(
+    kcode: u64,
+    nn: u64,
+    coords: [f64; 30],
+    e_pa: f64,
+    nu: f64,
+    ue: [f64; 30],
+    mut fint: [f64; 30],
+    mut ke: [f64; 900],
+) -> (f64, f64) {
+    let ndof = 3u64 * nn
+    for i in 0..30u64 { fint[i] = 0.0_f64 }
+    for i in 0..900u64 { ke[i] = 0.0_f64 }
+
+    let dmat = crucible.elements.elastic_d3(e_pa, nu)
+    let (ngp, gp, gw) = gauss_rule_3d(kcode)
+    let min_det = 1.0e30_f64
+    let max_vm = 0.0_f64
+
+    for g in 0..ngp {
+        let dndx: [f64; 10] = [0.0_f64; 10]
+        let dndy: [f64; 10] = [0.0_f64; 10]
+        let dndz: [f64; 10] = [0.0_f64; 10]
+        let det = eval_shape_grad_xyz(kcode, nn, coords, gp[g * 3u64], gp[g * 3u64 + 1u64], gp[g * 3u64 + 2u64], mut dndx, mut dndy, mut dndz)
+        if det < min_det { min_det = det }
+        if det <= 1.0e-20_f64 { continue }
+        let dv = det * gw[g]
+
+        // Deformation gradient F = I + grad_X u
+        let f: [f64; 9] = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]
+        for a in 0..nn {
+            let ux = ue[a * 3u64]; let uy = ue[a * 3u64 + 1u64]; let uz = ue[a * 3u64 + 2u64]
+            f[0] += ux * dndx[a]; f[1] += ux * dndy[a]; f[2] += ux * dndz[a]
+            f[3] += uy * dndx[a]; f[4] += uy * dndy[a]; f[5] += uy * dndz[a]
+            f[6] += uz * dndx[a]; f[7] += uz * dndy[a]; f[8] += uz * dndz[a]
+        }
+
+        let ev = green_lagrange_strain_from_f(f)
+        let sv: [f64; 6] = [0.0_f64; 6]
+        for r in 0..6u64 {
+            for c in 0..6u64 { sv[r] += dmat[r * 6u64 + c] * ev[c] }
+        }
+        let vm = (0.5_f64 * ((sv[0] - sv[1]) * (sv[0] - sv[1]) + (sv[1] - sv[2]) * (sv[1] - sv[2]) + (sv[2] - sv[0]) * (sv[2] - sv[0]) + 6.0_f64 * (sv[3] * sv[3] + sv[4] * sv[4] + sv[5] * sv[5]))).sqrt()
+        if vm > max_vm { max_vm = vm }
+
+        // Nonlinear B_NL (6 x ndof)
+        let bnl: [f64; 180] = [0.0_f64; 180]
+        for a in 0..nn {
+            let gx = dndx[a]; let gy = dndy[a]; let gz = dndz[a]
+            for d in 0..3u64 {
+                let col = a * 3u64 + d
+                let f0 = f[d * 3u64]; let f1 = f[d * 3u64 + 1u64]; let f2 = f[d * 3u64 + 2u64]
+                bnl[0 * ndof + col] = f0 * gx
+                bnl[1 * ndof + col] = f1 * gy
+                bnl[2 * ndof + col] = f2 * gz
+                bnl[3 * ndof + col] = f0 * gy + f1 * gx
+                bnl[4 * ndof + col] = f1 * gz + f2 * gy
+                bnl[5 * ndof + col] = f0 * gz + f2 * gx
+            }
+        }
+
+        // f_int += B_NL^T S dv
+        for col in 0..ndof {
+            let acc = 0.0_f64
+            for r in 0..6u64 { acc += bnl[r * ndof + col] * sv[r] }
+            fint[col] += acc * dv
+        }
+
+        // Material tangent K_M = B_NL^T D B_NL dv
+        let db: [f64; 180] = [0.0_f64; 180]
+        for r in 0..6u64 {
+            for col in 0..ndof {
+                let acc = 0.0_f64
+                for m in 0..6u64 { acc += dmat[r * 6u64 + m] * bnl[m * ndof + col] }
+                db[r * ndof + col] = acc
+            }
+        }
+        for i in 0..ndof {
+            for j in 0..ndof {
+                let km_ij = 0.0_f64
+                for r in 0..6u64 { km_ij += bnl[r * ndof + i] * db[r * ndof + j] }
+                ke[i * ndof + j] += km_ij * dv
+            }
+        }
+
+        // Geometric tangent K_G: (dN_a^T S_3x3 dN_b) * I_3x3 dv
+        for a in 0..nn {
+            let ga = [dndx[a], dndy[a], dndz[a]]
+            let sga0 = sv[0] * ga[0] + sv[3] * ga[1] + sv[5] * ga[2]
+            let sga1 = sv[3] * ga[0] + sv[1] * ga[1] + sv[4] * ga[2]
+            let sga2 = sv[5] * ga[0] + sv[4] * ga[1] + sv[2] * ga[2]
+            for b in 0..nn {
+                let kg = (sga0 * dndx[b] + sga1 * dndy[b] + sga2 * dndz[b]) * dv
+                for d in 0..3u64 {
+                    let row = a * 3u64 + d
+                    let col = b * 3u64 + d
+                    ke[row * ndof + col] += kg
+                }
+            }
+        }
+    }
+    (min_det, max_vm)
+}
+
+fn solve_spd(amat: linalg.Csr, rhs: [f64], n_free: u64) -> (Vec<f64>, str, str, f64, bool) needs { std.tasks.Tasks } {
+    if n_free == 0u64 { return (Vec.new<f64>(), "sparse_ldlt".clone(), "none".clone(), 0.0_f64, true) }
+    if n_free <= 4000u64 {
+        let sd = linalg.solve_sparse_ldlt(amat, rhs)
+        return (sd.x, sd.method, "none".clone(), sd.rel_residual, sd.converged && !sd.singular && !sd.nonfinite)
+    }
+    let opts = linalg.SolveOptions { max_iter: 4000u64, tol: 1.0e-10_f64, precond: .Ic0 }
+    let o1 = linalg.solve_pcg_par_block(amat, rhs, opts, 3u64)
+    if o1.converged && !o1.singular && !o1.nonfinite {
+        return (o1.x, o1.method, "ic0".clone(), o1.rel_residual, true)
+    }
+    let opts2 = linalg.SolveOptions { max_iter: 4000u64, tol: 1.0e-10_f64, precond: .Amg }
+    let o2 = linalg.solve_pcg_par_block(amat, rhs, opts2, 3u64)
+    (o2.x, o2.method, "amg".clone(), o2.rel_residual, o2.converged && !o2.singular && !o2.nonfinite)
+}
+
+pub fn solve_nonlinear_static_3d(
+    c: crucible.case.Case,
+    m: mesh.Mesh,
+    contacts: [crucible.assembly_contact.ContactPairSpec],
+    n_steps: u64,
+    max_newton_iter: u64,
+) -> NonlinearStatic3DResult needs { std.tasks.Tasks } {
+    let lf = c.units.length_factor()
+    let nnode = m.nodes.len()
+    let ne = m.elements.len()
+    let total = nnode * 3u64
+    let mm = crucible.common.element_materials(c, m)
+    let domain = crucible.common.domain_elements(m, mm)
+
+    let empty_static = crucible.static_solver.StaticResult {
+        failure_code: "mesh_invalid".clone(), failure_message: "no 3D domain elements".clone(),
+        method: "none".clone(), preconditioner: "none".clone(), iterations: 0, rel_residual: 1.0, linear_residual_rel: 1.0,
+        converged: false, n_dof: total, n_free: 0, u: Vec.filled(total, 0.0_f64), f_ext: Vec.filled(total, 0.0_f64),
+        reactions: Vec.filled(total, 0.0_f64), elem_vm: Vec.filled(ne, 0.0_f64), elem_sxx: Vec.filled(ne, 0.0_f64),
+        elem_syy: Vec.filled(ne, 0.0_f64), elem_szz: Vec.filled(ne, 0.0_f64), elem_sxy: Vec.filled(ne, 0.0_f64),
+        elem_syz: Vec.filled(ne, 0.0_f64), elem_sxz: Vec.filled(ne, 0.0_f64), max_displacement_m: 0.0,
+        max_von_mises_pa: 0.0, min_von_mises_pa: 0.0, max_reaction_force_n: 0.0, strain_energy_j: 0.0,
+        external_work_j: 0.0, equilibrium_rel: 0.0, reaction_balance_rel: 0.0, energy_balance_rel: 0.0,
+        finite_ok: false, min_detj: 0.0, applied_force_norm_n: 0.0,
+    }
+    if domain.len() == 0u64 {
+        return NonlinearStatic3DResult {
+            failure_code: "mesh_invalid".clone(), u: Vec.filled(total, 0.0_f64), max_displacement_m: 0.0,
+            max_von_mises_pa: 0.0, steps_completed: 0, total_newton_iters: 0, final_rel_residual: 1.0,
+            converged: false, static_res: empty_static,
+        }
+    }
+
+    let links = crucible.assembly_contact.pair_contact_surfaces(m, contacts, lf)
+    let presc_flag = Vec.filled(total, false)
+    let presc_val = Vec.filled(total, 0.0_f64)
+    for i in 0..c.constraints.len() {
+        let cn = c.constraints[i]
+        for k in 0..cn.nodes.len() {
+            for d in 0..3u64 {
+                if cn.dofs[d] { presc_flag[cn.nodes[k] * 3u64 + d] = true; presc_val[cn.nodes[k] * 3u64 + d] = cn.value }
+            }
+        }
+    }
+    let dof_map = Vec.filled(total, -1i64)
+    let n_free: u64 = 0
+    for g in 0..total { if !presc_flag[g] { dof_map[g] = n_free.to_i64(); n_free += 1u64 } }
+
+    let fext = Vec.filled(total, 0.0_f64)
+    for i in 0..c.loads.len() {
+        let ld = c.loads[i]
+        if ld.kind is .NodalForce {
+            for k in 0..ld.nodes.len() {
+                for d in 0..3u64 { fext[ld.nodes[k] * 3u64 + d] += ld.components[d] }
+            }
+        }
+    }
+
+    let u = Vec.filled(total, 0.0_f64)
+    let ns = if n_steps == 0u64 { 1u64 } else { n_steps }
+    let max_nit = if max_newton_iter == 0u64 { 15u64 } else { max_newton_iter }
+
+    let steps_done: u64 = 0
+    let total_nit: u64 = 0
+    let final_res = 0.0_f64
+    let all_conv = true
+    let min_detj = 1.0e30_f64
+    let method_str = "sparse_ldlt".clone()
+    let precond_str = "none".clone()
+    let elem_vm = Vec.filled(ne, 0.0_f64)
+
+    for step in 1..(ns + 1u64) {
+        let frac = step.to_f64() / ns.to_f64()
+        for g in 0..total { if presc_flag[g] { u[g] = presc_val[g] * frac } }
+
+        let step_conv = false
+        for nit in 0..max_nit {
+            total_nit += 1u64
+            let amat = crucible.assembly_contact.build_solid_contact_csr(m, domain.view_of(), links.view_of(), dof_map.view_of(), n_free)
+            let rhs = Vec.filled(n_free, 0.0_f64)
+            let fref2 = 0.0_f64
+            for g in 0..total {
+                if dof_map[g] >= 0 {
+                    let fg = fext[g] * frac
+                    rhs[dof_map[g].to_u64()] = fg
+                    fref2 += fg * fg
+                }
+            }
+
+            for di in 0..domain.len() {
+                let e = domain[di]
+                let el = m.elements[e]
+                let mat = c.materials[mm[e].to_u64()]
+                let nn = el.nn.to_u64()
+                let ndof = 3u64 * nn
+                let coords = crucible.common.solid_coords(m, el, lf)
+                let ue: [f64; 30] = [0.0_f64; 30]
+                for a in 0..nn {
+                    ue[a * 3u64] = u[el.nodes[a] * 3u64]
+                    ue[a * 3u64 + 1u64] = u[el.nodes[a] * 3u64 + 1u64]
+                    ue[a * 3u64 + 2u64] = u[el.nodes[a] * 3u64 + 2u64]
+                }
+                let kcode: u64 = if el.kind is .Tet10 { 10u64 } else { 5u64 }
+                let fint: [f64; 30] = [0.0_f64; 30]
+                let ke: [f64; 900] = [0.0_f64; 900]
+                let (det, vm) = total_lagrangian_elem(kcode, nn, coords, mat.E, mat.nu, ue, mut fint, mut ke)
+                if det < min_detj { min_detj = det }
+                elem_vm[e] = vm
+                for a in 0..ndof {
+                    let ra = dof_map[el.nodes[a / 3u64] * 3u64 + (a % 3u64)]
+                    if ra >= 0 {
+                        let rrow = ra.to_u64()
+                        rhs[rrow] -= fint[a]
+                        for b in 0..ndof {
+                            let rb = dof_map[el.nodes[b / 3u64] * 3u64 + (b % 3u64)]
+                            if rb >= 0 { linalg.csr_add(mut amat, rrow, rb.to_u64(), ke[a * ndof + b]) }
+                        }
+                    }
+                }
+            }
+
+            if links.len() > 0u64 {
+                let _ = crucible.assembly_contact.assemble_surface_contacts_into(links.view_of(), u.view_of(), dof_map.view_of(), mut amat, mut rhs, true)
+            }
+
+            let res2 = 0.0_f64
+            for r in 0..n_free { res2 += rhs[r] * rhs[r] }
+            let rel_r = if fref2 > 1.0e-30_f64 { (res2 / fref2).sqrt() } else { res2.sqrt() }
+            final_res = rel_r
+            if nit > 0u64 && rel_r < 1.0e-8_f64 {
+                step_conv = true
+                break
+            }
+
+            let (du, mth, prc, _, ok) = solve_spd(amat, rhs.view_of(), n_free)
+            method_str = mth; precond_str = prc
+            if !ok {
+                all_conv = false
+                break
+            }
+            let du_norm2 = 0.0_f64
+            let u_norm2 = 0.0_f64
+            for g in 0..total {
+                if dof_map[g] >= 0 {
+                    let dg = du[dof_map[g].to_u64()]
+                    u[g] += dg
+                    du_norm2 += dg * dg
+                    u_norm2 += u[g] * u[g]
+                }
+            }
+            let du_rel = if u_norm2 > 1.0e-30_f64 { (du_norm2 / u_norm2).sqrt() } else { du_norm2.sqrt() }
+            if du_rel < 1.0e-9_f64 {
+                step_conv = true
+                break
+            }
+        }
+        if !step_conv {
+            all_conv = false
+            break
+        }
+        steps_done = step
+    }
+
+    let max_u = 0.0_f64
+    for i in 0..nnode {
+        let um = (u[i * 3u64] * u[i * 3u64] + u[i * 3u64 + 1u64] * u[i * 3u64 + 1u64] + u[i * 3u64 + 2u64] * u[i * 3u64 + 2u64]).sqrt()
+        if um > max_u { max_u = um }
+    }
+    let max_vm = 0.0_f64
+    let min_vm = 1.0e300_f64
+    for di in 0..domain.len() {
+        let vm = elem_vm[domain[di]]
+        if vm > max_vm { max_vm = vm }
+        if vm < min_vm { min_vm = vm }
+    }
+
+    let sr = crucible.static_solver.StaticResult {
+        failure_code: if all_conv { "".clone() } else { "nonconverged".clone() },
+        failure_message: "".clone(),
+        method: method_str, preconditioner: precond_str, iterations: total_nit, rel_residual: final_res,
+        linear_residual_rel: final_res, converged: all_conv, n_dof: total, n_free, u, f_ext: fext,
+        reactions: Vec.filled(total, 0.0_f64), elem_vm, elem_sxx: Vec.filled(ne, 0.0_f64),
+        elem_syy: Vec.filled(ne, 0.0_f64), elem_szz: Vec.filled(ne, 0.0_f64), elem_sxy: Vec.filled(ne, 0.0_f64),
+        elem_syz: Vec.filled(ne, 0.0_f64), elem_sxz: Vec.filled(ne, 0.0_f64),
+        max_displacement_m: max_u, max_von_mises_pa: max_vm, min_von_mises_pa: if domain.len() > 0u64 { min_vm } else { 0.0_f64 },
+        max_reaction_force_n: 0.0, strain_energy_j: 0.0, external_work_j: 0.0,
+        equilibrium_rel: 0.0, reaction_balance_rel: 0.0, energy_balance_rel: 0.0,
+        finite_ok: all_conv, min_detj, applied_force_norm_n: 0.0,
+    }
+
+    NonlinearStatic3DResult {
+        failure_code: if all_conv { "".clone() } else { "nonconverged".clone() },
+        u: sr.u.clone(),
+        max_displacement_m: max_u,
+        max_von_mises_pa: max_vm,
+        steps_completed: steps_done,
+        total_newton_iters: total_nit,
+        final_rel_residual: final_res,
+        converged: all_conv,
+        static_res: sr,
+    }
+}

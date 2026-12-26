@@ -65,7 +65,7 @@ fn array_objects(mut c: std.json.Cursor, allowed: Vec<str>, path: str) -> Option
 
 fn check_case(c: std.json.Cursor, path: str) -> Option<LintError> fails { std.json.Bad } {
     let allowed = sv8(["schema", "name", "mesh", "units", "analysis", "materials", "assignments", "constraints"])
-    allowed.push("loads".clone()); allowed.push("thermal".clone()); allowed.push("heat_generation".clone())
+    allowed.push("loads".clone()); allowed.push("thermal".clone()); allowed.push("heat_generation".clone()); allowed.push("contacts".clone())
     allowed.push("acceptance".clone()); allowed.push("tolerances".clone()); allowed.push("outputs".clone()); allowed.push("resources".clone())
     let cur = c
     while cur.next_field()? is .Some(f) {
@@ -92,7 +92,7 @@ fn check_case(c: std.json.Cursor, path: str) -> Option<LintError> fails { std.js
             let a_keys = sv4(["type", "formulation", "thickness", "allow_zero_load"])
             a_keys.push("rho".clone()); a_keys.push("n_modes".clone()); a_keys.push("t_ref".clone())
             a_keys.push("t_uniform".clone()); a_keys.push("alpha".clone())
-            a_keys.push("sigma_y0".clone()); a_keys.push("h_iso".clone()); a_keys.push("n_steps".clone()); a_keys.push("contact_h".clone())
+            a_keys.push("sigma_y0".clone()); a_keys.push("h_iso".clone()); a_keys.push("n_steps".clone()); a_keys.push("contact_h".clone()); a_keys.push("max_newton_iter".clone())
             match flat_keys(mut fv, a_keys, child_path.clone())? { .Some(er) => return .Some(er), .None => {} }
         } else if key == "materials" {
             match array_objects(mut fv, sv7(["id", "E", "nu", "rho", "alpha", "k", "cp"]), child_path.clone())? { .Some(er) => return .Some(er), .None => {} }
@@ -110,6 +110,10 @@ fn check_case(c: std.json.Cursor, path: str) -> Option<LintError> fails { std.js
             match array_objects(mut fv, tkeys, child_path.clone())? { .Some(er) => return .Some(er), .None => {} }
         } else if key == "heat_generation" {
             match array_objects(mut fv, sv2(["set", "value"]), child_path.clone())? { .Some(er) => return .Some(er), .None => {} }
+        } else if key == "contacts" {
+            let ckeys = sv4(["slave", "master", "mode", "penalty"])
+            ckeys.push("mu".clone()); ckeys.push("search_radius".clone())
+            match array_objects(mut fv, ckeys, child_path.clone())? { .Some(er) => return .Some(er), .None => {} }
         } else if key == "acceptance" {
             let akeys = sv(["metric", "op", "limit"])
             akeys.push("low".clone()); akeys.push("high".clone()); akeys.push("source".clone())

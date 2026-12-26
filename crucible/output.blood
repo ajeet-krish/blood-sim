@@ -238,6 +238,8 @@ fn analysis_name(k: crucible.case.AnalysisKind) -> str {
         .Thermoelastic3d => "thermoelastic_3d",
         .Plasticity3d => "plasticity_3d",
         .ThermalContact3d => "thermal_contact_3d",
+        .AssemblyContact3d => "assembly_contact_3d",
+        .NonlinearStatic3d => "nonlinear_static_3d",
     }
 }
 fn formulation_name(f: crucible.case.Formulation) -> str { match f { .Solid3d => "solid_3d", .PlaneStress => "plane_stress", .PlaneStrain => "plane_strain", .Plane2d => "plane" } }

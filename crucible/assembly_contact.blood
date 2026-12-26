@@ -1,0 +1,604 @@
+namespace crucible.assembly_contact
+
+// Full 3D multi-body surface-to-surface assembly contact solver:
+// Tied, Frictionless, and Coulomb Frictional (stick/slip) penalty contact.
+
+@derive(Copy, Show, Eq)
+pub enum ContactMode { Tied, Frictionless, Frictional }
+
+pub struct ContactPairSpec {
+    pub slave_set: str
+    pub master_set: str
+    pub mode: ContactMode
+    pub penalty: f64
+    pub mu: f64
+    pub search_radius: f64
+}
+
+@derive(Copy, Show)
+pub struct SurfaceContactLink {
+    pub slave_node: u64
+    pub master_nodes: [u64; 3]
+    pub weights: [f64; 3]
+    pub normal: [f64; 3]
+    pub initial_gap: f64
+    pub mode: ContactMode
+    pub penalty: f64
+    pub mu: f64
+}
+
+pub struct AssemblyContactResult {
+    pub failure_code: str
+    pub u: Vec<f64>
+    pub max_displacement_m: f64
+    pub max_von_mises_pa: f64
+    pub active_contacts: u64
+    pub stick_contacts: u64
+    pub slip_contacts: u64
+    pub max_penetration_m: f64
+    pub iterations: u64
+    pub rel_residual: f64
+    pub converged: bool
+    pub static_res: crucible.static_solver.StaticResult
+}
+
+fn v3_sub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] { [a[0] - b[0], a[1] - b[1], a[2] - b[2]] }
+fn v3_dot(a: [f64; 3], b: [f64; 3]) -> f64 { a[0] * b[0] + a[1] * b[1] + a[2] * b[2] }
+fn v3_cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+}
+fn v3_norm(a: [f64; 3]) -> [f64; 3] {
+    let l = v3_dot(a, a).sqrt()
+    if l <= 1.0e-18_f64 { return [0.0_f64, 0.0_f64, 1.0_f64] }
+    [a[0] / l, a[1] / l, a[2] / l]
+}
+
+// Closest point on triangle (a, b, c) to point p, returning (proj, [w0, w1, w2]).
+fn closest_point_on_triangle(p: [f64; 3], a: [f64; 3], b: [f64; 3], c: [f64; 3]) -> ([f64; 3], [f64; 3]) {
+    let ab = v3_sub(b, a)
+    let ac = v3_sub(c, a)
+    let ap = v3_sub(p, a)
+    let d1 = v3_dot(ab, ap)
+    let d2 = v3_dot(ac, ap)
+    if d1 <= 0.0_f64 && d2 <= 0.0_f64 { return (a, [1.0_f64, 0.0_f64, 0.0_f64]) }
+
+    let bp = v3_sub(p, b)
+    let d3 = v3_dot(ab, bp)
+    let d4 = v3_dot(ac, bp)
+    if d3 >= 0.0_f64 && d4 <= d3 { return (b, [0.0_f64, 1.0_f64, 0.0_f64]) }
+
+    let vc = d1 * d4 - d3 * d2
+    if vc <= 0.0_f64 && d1 >= 0.0_f64 && d3 <= 0.0_f64 {
+        let v = d1 / (d1 - d3)
+        return ([a[0] + v * ab[0], a[1] + v * ab[1], a[2] + v * ab[2]], [1.0_f64 - v, v, 0.0_f64])
+    }
+
+    let cp = v3_sub(p, c)
+    let d5 = v3_dot(ab, cp)
+    let d6 = v3_dot(ac, cp)
+    if d6 >= 0.0_f64 && d5 <= d6 { return (c, [0.0_f64, 0.0_f64, 1.0_f64]) }
+
+    let vb = d5 * d2 - d1 * d6
+    if vb <= 0.0_f64 && d2 >= 0.0_f64 && d6 <= 0.0_f64 {
+        let w = d2 / (d2 - d6)
+        return ([a[0] + w * ac[0], a[1] + w * ac[1], a[2] + w * ac[2]], [1.0_f64 - w, 0.0_f64, w])
+    }
+
+    let va = d3 * d6 - d5 * d4
+    if va <= 0.0_f64 && (d4 - d3) >= 0.0_f64 && (d5 - d6) >= 0.0_f64 {
+        let bc = v3_sub(c, b)
+        let w = (d4 - d3) / ((d4 - d3) + (d5 - d6))
+        return ([b[0] + w * bc[0], b[1] + w * bc[1], b[2] + w * bc[2]], [0.0_f64, 1.0_f64 - w, w])
+    }
+
+    let denom = 1.0_f64 / (va + vb + vc)
+    let v = vb * denom
+    let w = vc * denom
+    let u = 1.0_f64 - v - w
+    let proj = [
+        u * a[0] + v * b[0] + w * c[0],
+        u * a[1] + v * b[1] + w * c[1],
+        u * a[2] + v * b[2] + w * c[2],
+    ]
+    (proj, [u, v, w])
+}
+
+fn collect_set_nodes(m: mesh.Mesh, set_name: str) -> Vec<u64> {
+    let seen = Vec.filled(m.nodes.len(), false)
+    let out = Vec.new<u64>()
+    if m.set_index(set_name) is .Some(si) {
+        let s = m.sets[si]
+        for i in 0..s.nodes.len() {
+            let nid = s.nodes[i]
+            if nid < m.nodes.len() && !seen[nid] { seen[nid] = true; out.push(nid) }
+        }
+        for i in 0..s.elems.len() {
+            let el = m.elements[s.elems[i]]
+            for a in 0..el.nn.to_u64() {
+                let nid = el.nodes[a]
+                if nid < m.nodes.len() && !seen[nid] { seen[nid] = true; out.push(nid) }
+            }
+        }
+    }
+    out
+}
+
+fn collect_set_tris(m: mesh.Mesh, set_name: str) -> Vec<[u64; 3]> {
+    let out = Vec.new<[u64; 3]>()
+    if m.set_index(set_name) is .Some(si) {
+        let s = m.sets[si]
+        for i in 0..s.elems.len() {
+            let el = m.elements[s.elems[i]]
+            if (el.kind is .Tri3) || (el.kind is .Tri6) {
+                out.push([el.nodes[0], el.nodes[1], el.nodes[2]])
+            } else if (el.kind is .Quad4) || (el.kind is .Quad8) {
+                out.push([el.nodes[0], el.nodes[1], el.nodes[2]])
+                out.push([el.nodes[0], el.nodes[2], el.nodes[3]])
+            }
+        }
+    }
+    out
+}
+
+pub fn pair_contact_surfaces(m: mesh.Mesh, specs: [ContactPairSpec], lf: f64) -> Vec<SurfaceContactLink> {
+    let links = Vec.new<SurfaceContactLink>()
+    for si in 0..specs.len() {
+        let sp = specs[si]
+        let snodes = collect_set_nodes(m, sp.slave_set.clone())
+        let mtris = collect_set_tris(m, sp.master_set.clone())
+        if snodes.len() == 0u64 || mtris.len() == 0u64 { continue }
+        for ni in 0..snodes.len() {
+            let sn = snodes[ni]
+            let xs = [m.nodes[sn][0] * lf, m.nodes[sn][1] * lf, m.nodes[sn][2] * lf]
+            let best_d2 = 1.0e30_f64
+            let best_tri: [u64; 3] = mtris[0]
+            let best_w: [f64; 3] = [1.0_f64, 0.0_f64, 0.0_f64]
+            let best_proj: [f64; 3] = xs
+            let best_n: [f64; 3] = [0.0_f64, 0.0_f64, 1.0_f64]
+
+            for ti in 0..mtris.len() {
+                let tri = mtris[ti]
+                let a = [m.nodes[tri[0]][0] * lf, m.nodes[tri[0]][1] * lf, m.nodes[tri[0]][2] * lf]
+                let b = [m.nodes[tri[1]][0] * lf, m.nodes[tri[1]][1] * lf, m.nodes[tri[1]][2] * lf]
+                let c = [m.nodes[tri[2]][0] * lf, m.nodes[tri[2]][1] * lf, m.nodes[tri[2]][2] * lf]
+                let (proj, w) = closest_point_on_triangle(xs, a, b, c)
+                let diff = v3_sub(xs, proj)
+                let d2 = v3_dot(diff, diff)
+                if d2 < best_d2 {
+                    best_d2 = d2
+                    best_tri = tri
+                    best_w = w
+                    best_proj = proj
+                    let tri_n = v3_norm(v3_cross(v3_sub(b, a), v3_sub(c, a)))
+                    best_n = if d2 > 1.0e-24_f64 && v3_dot(diff, tri_n) < 0.0_f64 {
+                        [-tri_n[0], -tri_n[1], -tri_n[2]]
+                    } else {
+                        tri_n
+                    }
+                }
+            }
+            let dist = best_d2.sqrt()
+            if dist <= sp.search_radius {
+                let gap = v3_dot(best_n, v3_sub(xs, best_proj))
+                links.push(SurfaceContactLink {
+                    slave_node: sn,
+                    master_nodes: best_tri,
+                    weights: best_w,
+                    normal: best_n,
+                    initial_gap: gap,
+                    mode: sp.mode,
+                    penalty: sp.penalty,
+                    mu: sp.mu,
+                })
+            }
+        }
+    }
+    links
+}
+
+fn add_contact_matrix_3x3(
+    mut amat: linalg.Csr,
+    dof_map: [i64],
+    nodes4: [u64; 4],
+    coefs4: [f64; 4],
+    k3x3: [f64; 9],
+) {
+    for a in 0..4u64 {
+        let ca = coefs4[a]
+        if ca == 0.0_f64 { continue }
+        for b in 0..4u64 {
+            let cb = coefs4[b]
+            if cb == 0.0_f64 { continue }
+            let cab = ca * cb
+            for d1 in 0..3u64 {
+                let ra = dof_map[nodes4[a] * 3u64 + d1]
+                if ra < 0 { continue }
+                let rrow = ra.to_u64()
+                for d2 in 0..3u64 {
+                    let rb = dof_map[nodes4[b] * 3u64 + d2]
+                    if rb >= 0 {
+                        let val = cab * k3x3[d1 * 3u64 + d2]
+                        if val != 0.0_f64 {
+                            linalg.csr_add(mut amat, rrow, rb.to_u64(), val)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn add_contact_rhs_vec(
+    mut rhs: Vec<f64>,
+    dof_map: [i64],
+    nodes4: [u64; 4],
+    coefs4: [f64; 4],
+    vec3: [f64; 3],
+) {
+    for a in 0..4u64 {
+        let ca = coefs4[a]
+        if ca == 0.0_f64 { continue }
+        for d in 0..3u64 {
+            let ra = dof_map[nodes4[a] * 3u64 + d]
+            if ra >= 0 {
+                rhs[ra.to_u64()] += ca * vec3[d]
+            }
+        }
+    }
+}
+
+// Assemble contact stiffness and forces into (amat, rhs).
+// incremental = false: total-u solve (K u = f_ext + f_gap).
+// incremental = true: Newton-Raphson residual (rhs -= f_int_contact).
+pub fn assemble_surface_contacts_into(
+    links: [SurfaceContactLink],
+    u: [f64],
+    dof_map: [i64],
+    mut amat: linalg.Csr,
+    mut rhs: Vec<f64>,
+    incremental: bool,
+) -> (u64, u64, u64, f64) {
+    let active_cnt: u64 = 0
+    let stick_cnt: u64 = 0
+    let slip_cnt: u64 = 0
+    let max_pen = 0.0_f64
+
+    for li in 0..links.len() {
+        let lk = links[li]
+        let kn = lk.penalty
+        if kn <= 0.0_f64 { continue }
+        let nodes4: [u64; 4] = [lk.slave_node, lk.master_nodes[0], lk.master_nodes[1], lk.master_nodes[2]]
+        let coefs4: [f64; 4] = [1.0_f64, -lk.weights[0], -lk.weights[1], -lk.weights[2]]
+
+        let du = [0.0_f64; 3]
+        for a in 0..4u64 {
+            let c = coefs4[a]
+            let nbase = nodes4[a] * 3u64
+            for d in 0..3u64 { du[d] += c * u[nbase + d] }
+        }
+
+        if lk.mode is .Tied {
+            active_cnt += 1u64
+            let k_eye: [f64; 9] = [kn, 0.0, 0.0, 0.0, kn, 0.0, 0.0, 0.0, kn]
+            add_contact_matrix_3x3(mut amat, dof_map, nodes4, coefs4, k_eye)
+            if incremental {
+                add_contact_rhs_vec(mut rhs, dof_map, nodes4, coefs4, [-kn * du[0], -kn * du[1], -kn * du[2]])
+            }
+            continue
+        }
+
+        let n = lk.normal
+        let g_n = v3_dot(n, du) + lk.initial_gap
+        if g_n > 1.0e-12_f64 { continue }
+
+        active_cnt += 1u64
+        let pen = -g_n
+        if pen > max_pen { max_pen = pen }
+
+        let knn: [f64; 9] = [
+            kn * n[0] * n[0], kn * n[0] * n[1], kn * n[0] * n[2],
+            kn * n[1] * n[0], kn * n[1] * n[1], kn * n[1] * n[2],
+            kn * n[2] * n[0], kn * n[2] * n[1], kn * n[2] * n[2],
+        ]
+        add_contact_matrix_3x3(mut amat, dof_map, nodes4, coefs4, knn)
+        if incremental {
+            let fn_mag = kn * g_n
+            add_contact_rhs_vec(mut rhs, dof_map, nodes4, coefs4, [-fn_mag * n[0], -fn_mag * n[1], -fn_mag * n[2]])
+        } else {
+            let gap_f = -kn * lk.initial_gap
+            add_contact_rhs_vec(mut rhs, dof_map, nodes4, coefs4, [gap_f * n[0], gap_f * n[1], gap_f * n[2]])
+        }
+
+        if lk.mode is .Frictional && lk.mu > 0.0_f64 {
+            let dn_u = v3_dot(n, du)
+            let ut = [du[0] - dn_u * n[0], du[1] - dn_u * n[1], du[2] - dn_u * n[2]]
+            let kt = 0.5_f64 * kn
+            let ft = [kt * ut[0], kt * ut[1], kt * ut[2]]
+            let ft_norm = v3_dot(ft, ft).sqrt()
+            let fn_abs = kn * pen
+            let ft_lim = lk.mu * fn_abs
+            if ft_norm <= ft_lim {
+                stick_cnt += 1u64
+                let k_tan: [f64; 9] = [
+                    kt * (1.0 - n[0] * n[0]), -kt * n[0] * n[1], -kt * n[0] * n[2],
+                    -kt * n[1] * n[0], kt * (1.0 - n[1] * n[1]), -kt * n[1] * n[2],
+                    -kt * n[2] * n[0], -kt * n[2] * n[1], kt * (1.0 - n[2] * n[2]),
+                ]
+                add_contact_matrix_3x3(mut amat, dof_map, nodes4, coefs4, k_tan)
+                if incremental {
+                    add_contact_rhs_vec(mut rhs, dof_map, nodes4, coefs4, [-ft[0], -ft[1], -ft[2]])
+                }
+            } else {
+                slip_cnt += 1u64
+                let dir = [ft[0] / ft_norm, ft[1] / ft_norm, ft[2] / ft_norm]
+                let f_slip = [ft_lim * dir[0], ft_lim * dir[1], ft_lim * dir[2]]
+                if incremental {
+                    add_contact_rhs_vec(mut rhs, dof_map, nodes4, coefs4, [-f_slip[0], -f_slip[1], -f_slip[2]])
+                } else {
+                    add_contact_rhs_vec(mut rhs, dof_map, nodes4, coefs4, [-f_slip[0], -f_slip[1], -f_slip[2]])
+                }
+            }
+        }
+    }
+    (active_cnt, stick_cnt, slip_cnt, max_pen)
+}
+
+pub fn build_solid_contact_csr(m: mesh.Mesh, domain: [u64], links: [SurfaceContactLink], dof_map: [i64], n_free: u64) -> linalg.Csr {
+    let adj = Vec.with_capacity<Vec<u64>>(n_free)
+    for _ in 0..n_free { adj.push(Vec.new<u64>()) }
+    for di in 0..domain.len() {
+        let el = m.elements[domain[di]]
+        let nn = el.nn.to_u64()
+        let ndof = 3u64 * nn
+        let rdof: [i64; 30] = [-1i64; 30]
+        for a in 0..nn {
+            for d in 0..3u64 { rdof[a * 3u64 + d] = dof_map[el.nodes[a] * 3u64 + d] }
+        }
+        for a in 0..ndof {
+            let ra = rdof[a]
+            if ra >= 0 {
+                let rrow = ra.to_u64()
+                for b in 0..ndof {
+                    let rb = rdof[b]
+                    if rb >= 0 { adj[rrow].push(rb.to_u64()) }
+                }
+            }
+        }
+    }
+    for li in 0..links.len() {
+        let lk = links[li]
+        let nodes4: [u64; 4] = [lk.slave_node, lk.master_nodes[0], lk.master_nodes[1], lk.master_nodes[2]]
+        for a in 0..4u64 {
+            for d1 in 0..3u64 {
+                let ra = dof_map[nodes4[a] * 3u64 + d1]
+                if ra >= 0 {
+                    let rrow = ra.to_u64()
+                    for b in 0..4u64 {
+                        for d2 in 0..3u64 {
+                            let rb = dof_map[nodes4[b] * 3u64 + d2]
+                            if rb >= 0 { adj[rrow].push(rb.to_u64()) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    linalg.build_csr_from_rows(n_free, n_free, mut adj)
+}
+
+fn solve_spd(amat: linalg.Csr, rhs: [f64], n_free: u64) -> (Vec<f64>, str, str, u64, f64, bool) needs { std.tasks.Tasks } {
+    if n_free == 0u64 { return (Vec.new<f64>(), "sparse_ldlt".clone(), "none".clone(), 0u64, 0.0_f64, true) }
+    if n_free <= 4000u64 {
+        let sd = linalg.solve_sparse_ldlt(amat, rhs)
+        return (sd.x, sd.method, "none".clone(), sd.iterations, sd.rel_residual, sd.converged && !sd.singular && !sd.nonfinite)
+    }
+    let opts = linalg.SolveOptions { max_iter: 4000u64, tol: 1.0e-10_f64, precond: .Ic0 }
+    let o1 = linalg.solve_pcg_par_block(amat, rhs, opts, 3u64)
+    if o1.converged && !o1.singular && !o1.nonfinite {
+        return (o1.x, o1.method, "ic0".clone(), o1.iterations, o1.rel_residual, true)
+    }
+    let opts2 = linalg.SolveOptions { max_iter: 4000u64, tol: 1.0e-10_f64, precond: .Amg }
+    let o2 = linalg.solve_pcg_par_block(amat, rhs, opts2, 3u64)
+    (o2.x, o2.method, "amg".clone(), o2.iterations, o2.rel_residual, o2.converged && !o2.singular && !o2.nonfinite)
+}
+
+pub fn solve_assembly_contact_3d(
+    c: crucible.case.Case,
+    m: mesh.Mesh,
+    specs: [ContactPairSpec],
+    max_iter: u64,
+) -> AssemblyContactResult needs { std.tasks.Tasks } {
+    let lf = c.units.length_factor()
+    let nnode = m.nodes.len()
+    let ne = m.elements.len()
+    let total = nnode * 3u64
+    let mm = crucible.common.element_materials(c, m)
+    let domain = crucible.common.domain_elements(m, mm)
+
+    let empty_static = crucible.static_solver.StaticResult {
+        failure_code: "mesh_invalid".clone(), failure_message: "no 3D domain elements".clone(),
+        method: "none".clone(), preconditioner: "none".clone(), iterations: 0, rel_residual: 1.0, linear_residual_rel: 1.0,
+        converged: false, n_dof: total, n_free: 0, u: Vec.filled(total, 0.0_f64), f_ext: Vec.filled(total, 0.0_f64),
+        reactions: Vec.filled(total, 0.0_f64), elem_vm: Vec.filled(ne, 0.0_f64), elem_sxx: Vec.filled(ne, 0.0_f64),
+        elem_syy: Vec.filled(ne, 0.0_f64), elem_szz: Vec.filled(ne, 0.0_f64), elem_sxy: Vec.filled(ne, 0.0_f64),
+        elem_syz: Vec.filled(ne, 0.0_f64), elem_sxz: Vec.filled(ne, 0.0_f64), max_displacement_m: 0.0,
+        max_von_mises_pa: 0.0, min_von_mises_pa: 0.0, max_reaction_force_n: 0.0, strain_energy_j: 0.0,
+        external_work_j: 0.0, equilibrium_rel: 0.0, reaction_balance_rel: 0.0, energy_balance_rel: 0.0,
+        finite_ok: false, min_detj: 0.0, applied_force_norm_n: 0.0,
+    }
+    if domain.len() == 0u64 {
+        return AssemblyContactResult {
+            failure_code: "mesh_invalid".clone(), u: Vec.filled(total, 0.0_f64), max_displacement_m: 0.0,
+            max_von_mises_pa: 0.0, active_contacts: 0, stick_contacts: 0, slip_contacts: 0,
+            max_penetration_m: 0.0, iterations: 0, rel_residual: 1.0, converged: false, static_res: empty_static,
+        }
+    }
+
+    let links = pair_contact_surfaces(m, specs, lf)
+    let presc_flag = Vec.filled(total, false)
+    let presc_val = Vec.filled(total, 0.0_f64)
+    for i in 0..c.constraints.len() {
+        let cn = c.constraints[i]
+        for k in 0..cn.nodes.len() {
+            for d in 0..3u64 {
+                if cn.dofs[d] { presc_flag[cn.nodes[k] * 3u64 + d] = true; presc_val[cn.nodes[k] * 3u64 + d] = cn.value }
+            }
+        }
+    }
+    let dof_map = Vec.filled(total, -1i64)
+    let n_free: u64 = 0
+    for g in 0..total { if !presc_flag[g] { dof_map[g] = n_free.to_i64(); n_free += 1u64 } }
+
+    let fext = Vec.filled(total, 0.0_f64)
+    for i in 0..c.loads.len() {
+        let ld = c.loads[i]
+        if ld.kind is .NodalForce {
+            for k in 0..ld.nodes.len() {
+                for d in 0..3u64 { fext[ld.nodes[k] * 3u64 + d] += ld.components[d] }
+            }
+        }
+    }
+
+    let u = Vec.filled(total, 0.0_f64)
+    for g in 0..total { if presc_flag[g] { u[g] = presc_val[g] } }
+
+    let iters: u64 = 0
+    let active_cnt: u64 = 0
+    let stick_cnt: u64 = 0
+    let slip_cnt: u64 = 0
+    let max_pen = 0.0_f64
+    let rel_res = 1.0_f64
+    let conv = false
+    let method_str = "sparse_ldlt".clone()
+    let precond_str = "none".clone()
+    let min_detj = 1.0e30_f64
+
+    let n_it = if max_iter == 0u64 { 1u64 } else { max_iter }
+    for it in 0..n_it {
+        iters = it + 1u64
+        let amat = build_solid_contact_csr(m, domain.view_of(), links.view_of(), dof_map.view_of(), n_free)
+        let rhs = Vec.filled(n_free, 0.0_f64)
+        for g in 0..total { if dof_map[g] >= 0 { rhs[dof_map[g].to_u64()] = fext[g] } }
+
+        for di in 0..domain.len() {
+            let e = domain[di]
+            let el = m.elements[e]
+            let mat = c.materials[mm[e].to_u64()]
+            let nn = el.nn.to_u64()
+            let ndof = 3u64 * nn
+            let coords = crucible.common.solid_coords(m, el, lf)
+            let ke: [f64; 900] = [0.0_f64; 900]
+            let kcode: u64 = if el.kind is .Tet10 { 10u64 } else { 5u64 }
+            let (_, det) = crucible.elements.solid_stiffness(kcode, nn, coords, mat.E, mat.nu, mut ke)
+            if det < min_detj { min_detj = det }
+            for a in 0..ndof {
+                let ra = dof_map[el.nodes[a / 3u64] * 3u64 + (a % 3u64)]
+                if ra >= 0 {
+                    let rrow = ra.to_u64()
+                    for b in 0..ndof {
+                        let gb = el.nodes[b / 3u64] * 3u64 + (b % 3u64)
+                        let val = ke[a * ndof + b]
+                        let rb = dof_map[gb]
+                        if rb >= 0 { linalg.csr_add(mut amat, rrow, rb.to_u64(), val) }
+                        else { rhs[rrow] -= val * presc_val[gb] }
+                    }
+                }
+            }
+        }
+
+        let (ac, sc, slc, mp) = assemble_surface_contacts_into(links.view_of(), u.view_of(), dof_map.view_of(), mut amat, mut rhs, false)
+        active_cnt = ac; stick_cnt = sc; slip_cnt = slc; max_pen = mp
+
+        let (xred, mth, prc, _, rr, ok) = solve_spd(amat, rhs.view_of(), n_free)
+        method_str = mth; precond_str = prc; rel_res = rr
+        if !ok {
+            return AssemblyContactResult {
+                failure_code: "nonconverged".clone(), u, max_displacement_m: 0.0, max_von_mises_pa: 0.0,
+                active_contacts: ac, stick_contacts: sc, slip_contacts: slc, max_penetration_m: mp,
+                iterations: iters, rel_residual: rr, converged: false, static_res: empty_static,
+            }
+        }
+
+        let du_norm2 = 0.0_f64
+        let u_norm2 = 0.0_f64
+        for g in 0..total {
+            let unew = if dof_map[g] >= 0 { xred[dof_map[g].to_u64()] } else { presc_val[g] }
+            let d = unew - u[g]
+            du_norm2 += d * d
+            u_norm2 += unew * unew
+            u[g] = unew
+        }
+        let step_change = if u_norm2 > 1.0e-30_f64 { (du_norm2 / u_norm2).sqrt() } else { du_norm2.sqrt() }
+        if it > 0u64 && step_change < 1.0e-7_f64 {
+            conv = true
+            break
+        }
+        if links.len() == 0u64 {
+            conv = true
+            break
+        }
+        conv = true
+    }
+
+    let max_u = 0.0_f64
+    for i in 0..nnode {
+        let um = (u[i * 3u64] * u[i * 3u64] + u[i * 3u64 + 1u64] * u[i * 3u64 + 1u64] + u[i * 3u64 + 2u64] * u[i * 3u64 + 2u64]).sqrt()
+        if um > max_u { max_u = um }
+    }
+
+    let elem_vm = Vec.filled(ne, 0.0_f64)
+    let elem_sxx = Vec.filled(ne, 0.0_f64)
+    let elem_syy = Vec.filled(ne, 0.0_f64)
+    let elem_szz = Vec.filled(ne, 0.0_f64)
+    let elem_sxy = Vec.filled(ne, 0.0_f64)
+    let elem_syz = Vec.filled(ne, 0.0_f64)
+    let elem_sxz = Vec.filled(ne, 0.0_f64)
+    let max_vm = 0.0_f64
+    let min_vm = 1.0e300_f64
+    for di in 0..domain.len() {
+        let e = domain[di]
+        let el = m.elements[e]
+        let mat = c.materials[mm[e].to_u64()]
+        let nn = el.nn.to_u64()
+        let coords = crucible.common.solid_coords(m, el, lf)
+        let ue: [f64; 30] = [0.0_f64; 30]
+        for a in 0..nn {
+            ue[a * 3u64] = u[el.nodes[a] * 3u64]
+            ue[a * 3u64 + 1u64] = u[el.nodes[a] * 3u64 + 1u64]
+            ue[a * 3u64 + 2u64] = u[el.nodes[a] * 3u64 + 2u64]
+        }
+        let kcode: u64 = if el.kind is .Tet10 { 10u64 } else { 5u64 }
+        let st = crucible.elements.solid_stress(kcode, nn, coords, mat.E, mat.nu, ue)
+        elem_vm[e] = st.vm; elem_sxx[e] = st.sxx; elem_syy[e] = st.syy; elem_szz[e] = st.szz
+        elem_sxy[e] = st.sxy; elem_syz[e] = st.syz; elem_sxz[e] = st.sxz
+        if st.vm > max_vm { max_vm = st.vm }
+        if st.vm < min_vm { min_vm = st.vm }
+    }
+
+    let sr = crucible.static_solver.StaticResult {
+        failure_code: if conv { "".clone() } else { "nonconverged".clone() },
+        failure_message: "".clone(),
+        method: method_str, preconditioner: precond_str, iterations: iters, rel_residual: rel_res,
+        linear_residual_rel: rel_res, converged: conv, n_dof: total, n_free, u, f_ext: fext,
+        reactions: Vec.filled(total, 0.0_f64), elem_vm, elem_sxx, elem_syy, elem_szz, elem_sxy, elem_syz, elem_sxz,
+        max_displacement_m: max_u, max_von_mises_pa: max_vm, min_von_mises_pa: if domain.len() > 0u64 { min_vm } else { 0.0_f64 },
+        max_reaction_force_n: 0.0, strain_energy_j: 0.0, external_work_j: 0.0,
+        equilibrium_rel: 0.0, reaction_balance_rel: 0.0, energy_balance_rel: 0.0,
+        finite_ok: conv, min_detj, applied_force_norm_n: 0.0,
+    }
+
+    AssemblyContactResult {
+        failure_code: if conv { "".clone() } else { "nonconverged".clone() },
+        u: sr.u.clone(),
+        max_displacement_m: max_u,
+        max_von_mises_pa: max_vm,
+        active_contacts: active_cnt,
+        stick_contacts: stick_cnt,
+        slip_contacts: slip_cnt,
+        max_penetration_m: max_pen,
+        iterations: iters,
+        rel_residual: rel_res,
+        converged: conv,
+        static_res: sr,
+    }
+}

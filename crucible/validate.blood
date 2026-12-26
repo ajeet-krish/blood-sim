@@ -249,7 +249,7 @@ pub fn validate(move c: crucible.case.Case, m: mesh.Mesh) -> Result<crucible.cas
         c.heat_generation[i].elems = elems
         mut_drive = true
     }
-    if (c.kind is .StaticLinear) || (c.kind is .Plasticity3d) {
+    if (c.kind is .StaticLinear) || (c.kind is .Plasticity3d) || (c.kind is .AssemblyContact3d) || (c.kind is .NonlinearStatic3d) {
         if !mut_load_drive {
             if c.allow_zero_load {
                 c.base_caveats.push("zero_load".clone())
