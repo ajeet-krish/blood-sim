@@ -134,17 +134,20 @@ pub fn scatter_png(xs: [f64], ys: [f64], vals: [f64], width: u64, height: u64) -
             filled_rect(mut img, w, h, ci - 2, cj - 2, ci + 2, cj + 2, r, g, b)
         }
     }
-    // raw scanlines
-    let raw = Vec.with_capacity(h * (w * 3 + 1))
+    encode_rgb_png(img, w, h)
+}
+
+pub fn encode_rgb_png(img: Vec<u8>, w: u64, h: u64) -> Vec<u8> {
+    let raw = Vec.with_capacity(h * (w * 3u64 + 1u64))
     for y in 0..h {
         raw.push(0u8)
-        let base = y * w * 3
-        for k in 0..(w * 3) { raw.push(img[base + k]) }
+        let base = y * w * 3u64
+        for k in 0..(w * 3u64) { raw.push(img[base + k]) }
     }
-    let out = std.bytes.Bytes.with_capacity(256 + raw.len())
+    let out = std.bytes.Bytes.with_capacity(256u64 + raw.len())
     out.push_byte(137u8); out.push_byte(80u8); out.push_byte(78u8); out.push_byte(71u8)
     out.push_byte(13u8); out.push_byte(10u8); out.push_byte(26u8); out.push_byte(10u8)
-    let ihdr = std.bytes.Bytes.with_capacity(13)
+    let ihdr = std.bytes.Bytes.with_capacity(13u64)
     put_be32(mut ihdr, w.to_u32())
     put_be32(mut ihdr, h.to_u32())
     ihdr.push_byte(8u8); ihdr.push_byte(2u8); ihdr.push_byte(0u8); ihdr.push_byte(0u8); ihdr.push_byte(0u8)
@@ -154,11 +157,200 @@ pub fn scatter_png(xs: [f64], ys: [f64], vals: [f64], width: u64, height: u64) -
     out.into_vec()
 }
 
+pub fn colormap_turbo(t: f64) -> (u8, u8, u8) {
+    let x = if t < 0.0_f64 { 0.0_f64 } else if t > 1.0_f64 { 1.0_f64 } else { t }
+    let r = if x < 0.35_f64 { 0.18_f64 + 0.10_f64 * (x / 0.35_f64) }
+        else if x < 0.65_f64 { 0.28_f64 + 0.68_f64 * ((x - 0.35_f64) / 0.30_f64) }
+        else { 0.96_f64 - 0.18_f64 * ((x - 0.65_f64) / 0.35_f64) }
+    let g = if x < 0.25_f64 { 0.20_f64 + 0.55_f64 * (x / 0.25_f64) }
+        else if x < 0.60_f64 { 0.75_f64 + 0.18_f64 * ((x - 0.25_f64) / 0.35_f64) }
+        else { 0.93_f64 - 0.78_f64 * ((x - 0.60_f64) / 0.40_f64) }
+    let b = if x < 0.30_f64 { 0.85_f64 + 0.10_f64 * (x / 0.30_f64) }
+        else if x < 0.65_f64 { 0.95_f64 - 0.82_f64 * ((x - 0.30_f64) / 0.35_f64) }
+        else { 0.13_f64 - 0.05_f64 * ((x - 0.65_f64) / 0.35_f64) }
+    ((r * 255.0_f64).to_u8(), (g * 255.0_f64).to_u8(), (b * 255.0_f64).to_u8())
+}
+
+fn edge_fn(ax: f64, ay: f64, bx: f64, by: f64, px: f64, py: f64) -> f64 {
+    (px - ax) * (by - ay) - (py - ay) * (bx - ax)
+}
+
+fn draw_shaded_tri(
+    mut img: Vec<u8>,
+    mut zbuf: Vec<f64>,
+    w: u64,
+    h: u64,
+    p0: [f64; 3],
+    p1: [f64; 3],
+    p2: [f64; 3],
+    v0: f64,
+    v1: f64,
+    v2: f64,
+    minv: f64,
+    dv: f64,
+) {
+    let area = edge_fn(p0[0], p0[1], p1[0], p1[1], p2[0], p2[1])
+    if area.abs() < 1.0e-9_f64 { return }
+    let min_x = p0[0]; if p1[0] < min_x { min_x = p1[0] }; if p2[0] < min_x { min_x = p2[0] }
+    let max_x = p0[0]; if p1[0] > max_x { max_x = p1[0] }; if p2[0] > max_x { max_x = p2[0] }
+    let min_y = p0[1]; if p1[1] < min_y { min_y = p1[1] }; if p2[1] < min_y { min_y = p2[1] }
+    let max_y = p0[1]; if p1[1] > max_y { max_y = p1[1] }; if p2[1] > max_y { max_y = p2[1] }
+
+    let ix0 = min_x.floor().to_i64(); if ix0 < 0 { ix0 = 0 }
+    let ix1 = max_x.ceil().to_i64(); if ix1 >= w.to_i64() { ix1 = w.to_i64() - 1 }
+    let iy0 = min_y.floor().to_i64(); if iy0 < 0 { iy0 = 0 }
+    let iy1 = max_y.ceil().to_i64(); if iy1 >= h.to_i64() { iy1 = h.to_i64() - 1 }
+
+    let inv_area = 1.0_f64 / area
+    for y in iy0..=iy1 {
+        for x in ix0..=ix1 {
+            let px = x.to_f64() + 0.5_f64
+            let py = y.to_f64() + 0.5_f64
+            let w0 = edge_fn(p1[0], p1[1], p2[0], p2[1], px, py) * inv_area
+            let w1 = edge_fn(p2[0], p2[1], p0[0], p0[1], px, py) * inv_area
+            let w2 = edge_fn(p0[0], p0[1], p1[0], p1[1], px, py) * inv_area
+            if w0 >= -1.0e-5_f64 && w1 >= -1.0e-5_f64 && w2 >= -1.0e-5_f64 {
+                let z = w0 * p0[2] + w1 * p1[2] + w2 * p2[2]
+                let zidx = y.to_u64() * w + x.to_u64()
+                if z >= zbuf[zidx] {
+                    zbuf[zidx] = z
+                    let val = w0 * v0 + w1 * v1 + w2 * v2
+                    let t = (val - minv) / dv
+                    let (mut_r, mut_g, mut_b) = colormap_turbo(t)
+                    // Iso-contour lines every 10% of scalar range
+                    let band = t * 10.0_f64
+                    let frac = band - band.floor()
+                    if frac < 0.045_f64 || frac > 0.955_f64 {
+                        mut_r = (mut_r.to_f64() * 0.45_f64).to_u8()
+                        mut_g = (mut_g.to_f64() * 0.45_f64).to_u8()
+                        mut_b = (mut_b.to_f64() * 0.45_f64).to_u8()
+                    }
+                    set_px(mut img, w, h, x, y, mut_r, mut_g, mut_b)
+                }
+            }
+        }
+    }
+}
+
+fn render_view_panel(
+    mut img: Vec<u8>,
+    mut zbuf: Vec<f64>,
+    w: u64,
+    h: u64,
+    vx0: i64,
+    vy0: i64,
+    vw: i64,
+    vh: i64,
+    axis_u: u64,
+    axis_v: u64,
+    axis_d: u64,
+    nodes: [[f64; 3]],
+    tris: [[u64; 3]],
+    node_vals: [f64],
+    lo: [f64; 3],
+    hi: [f64; 3],
+    minv: f64,
+    dv: f64,
+    slice_mid_z: bool,
+    z_mid: f64,
+) {
+    // Panel border
+    filled_rect(mut img, w, h, vx0, vy0, vx0 + vw, vy0, 70, 70, 70)
+    filled_rect(mut img, w, h, vx0, vy0 + vh, vx0 + vw, vy0 + vh, 70, 70, 70)
+    filled_rect(mut img, w, h, vx0, vy0, vx0, vy0 + vh, 70, 70, 70)
+    filled_rect(mut img, w, h, vx0 + vw, vy0, vx0 + vw, vy0 + vh, 70, 70, 70)
+
+    let span_u = if hi[axis_u] > lo[axis_u] { hi[axis_u] - lo[axis_u] } else { 1.0_f64 }
+    let span_v = if hi[axis_v] > lo[axis_v] { hi[axis_v] - lo[axis_v] } else { 1.0_f64 }
+    let pad = 18.0_f64
+    let inner_w = vw.to_f64() - 2.0_f64 * pad
+    let inner_h = vh.to_f64() - 2.0_f64 * pad
+    let scale_u = inner_w / span_u
+    let scale_v = inner_h / span_v
+    let scale = if scale_u < scale_v { scale_u } else { scale_v }
+    let ox = vx0.to_f64() + pad + 0.5_f64 * (inner_w - span_u * scale)
+    let oy = vy0.to_f64() + vh.to_f64() - pad - 0.5_f64 * (inner_h - span_v * scale)
+
+    for ti in 0..tris.len() {
+        let t = tris[ti]
+        let a = nodes[t[0]]; let b = nodes[t[1]]; let c = nodes[t[2]]
+        if slice_mid_z {
+            let cz = (a[2] + b[2] + c[2]) / 3.0_f64
+            if cz > z_mid { continue }
+        }
+        let p0 = [ox + (a[axis_u] - lo[axis_u]) * scale, oy - (a[axis_v] - lo[axis_v]) * scale, a[axis_d]]
+        let p1 = [ox + (b[axis_u] - lo[axis_u]) * scale, oy - (b[axis_v] - lo[axis_v]) * scale, b[axis_d]]
+        let p2 = [ox + (c[axis_u] - lo[axis_u]) * scale, oy - (c[axis_v] - lo[axis_v]) * scale, c[axis_d]]
+        draw_shaded_tri(mut img, mut zbuf, w, h, p0, p1, p2, node_vals[t[0]], node_vals[t[1]], node_vals[t[2]], minv, dv)
+    }
+}
+
+// Render 2x2 multi-view orthographic + mid-Z cross-section contour PNG with Turbo colorbar.
+pub fn multiview_contour_png(nodes: [[f64; 3]], tris: [[u64; 3]], node_vals: [f64], width: u64, height: u64) -> Vec<u8> {
+    let w = if width < 256u64 { 256u64 } else { width }
+    let h = if height < 192u64 { 192u64 } else { height }
+    let img = Vec.filled(w * h * 3u64, 248u8)
+    let zbuf = Vec.filled(w * h, -1.0e30_f64)
+
+    if nodes.len() > 0u64 && tris.len() > 0u64 && node_vals.len() == nodes.len() {
+        let lo = [nodes[0][0], nodes[0][1], nodes[0][2]]
+        let hi = [nodes[0][0], nodes[0][1], nodes[0][2]]
+        let minv = node_vals[0]; let maxv = node_vals[0]
+        for i in 1..nodes.len() {
+            for d in 0..3u64 {
+                if nodes[i][d] < lo[d] { lo[d] = nodes[i][d] }
+                if nodes[i][d] > hi[d] { hi[d] = nodes[i][d] }
+            }
+            if node_vals[i] < minv { minv = node_vals[i] }
+            if node_vals[i] > maxv { maxv = node_vals[i] }
+        }
+        let dv = if maxv > minv { maxv - minv } else { 1.0_f64 }
+        let z_mid = 0.5_f64 * (lo[2] + hi[2])
+
+        let cb_w: i64 = 64
+        let usable_w = w.to_i64() - cb_w - 24
+        let pw = (usable_w - 24) / 2
+        let ph = (h.to_i64() - 36) / 2
+        // Top-left: XY, Top-right: XZ, Bottom-left: YZ, Bottom-right: Mid-Z Cross-Section
+        render_view_panel(mut img, mut zbuf, w, h, 12, 12, pw, ph, 0u64, 1u64, 2u64, nodes, tris, node_vals, lo, hi, minv, dv, false, z_mid)
+        render_view_panel(mut img, mut zbuf, w, h, 24 + pw, 12, pw, ph, 0u64, 2u64, 1u64, nodes, tris, node_vals, lo, hi, minv, dv, false, z_mid)
+        render_view_panel(mut img, mut zbuf, w, h, 12, 24 + ph, pw, ph, 1u64, 2u64, 0u64, nodes, tris, node_vals, lo, hi, minv, dv, false, z_mid)
+        render_view_panel(mut img, mut zbuf, w, h, 24 + pw, 24 + ph, pw, ph, 0u64, 1u64, 2u64, nodes, tris, node_vals, lo, hi, minv, dv, true, z_mid)
+
+        // Right-hand Turbo colorbar with tick marks
+        let cbx = w.to_i64() - cb_w + 8
+        let cby0: i64 = 24
+        let cby1: i64 = h.to_i64() - 24
+        let cb_h = (cby1 - cby0).to_f64()
+        for y in cby0..=cby1 {
+            let t = 1.0_f64 - ((y - cby0).to_f64() / cb_h)
+            let (r, g, b) = colormap_turbo(t)
+            filled_rect(mut img, w, h, cbx, y, cbx + 22, y, r, g, b)
+        }
+        filled_rect(mut img, w, h, cbx, cby0, cbx + 22, cby0, 40, 40, 40)
+        filled_rect(mut img, w, h, cbx, cby1, cbx + 22, cby1, 40, 40, 40)
+        for tick in 0..5i64 {
+            let ty = cby0 + ((cby1 - cby0) * tick) / 4
+            filled_rect(mut img, w, h, cbx + 22, ty, cbx + 28, ty, 40, 40, 40)
+        }
+    }
+    encode_rgb_png(img, w, h)
+}
+
 test "test_png_signature" {
     let xs = [0.0_f64, 1.0, 0.5]
     let ys = [0.0_f64, 1.0, 0.5]
     let vs = [1.0_f64, 2.0, 3.0]
     let p = scatter_png(xs, ys, vs, 64, 48)
     assert p.len() > 100
+    assert p[0] == 137 && p[1] == 80 && p[2] == 78 && p[3] == 71
+}
+
+test "test_multiview_contour_png_valid" {
+    let nodes: [[f64; 3]; 4] = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
+    let tris: [[u64; 3]; 4] = [[0u64, 1u64, 2u64], [0u64, 1u64, 3u64], [1u64, 2u64, 3u64], [0u64, 2u64, 3u64]]
+    let vals: [f64; 4] = [0.0, 10.0, 20.0, 30.0]
+    let p = multiview_contour_png(nodes, tris, vals, 320, 240)
+    assert p.len() > 1000
     assert p[0] == 137 && p[1] == 80 && p[2] == 78 && p[3] == 71
 }
