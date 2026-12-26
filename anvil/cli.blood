@@ -241,12 +241,21 @@ fn handle_run(ps: Parsed) -> Result<str, CliError> needs { std.sys.Fs, std.sys.P
         }
         let ord = parse_u64_opt(ps, "order", 2u64)
         let opt_on = !ps.flags.contains("no-optimize")
-        let tmp_msh = if out_path.len() > 0 { out_path.clone() } else { "/tmp/anvil_step_out.msh".clone() }
-        match anvil.cad.mesh_step_via_gmsh_opts(ps.pos[0].clone(), tmp_msh, esize, msize, ord, opt_on) {
-            .Ok(gm) => gm,
-            .Err(emsg) => {
-                let _ = guard.release_lease_file(lp, pid, kind.clone())
-                return .Err(bad_err("mesh_error".clone(), emsg, .Some("geometry".clone()), .None, 2))
+        let use_pure = ps.flags.contains("pure-blood") || !anvil.cad.probe_gmsh_available()
+        if use_pure {
+            let sraw = fs_read_text(ps.pos[0].clone())?
+            let pnx = if ps.opts.contains("nx") { nx } else { 8u64 }
+            let pny = if ps.opts.contains("ny") { ny } else { 8u64 }
+            let pnz = if ps.opts.contains("nz") { nz } else { 8u64 }
+            anvil.step_brep.mesh_step_pure_blood(sraw, pnx, pny, pnz, ord, "solid".clone())
+        } else {
+            let tmp_msh = if out_path.len() > 0 { out_path.clone() } else { "/tmp/anvil_step_out.msh".clone() }
+            match anvil.cad.mesh_step_via_gmsh_opts(ps.pos[0].clone(), tmp_msh, esize, msize, ord, opt_on) {
+                .Ok(gm) => gm,
+                .Err(emsg) => {
+                    let _ = guard.release_lease_file(lp, pid, kind.clone())
+                    return .Err(bad_err("mesh_error".clone(), emsg, .Some("geometry".clone()), .None, 2))
+                }
             }
         }
     } else if ps.pos.len() >= 1u64 && (ps.pos[0].ends_with(".stl") || ps.pos[0].ends_with(".STL")) {
@@ -270,7 +279,7 @@ fn handle_run(ps: Parsed) -> Result<str, CliError> needs { std.sys.Fs, std.sys.P
     if qsum.min_scaled_jacobian < 0.01_f64 && !ps.flags.contains("allow-low-quality") {
         return .Err(bad_err("verification_failed".clone(), "mesh quality gate failed".clone(), .Some("quality_gates".clone()), .None, 8))
     }
-    if out_path.len() > 0 && (!is_step || ps.flags.contains("tag-groups")) {
+    if out_path.len() > 0 && (!is_step || ps.flags.contains("tag-groups") || ps.flags.contains("pure-blood")) {
         let text = if fmt == "msh22" {
             anvil.mesher.write_msh22(m.clone())
         } else if fmt == "su2" {

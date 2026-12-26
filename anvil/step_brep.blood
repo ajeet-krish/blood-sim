@@ -1,0 +1,516 @@
+namespace anvil.step_brep
+
+// Stage 2 pure-Blood STEP AP214/AP242 B-Rep entity graph parser,
+// 2D ear-clipping face triangulator, and ray-parity 3D volume mesher.
+
+pub struct BrepFace {
+    pub id: u64
+    pub surface_kind: str
+    pub loop_pts: Vec<[f64; 3]>
+    pub normal: [f64; 3]
+}
+
+pub struct StepBrep {
+    pub ok: bool
+    pub units_scale: f64
+    pub entity_count: u64
+    pub points_count: u64
+    pub faces: Vec<BrepFace>
+    pub bbox_lo: [f64; 3]
+    pub bbox_hi: [f64; 3]
+}
+
+fn parse_u64_or(s: str, def_val: u64) -> u64 {
+    try { std.num.parse_u64(s.trim())? } catch { _ => def_val }
+}
+
+fn parse_f64_or(s: str, def_val: f64) -> f64 {
+    try { std.num.parse_f64(s.trim())? } catch { _ => def_val }
+}
+
+fn parse_ref_id(tok: str) -> Option<u64> {
+    let t = tok.trim()
+    if !t.starts_with("#") { return .None }
+    let rest = t[1..]
+    let end: u64 = 0
+    while end < rest.len() {
+        let ch = rest[end..end + 1u64]
+        if ch >= "0" && ch <= "9" { end += 1u64 } else { break }
+    }
+    if end == 0u64 { return .None }
+    try { .Some(std.num.parse_u64(rest[0..end].trim())?) } catch { _ => .None }
+}
+
+fn collect_refs(s: str) -> Vec<u64> {
+    let out = Vec.new<u64>()
+    let i: u64 = 0
+    while i < s.len() {
+        if s[i..i + 1u64] == "#" {
+            let j = i + 1u64
+            while j < s.len() {
+                let ch = s[j..j + 1u64]
+                if ch >= "0" && ch <= "9" { j += 1u64 } else { break }
+            }
+            if j > i + 1u64 {
+                out.push(parse_u64_or(s[i + 1u64..j], 0u64))
+            }
+            i = j
+        } else {
+            i += 1u64
+        }
+    }
+    out
+}
+
+fn extract_inner_parens_coords(stmt: str) -> Option<[f64; 3]> {
+    let p1 = try { stmt.find("(")? } catch { _ => return .None }
+    let t1 = stmt[p1 + 1u64..]
+    let p2 = try { t1.find("(")? } catch { _ => return .None }
+    let t2 = t1[p2 + 1u64..]
+    let p3 = try { t2.find(")")? } catch { _ => return .None }
+    let seg = t2[0..p3].clone()
+    let parts = seg.split(",")
+    if parts.len() < 3u64 { return .None }
+    .Some([parse_f64_or(parts[0], 0.0_f64), parse_f64_or(parts[1], 0.0_f64), parse_f64_or(parts[2], 0.0_f64)])
+}
+
+fn vec3_sub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+fn vec3_cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+}
+
+fn vec3_dot(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn vec3_norm(a: [f64; 3]) -> [f64; 3] {
+    let len = vec3_dot(a, a).sqrt()
+    if len <= 1.0e-18_f64 { return [0.0_f64, 0.0_f64, 1.0_f64] }
+    [a[0] / len, a[1] / len, a[2] / len]
+}
+
+// Parse ISO-10303-21 DATA statements into a B-Rep face graph.
+pub fn parse_step_brep(text: str) -> StepBrep {
+    let units_scale = if text.contains("SI_UNIT") && text.contains("MILLI") && text.contains("METRE") {
+        0.001_f64
+    } else {
+        1.0_f64
+    }
+
+    let entities = Map.new<u64, str>()
+    let entity_ids = Vec.new<u64>()
+
+    let data_pos = try { text.find("DATA;")? } catch { _ => 0u64 }
+    let body = text[data_pos..].clone()
+    let stmts = body.split(";")
+    for si in 0..stmts.len() {
+        let st = stmts[si].trim()
+        if !st.starts_with("#") { continue }
+        let eq_pos = try { st.find("=")? } catch { _ => continue }
+        let id = parse_u64_or(st[1..eq_pos], 0u64)
+        if id == 0u64 { continue }
+        let rhs = st[eq_pos + 1u64..].trim().clone()
+        entities.insert(id, rhs)
+        entity_ids.push(id)
+    }
+
+    let points = Map.new<u64, [f64; 3]>()
+    let vertices = Map.new<u64, u64>()
+    let edges = Map.new<u64, [u64; 2]>()
+    let oriented_edges = Map.new<u64, (u64, bool)>()
+    let loops = Map.new<u64, Vec<u64>>()
+    let bounds = Map.new<u64, u64>()
+    let face_ids = Vec.new<u64>()
+
+    let lo = [1.0e30_f64, 1.0e30_f64, 1.0e30_f64]
+    let hi = [-1.0e30_f64, -1.0e30_f64, -1.0e30_f64]
+    let pts_count: u64 = 0
+
+    for idx in 0..entity_ids.len() {
+        let id = entity_ids[idx]
+        let stmt = entities.lookup(id) ?? "".clone()
+        if stmt.starts_with("CARTESIAN_POINT") {
+            if extract_inner_parens_coords(stmt.clone()) is .Some(raw_p) {
+                let p = [raw_p[0] * units_scale, raw_p[1] * units_scale, raw_p[2] * units_scale]
+                points.insert(id, p)
+                pts_count += 1u64
+                for d in 0..3u64 {
+                    if p[d] < lo[d] { lo[d] = p[d] }
+                    if p[d] > hi[d] { hi[d] = p[d] }
+                }
+            }
+        } else if stmt.starts_with("VERTEX_POINT") {
+            let refs = collect_refs(stmt.clone())
+            if refs.len() >= 1u64 { vertices.insert(id, refs[0]) }
+        } else if stmt.starts_with("EDGE_CURVE") {
+            let refs = collect_refs(stmt.clone())
+            if refs.len() >= 2u64 { edges.insert(id, [refs[0], refs[1]]) }
+        } else if stmt.starts_with("ORIENTED_EDGE") {
+            let refs = collect_refs(stmt.clone())
+            let sense = !stmt.contains(".F.")
+            if refs.len() >= 1u64 { oriented_edges.insert(id, (refs[0], sense)) }
+        } else if stmt.starts_with("EDGE_LOOP") {
+            let refs = collect_refs(stmt.clone())
+            loops.insert(id, refs)
+        } else if stmt.starts_with("FACE_OUTER_BOUND") || stmt.starts_with("FACE_BOUND") {
+            let refs = collect_refs(stmt.clone())
+            if refs.len() >= 1u64 { bounds.insert(id, refs[0]) }
+        } else if stmt.starts_with("ADVANCED_FACE") {
+            face_ids.push(id)
+        }
+    }
+
+    if pts_count == 0u64 {
+        lo = [0.0_f64; 3]
+        hi = [0.0_f64; 3]
+    }
+
+    let faces = Vec.new<BrepFace>()
+    for fi in 0..face_ids.len() {
+        let fid = face_ids[fi]
+        let stmt = entities.lookup(fid) ?? "".clone()
+        let refs = collect_refs(stmt.clone())
+        if refs.len() < 2u64 { continue }
+        let surf_id = refs[refs.len() - 1u64]
+        let surf_stmt = entities.lookup(surf_id) ?? "".clone()
+        let skind = if surf_stmt.starts_with("PLANE") { "plane".clone() }
+            else if surf_stmt.starts_with("CYLINDRICAL_SURFACE") { "cylinder".clone() }
+            else if surf_stmt.starts_with("SPHERICAL_SURFACE") { "sphere".clone() }
+            else if surf_stmt.starts_with("B_SPLINE_SURFACE") { "nurbs".clone() }
+            else { "surface".clone() }
+
+        let bound_id = refs[0]
+        let loop_id = bounds.lookup(bound_id) ?? 0u64
+        if loop_id == 0u64 { continue }
+        let oe_list = loops.lookup(loop_id) ?? Vec.new<u64>()
+        if oe_list.len() < 3u64 { continue }
+
+        let loop_pts = Vec.new<[f64; 3]>()
+        for oi in 0..oe_list.len() {
+            let (ec_id, sense) = oriented_edges.lookup(oe_list[oi]) ?? (0u64, true)
+            if ec_id == 0u64 { continue }
+            let pair = edges.lookup(ec_id) ?? [0u64, 0u64]
+            let v_id = if sense { pair[0] } else { pair[1] }
+            let p_id = vertices.lookup(v_id) ?? 0u64
+            if p_id != 0u64 {
+                if points.lookup(p_id) is .Some(pt) {
+                    // Skip near-duplicate consecutive vertices
+                    let dup = false
+                    if loop_pts.len() > 0u64 {
+                        let prev = loop_pts[loop_pts.len() - 1u64]
+                        let d = vec3_sub(pt, prev)
+                        if vec3_dot(d, d) < 1.0e-20_f64 { dup = true }
+                    }
+                    if !dup { loop_pts.push(pt) }
+                }
+            }
+        }
+        if loop_pts.len() < 3u64 { continue }
+
+        // Newell normal from loop vertices
+        let nx = 0.0_f64; let ny = 0.0_f64; let nz = 0.0_f64
+        let npts = loop_pts.len()
+        for k in 0..npts {
+            let a = loop_pts[k]
+            let b = loop_pts[(k + 1u64) % npts]
+            nx += (a[1] - b[1]) * (a[2] + b[2])
+            ny += (a[2] - b[2]) * (a[0] + b[0])
+            nz += (a[0] - b[0]) * (a[1] + b[1])
+        }
+        let normal = vec3_norm([nx, ny, nz])
+        faces.push(BrepFace { id: fid, surface_kind: skind, loop_pts, normal })
+    }
+
+    StepBrep {
+        ok: text.contains("ISO-10303-21") && entity_ids.len() > 0u64,
+        units_scale,
+        entity_count: entity_ids.len(),
+        points_count: pts_count,
+        faces,
+        bbox_lo: lo,
+        bbox_hi: hi,
+    }
+}
+
+fn tri_area_2d(ax: f64, ay: f64, bx: f64, by: f64, cx: f64, cy: f64) -> f64 {
+    (bx - ax) * (cy - ay) - (by - ay) * (cx - ax)
+}
+
+fn point_in_tri_2d(px: f64, py: f64, ax: f64, ay: f64, bx: f64, by: f64, cx: f64, cy: f64) -> bool {
+    let c1 = tri_area_2d(ax, ay, bx, by, px, py)
+    let c2 = tri_area_2d(bx, by, cx, cy, px, py)
+    let c3 = tri_area_2d(cx, cy, ax, ay, px, py)
+    (c1 >= -1.0e-12_f64) && (c2 >= -1.0e-12_f64) && (c3 >= -1.0e-12_f64)
+}
+
+// 2D ear-clipping triangulation returning vertex index triples [i0, i1, i2].
+pub fn triangulate_polygon_2d(xs: [f64], ys: [f64]) -> Vec<[u64; 3]> {
+    let n = xs.len()
+    let tris = Vec.new<[u64; 3]>()
+    if n < 3u64 || ys.len() != n { return tris }
+
+    // Ensure CCW order
+    let signed_area = 0.0_f64
+    for i in 0..n {
+        let j = (i + 1u64) % n
+        signed_area += xs[i] * ys[j] - xs[j] * ys[i]
+    }
+    let idx = Vec.with_capacity<u64>(n)
+    if signed_area >= 0.0_f64 {
+        for i in 0..n { idx.push(i) }
+    } else {
+        for i in 0..n { idx.push(n - 1u64 - i) }
+    }
+
+    let guard_iters: u64 = 0
+    while idx.len() > 3u64 && guard_iters < n * n + 8u64 {
+        guard_iters += 1u64
+        let m = idx.len()
+        let ear_found = false
+        for i in 0..m {
+            let ip = idx[(i + m - 1u64) % m]
+            let ic = idx[i]
+            let inx = idx[(i + 1u64) % m]
+            if tri_area_2d(xs[ip], ys[ip], xs[ic], ys[ic], xs[inx], ys[inx]) <= 1.0e-14_f64 {
+                continue
+            }
+            let has_inside = false
+            for k in 0..m {
+                let ik = idx[k]
+                if ik == ip || ik == ic || ik == inx { continue }
+                if point_in_tri_2d(xs[ik], ys[ik], xs[ip], ys[ip], xs[ic], ys[ic], xs[inx], ys[inx]) {
+                    has_inside = true
+                    break
+                }
+            }
+            if !has_inside {
+                tris.push([ip, ic, inx])
+                let next_idx = Vec.with_capacity<u64>(m - 1u64)
+                for r in 0..m {
+                    if r != i { next_idx.push(idx[r]) }
+                }
+                idx = next_idx
+                ear_found = true
+                break
+            }
+        }
+        if !ear_found { break }
+    }
+    if idx.len() == 3u64 {
+        tris.push([idx[0], idx[1], idx[2]])
+    }
+    tris
+}
+
+// Triangulate all B-Rep faces into 3D triangles.
+pub fn triangulate_brep_faces(brep: StepBrep) -> Vec<anvil.cad.StlTriangle> {
+    let out = Vec.new<anvil.cad.StlTriangle>()
+    for fi in 0..brep.faces.len() {
+        let f = brep.faces[fi]
+        let n = f.loop_pts.len()
+        if n < 3u64 { continue }
+        let origin = f.loop_pts[0]
+        let nrm = f.normal
+        let ref_v = if nrm[0].abs() < 0.9_f64 { [1.0_f64, 0.0_f64, 0.0_f64] } else { [0.0_f64, 1.0_f64, 0.0_f64] }
+        let u_ax = vec3_norm(vec3_cross(ref_v, nrm))
+        let v_ax = vec3_cross(nrm, u_ax)
+
+        let xs = Vec.with_capacity<f64>(n)
+        let ys = Vec.with_capacity<f64>(n)
+        for k in 0..n {
+            let d = vec3_sub(f.loop_pts[k], origin)
+            xs.push(vec3_dot(d, u_ax))
+            ys.push(vec3_dot(d, v_ax))
+        }
+        let tris = triangulate_polygon_2d(xs.view_of(), ys.view_of())
+        for ti in 0..tris.len() {
+            let t = tris[ti]
+            out.push(anvil.cad.StlTriangle {
+                v0: f.loop_pts[t[0]],
+                v1: f.loop_pts[t[1]],
+                v2: f.loop_pts[t[2]],
+            })
+        }
+    }
+    out
+}
+
+fn ray_intersects_tri_x(px: f64, py: f64, pz: f64, t: anvil.cad.StlTriangle) -> bool {
+    let e1 = vec3_sub(t.v1, t.v0)
+    let e2 = vec3_sub(t.v2, t.v0)
+    // Ray direction (+1, 0.00013, 0.00017) slightly perturbed to avoid edge hits
+    let dx = 1.0_f64; let dy = 0.000131_f64; let dz = 0.000173_f64
+    let h = [dy * e2[2] - dz * e2[1], dz * e2[0] - dx * e2[2], dx * e2[1] - dy * e2[0]]
+    let a = vec3_dot(e1, h)
+    if a.abs() < 1.0e-14_f64 { return false }
+    let inv_a = 1.0_f64 / a
+    let s = [px - t.v0[0], py - t.v0[1], pz - t.v0[2]]
+    let u = inv_a * vec3_dot(s, h)
+    if u < 0.0_f64 || u > 1.0_f64 { return false }
+    let q = vec3_cross(s, e1)
+    let v = inv_a * (dx * q[0] + dy * q[1] + dz * q[2])
+    if v < 0.0_f64 || u + v > 1.0_f64 { return false }
+    let t_hit = inv_a * vec3_dot(e2, q)
+    t_hit > 1.0e-12_f64
+}
+
+fn point_in_triangles(p: [f64; 3], tris: [anvil.cad.StlTriangle]) -> bool {
+    let hits: u64 = 0
+    for i in 0..tris.len() {
+        if ray_intersects_tri_x(p[0], p[1], p[2], tris[i]) {
+            hits += 1u64
+        }
+    }
+    (hits % 2u64) == 1u64
+}
+
+fn midpoint_node(mut m: mesh.Mesh, mut edge_map: Map<u64, u64>, a: u64, b: u64) -> u64 {
+    let lo = if a < b { a } else { b }
+    let hi = if a < b { b } else { a }
+    let ekey = (lo << 32) | (hi & 0xffffffffu64)
+    match edge_map.lookup(ekey) {
+        .Some(idx) => idx,
+        .None => {
+            let pa = m.nodes[lo]
+            let pb = m.nodes[hi]
+            let idx = m.nodes.len()
+            let tag = idx + 1u64
+            m.node_tags.push(tag)
+            m.node_map.insert(tag, idx)
+            m.nodes.push([0.5_f64 * (pa[0] + pb[0]), 0.5_f64 * (pa[1] + pb[1]), 0.5_f64 * (pa[2] + pb[2])])
+            edge_map.insert(ekey, idx)
+            idx
+        }
+    }
+}
+
+// Pure-Blood STEP B-Rep volume mesher (Tet4 or Tet10 + boundary Tri3/Tri6).
+pub fn mesh_step_pure_blood(text: str, nx: u64, ny: u64, nz: u64, order: u64, domain_name: str) -> mesh.Mesh {
+    let brep = parse_step_brep(text)
+    let tris = triangulate_brep_faces(brep.clone())
+
+    let sx = if nx == 0u64 { 2u64 } else { nx }
+    let sy = if ny == 0u64 { 2u64 } else { ny }
+    let sz = if nz == 0u64 { 2u64 } else { nz }
+
+    let lo = brep.bbox_lo
+    let hi = brep.bbox_hi
+    let lx = if hi[0] > lo[0] { hi[0] - lo[0] } else { 1.0_f64 }
+    let ly = if hi[1] > lo[1] { hi[1] - lo[1] } else { 1.0_f64 }
+    let lz = if hi[2] > lo[2] { hi[2] - lo[2] } else { 1.0_f64 }
+
+    let dx = lx / sx.to_f64()
+    let dy = ly / sy.to_f64()
+    let dz = lz / sz.to_f64()
+
+    // Classify interior cells using B-Rep surface ray parity when closed faces exist.
+    let ncells = sx * sy * sz
+    let active = Vec.filled(ncells, false)
+    let active_count: u64 = 0
+    let use_ray = tris.len() >= 4u64
+    for k in 0..sz {
+        for j in 0..sy {
+            for i in 0..sx {
+                let c = [lo[0] + (i.to_f64() + 0.5_f64) * dx, lo[1] + (j.to_f64() + 0.5_f64) * dy, lo[2] + (k.to_f64() + 0.5_f64) * dz]
+                let inside = if use_ray { point_in_triangles(c, tris.view_of()) } else { true }
+                if inside {
+                    active[k * sy * sx + j * sx + i] = true
+                    active_count += 1u64
+                }
+            }
+        }
+    }
+    if active_count == 0u64 {
+        for idx in 0..ncells { active[idx] = true }
+    }
+
+    let m = mesh.empty()
+    let stride_j = sx + 1u64
+    let stride_k = stride_j * (sy + 1u64)
+    let grid_map = Vec.filled((sx + 1u64) * (sy + 1u64) * (sz + 1u64), -1i64)
+    let edge_map = Map.new<u64, u64>()
+
+    for k in 0..sz {
+        for j in 0..sy {
+            for i in 0..sx {
+                if !active[k * sy * sx + j * sx + i] { continue }
+                let n0 = brep_get_node(mut m, mut grid_map, lo, dx, dy, dz, stride_j, stride_k, i, j, k)
+                let n1 = brep_get_node(mut m, mut grid_map, lo, dx, dy, dz, stride_j, stride_k, i + 1u64, j, k)
+                let n2 = brep_get_node(mut m, mut grid_map, lo, dx, dy, dz, stride_j, stride_k, i + 1u64, j + 1u64, k)
+                let n3 = brep_get_node(mut m, mut grid_map, lo, dx, dy, dz, stride_j, stride_k, i, j + 1u64, k)
+                let n4 = brep_get_node(mut m, mut grid_map, lo, dx, dy, dz, stride_j, stride_k, i, j, k + 1u64)
+                let n5 = brep_get_node(mut m, mut grid_map, lo, dx, dy, dz, stride_j, stride_k, i + 1u64, j, k + 1u64)
+                let n6 = brep_get_node(mut m, mut grid_map, lo, dx, dy, dz, stride_j, stride_k, i + 1u64, j + 1u64, k + 1u64)
+                let n7 = brep_get_node(mut m, mut grid_map, lo, dx, dy, dz, stride_j, stride_k, i, j + 1u64, k + 1u64)
+
+                // Positive-Jacobian 6-tet Kuhn decomposition
+                brep_emit_tet(mut m, mut edge_map, order, n0, n1, n2, n6)
+                brep_emit_tet(mut m, mut edge_map, order, n0, n2, n3, n6)
+                brep_emit_tet(mut m, mut edge_map, order, n0, n3, n7, n6)
+                brep_emit_tet(mut m, mut edge_map, order, n0, n7, n4, n6)
+                brep_emit_tet(mut m, mut edge_map, order, n0, n4, n5, n6)
+                brep_emit_tet(mut m, mut edge_map, order, n0, n5, n1, n6)
+
+                let ii = i.to_i64(); let jj = j.to_i64(); let kk = k.to_i64()
+                if !brep_is_act(active.view_of(), sx, sy, sz, ii - 1, jj, kk) { brep_emit_tri(mut m, mut edge_map, order, n0, n3, n7); brep_emit_tri(mut m, mut edge_map, order, n0, n7, n4) }
+                if !brep_is_act(active.view_of(), sx, sy, sz, ii + 1, jj, kk) { brep_emit_tri(mut m, mut edge_map, order, n1, n5, n6); brep_emit_tri(mut m, mut edge_map, order, n1, n6, n2) }
+                if !brep_is_act(active.view_of(), sx, sy, sz, ii, jj - 1, kk) { brep_emit_tri(mut m, mut edge_map, order, n0, n1, n5); brep_emit_tri(mut m, mut edge_map, order, n0, n5, n4) }
+                if !brep_is_act(active.view_of(), sx, sy, sz, ii, jj + 1, kk) { brep_emit_tri(mut m, mut edge_map, order, n3, n2, n6); brep_emit_tri(mut m, mut edge_map, order, n3, n6, n7) }
+                if !brep_is_act(active.view_of(), sx, sy, sz, ii, jj, kk - 1) { brep_emit_tri(mut m, mut edge_map, order, n0, n1, n2); brep_emit_tri(mut m, mut edge_map, order, n0, n2, n3) }
+                if !brep_is_act(active.view_of(), sx, sy, sz, ii, jj, kk + 1) { brep_emit_tri(mut m, mut edge_map, order, n4, n5, n6); brep_emit_tri(mut m, mut edge_map, order, n4, n6, n7) }
+            }
+        }
+    }
+
+    anvil.cad.tag_bbox_physical_groups(mut m, domain_name, 0.03_f64)
+    m
+}
+
+fn brep_get_node(mut m: mesh.Mesh, mut grid_map: Vec<i64>, lo: [f64; 3], dx: f64, dy: f64, dz: f64, stride_j: u64, stride_k: u64, gi: u64, gj: u64, gk: u64) -> u64 {
+    let flat = gk * stride_k + gj * stride_j + gi
+    if grid_map[flat] >= 0 {
+        return grid_map[flat].to_u64()
+    }
+    let idx = m.nodes.len()
+    let tag = idx + 1u64
+    m.node_tags.push(tag)
+    m.node_map.insert(tag, idx)
+    m.nodes.push([lo[0] + gi.to_f64() * dx, lo[1] + gj.to_f64() * dy, lo[2] + gk.to_f64() * dz])
+    grid_map[flat] = idx.to_i64()
+    idx
+}
+
+fn brep_emit_tet(mut m: mesh.Mesh, mut edge_map: Map<u64, u64>, order: u64, a: u64, b: u64, c: u64, d: u64) {
+    if order == 2u64 {
+        let n4 = midpoint_node(mut m, mut edge_map, a, b)
+        let n5 = midpoint_node(mut m, mut edge_map, b, c)
+        let n6 = midpoint_node(mut m, mut edge_map, c, a)
+        let n7 = midpoint_node(mut m, mut edge_map, a, d)
+        let n8 = midpoint_node(mut m, mut edge_map, b, d)
+        let n9 = midpoint_node(mut m, mut edge_map, c, d)
+        m.elements.push(mesh.Element { kind: .Tet10, nodes: [a, b, c, d, n4, n5, n6, n7, n8, n9], nn: 10u8, dim: 3u8 })
+    } else {
+        m.elements.push(mesh.Element { kind: .Tet4, nodes: [a, b, c, d, 0, 0, 0, 0, 0, 0], nn: 4u8, dim: 3u8 })
+    }
+}
+
+fn brep_emit_tri(mut m: mesh.Mesh, mut edge_map: Map<u64, u64>, order: u64, a: u64, b: u64, c: u64) {
+    if order == 2u64 {
+        let n3 = midpoint_node(mut m, mut edge_map, a, b)
+        let n4 = midpoint_node(mut m, mut edge_map, b, c)
+        let n5 = midpoint_node(mut m, mut edge_map, c, a)
+        m.elements.push(mesh.Element { kind: .Tri6, nodes: [a, b, c, n3, n4, n5, 0, 0, 0, 0], nn: 6u8, dim: 2u8 })
+    } else {
+        m.elements.push(mesh.Element { kind: .Tri3, nodes: [a, b, c, 0, 0, 0, 0, 0, 0, 0], nn: 3u8, dim: 2u8 })
+    }
+}
+
+fn brep_is_act(active: [bool], sx: u64, sy: u64, sz: u64, ii: i64, jj: i64, kk: i64) -> bool {
+    if ii < 0 || jj < 0 || kk < 0 || ii >= sx.to_i64() || jj >= sy.to_i64() || kk >= sz.to_i64() {
+        return false
+    }
+    active[kk.to_u64() * sy * sx + jj.to_u64() * sx + ii.to_u64()]
+}

@@ -1,0 +1,71 @@
+namespace anvil.step_brep_tests
+
+fn synthetic_step_box() -> str {
+    """
+ISO-10303-21;
+HEADER;
+FILE_SCHEMA(('AUTOMOTIVE_DESIGN'));
+ENDSEC;
+DATA;
+#1=SI_UNIT(.MILLI.,.METRE.);
+#10=CARTESIAN_POINT('',(0.0,0.0,0.0));
+#11=CARTESIAN_POINT('',(20.0,0.0,0.0));
+#12=CARTESIAN_POINT('',(20.0,10.0,0.0));
+#13=CARTESIAN_POINT('',(0.0,10.0,0.0));
+#14=CARTESIAN_POINT('',(0.0,0.0,10.0));
+#15=CARTESIAN_POINT('',(20.0,0.0,10.0));
+#16=CARTESIAN_POINT('',(20.0,10.0,10.0));
+#17=CARTESIAN_POINT('',(0.0,10.0,10.0));
+#20=VERTEX_POINT('',#10);#21=VERTEX_POINT('',#11);#22=VERTEX_POINT('',#12);#23=VERTEX_POINT('',#13);
+#24=VERTEX_POINT('',#14);#25=VERTEX_POINT('',#15);#26=VERTEX_POINT('',#16);#27=VERTEX_POINT('',#17);
+#30=EDGE_CURVE('',#20,#21,#1,.T.);#31=EDGE_CURVE('',#21,#22,#1,.T.);#32=EDGE_CURVE('',#22,#23,#1,.T.);#33=EDGE_CURVE('',#23,#20,#1,.T.);
+#34=EDGE_CURVE('',#24,#25,#1,.T.);#35=EDGE_CURVE('',#25,#26,#1,.T.);#36=EDGE_CURVE('',#26,#27,#1,.T.);#37=EDGE_CURVE('',#27,#24,#1,.T.);
+#38=EDGE_CURVE('',#20,#24,#1,.T.);#39=EDGE_CURVE('',#21,#25,#1,.T.);#40=EDGE_CURVE('',#22,#26,#1,.T.);#41=EDGE_CURVE('',#23,#27,#1,.T.);
+#50=ORIENTED_EDGE('',*,*,#30,.T.);#51=ORIENTED_EDGE('',*,*,#31,.T.);#52=ORIENTED_EDGE('',*,*,#32,.T.);#53=ORIENTED_EDGE('',*,*,#33,.T.);
+#54=ORIENTED_EDGE('',*,*,#34,.T.);#55=ORIENTED_EDGE('',*,*,#35,.T.);#56=ORIENTED_EDGE('',*,*,#36,.T.);#57=ORIENTED_EDGE('',*,*,#37,.T.);
+#58=ORIENTED_EDGE('',*,*,#38,.T.);#59=ORIENTED_EDGE('',*,*,#39,.T.);#60=ORIENTED_EDGE('',*,*,#40,.T.);#61=ORIENTED_EDGE('',*,*,#41,.T.);
+#62=ORIENTED_EDGE('',*,*,#30,.F.);#63=ORIENTED_EDGE('',*,*,#31,.F.);#64=ORIENTED_EDGE('',*,*,#32,.F.);#65=ORIENTED_EDGE('',*,*,#33,.F.);
+#66=ORIENTED_EDGE('',*,*,#34,.F.);#67=ORIENTED_EDGE('',*,*,#35,.F.);#68=ORIENTED_EDGE('',*,*,#36,.F.);#69=ORIENTED_EDGE('',*,*,#37,.F.);
+#70=ORIENTED_EDGE('',*,*,#38,.F.);#71=ORIENTED_EDGE('',*,*,#39,.F.);#72=ORIENTED_EDGE('',*,*,#40,.F.);#73=ORIENTED_EDGE('',*,*,#41,.F.);
+#80=EDGE_LOOP('',(#50,#51,#52,#53));
+#81=EDGE_LOOP('',(#54,#55,#56,#57));
+#82=EDGE_LOOP('',(#50,#59,#66,#70));
+#83=EDGE_LOOP('',(#51,#60,#67,#71));
+#84=EDGE_LOOP('',(#52,#61,#68,#72));
+#85=EDGE_LOOP('',(#53,#58,#69,#73));
+#90=FACE_OUTER_BOUND('',#80,.T.);#91=FACE_OUTER_BOUND('',#81,.T.);#92=FACE_OUTER_BOUND('',#82,.T.);
+#93=FACE_OUTER_BOUND('',#83,.T.);#94=FACE_OUTER_BOUND('',#84,.T.);#95=FACE_OUTER_BOUND('',#85,.T.);
+#100=PLANE('',#1);
+#110=ADVANCED_FACE('',(#90),#100,.T.);#111=ADVANCED_FACE('',(#91),#100,.T.);#112=ADVANCED_FACE('',(#92),#100,.T.);
+#113=ADVANCED_FACE('',(#93),#100,.T.);#114=ADVANCED_FACE('',(#94),#100,.T.);#115=ADVANCED_FACE('',(#95),#100,.T.);
+ENDSEC;
+END-ISO-10303-21;
+""".clone()
+}
+
+test "test_pure_blood_step_brep_parse_and_volume_mesh" {
+    let text = synthetic_step_box()
+    let brep = anvil.step_brep.parse_step_brep(text.clone())
+    assert brep.ok
+    assert brep.faces.len() == 6u64
+    let tris = anvil.step_brep.triangulate_brep_faces(brep)
+    assert tris.len() == 12u64
+
+    let m = anvil.step_brep.mesh_step_pure_blood(text, 4u64, 2u64, 2u64, 2u64, "solid".clone())
+    assert m.kind_count(.Tet10) == 96u64
+    assert m.kind_count(.Tri6) == 80u64
+
+    let dom: [str; 1] = ["solid".clone()]
+    let req: [str; 7] = ["solid".clone(), "xmin".clone(), "xmax".clone(), "ymin".clone(), "ymax".clone(), "zmin".clone(), "zmax".clone()]
+    let rep = anvil.mesher.verify_generated_mesh(m, 3u8, dom, req, 0.15_f64, 10.0_f64)
+    assert rep.passed
+    // 20 mm x 10 mm x 10 mm = 2.0e-6 m^3
+    assert (rep.summary.total_measure - 2.0e-6_f64).abs() < 1.0e-12_f64
+}
+
+test "test_ear_clipping_concave_l_polygon" {
+    let xs: [f64; 6] = [0.0_f64, 2.0_f64, 2.0_f64, 1.0_f64, 1.0_f64, 0.0_f64]
+    let ys: [f64; 6] = [0.0_f64, 0.0_f64, 1.0_f64, 1.0_f64, 2.0_f64, 2.0_f64]
+    let tris = anvil.step_brep.triangulate_polygon_2d(xs, ys)
+    assert tris.len() == 4u64
+}
