@@ -71,7 +71,7 @@ fn err_envelope(move e: CliError) -> str {
 pub struct Parsed { pub verb: str, pub pos: Vec<str>, pub opts: Map<str, str>, pub flags: Map<str, bool> }
 
 fn is_value_flag(name: str) -> bool {
-    name == "approve" || name == "out" || name == "section" || name == "threads" || name == "memory-mb" || name == "timeout-s" || name == "mesh" || name == "crucible-path" || name == "run-dir" || name == "profile" || name == "lease-file"
+    name == "approve" || name == "out" || name == "section" || name == "threads" || name == "memory-mb" || name == "timeout-s" || name == "mesh" || name == "crucible-path" || name == "run-dir" || name == "profile" || name == "lease-file" || name == "vtu" || name == "temp-json"
 }
 
 fn guard_host() -> guard.HostCapabilities needs { std.sys.Process } {
@@ -164,6 +164,7 @@ fn route(ps: Parsed) -> Result<str, CliError> needs { std.sys.Fs, std.sys.Stdio,
     if verb == "sweep" { return handle_sweep(ps) }
     if verb == "gci" { return handle_gci(ps) }
     if verb == "vv" { return crucible.vvbench.handle_vv(ps) }
+    if verb == "regen-cht" { return handle_regen_cht(ps) }
     if verb == "convert" { return handle_convert(ps) }
     if verb == "case" { return handle_case_new(ps) }
     if verb == "mcp" { return crucible.mcp.serve() }
@@ -181,6 +182,24 @@ pub fn help_text() -> str {
 
 @derive(std.Json)
 struct VersionOut { pub schema: str, pub product: str, pub version: str, pub contract: str, pub case_schema: str, pub result_schema: str, pub toolchain: str }
+
+fn handle_regen_cht(ps: Parsed) -> Result<str, CliError> needs { std.sys.Fs, std.tasks.Tasks } {
+    if ps.pos.len() == 0u64 {
+        return .Err(bad_err("usage_error".clone(), "usage: crucible regen-cht <spec.json> [--out <res.json>] [--vtu <temp.vtu>] [--temp-json <nodal.json>]".clone(), .Some("argv[1]".clone()), .None, 2))
+    }
+    let raw = fs_read_text(ps.pos[0].clone())?
+    let sp = try { std.json.decode<crucible.regen_cht_3d.RegenCht3DSpec>(raw)? } catch { _ => return .Err(bad_err("schema_error".clone(), "invalid RegenCht3DSpec JSON".clone(), .Some("spec".clone()), .None, 2)) }
+    let res = match crucible.regen_cht_3d.run_regen_cht_3d(sp, get_opt(ps, "vtu"), get_opt(ps, "temp-json")) {
+        .Ok(r) => r,
+        .Err(e) => return .Err(bad_err("regen_cht_error".clone(), e, .Some("regen_cht".clone()), .None, 2)),
+    }
+    let j = std.json.encode(res.clone())
+    if get_opt(ps, "out") is .Some(op) { fs_write_text(op, j.clone())? }
+    if res.verdict != "pass" {
+        return .Err(bad_err("verification_failed".clone(), "regen-cht energy balance failed (${res.energy_imbalance_pct}%)".clone(), .Some("energy_balance".clone()), .None, 8))
+    }
+    .Ok(j)
+}
 
 fn handle_version() -> Result<str, CliError> {
     let v = VersionOut {

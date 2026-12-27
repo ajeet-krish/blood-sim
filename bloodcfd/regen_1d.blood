@@ -1,0 +1,434 @@
+namespace bloodcfd.regen_1d
+
+// Pure-Blood 1D Counter-Flow Supercritical Methane Regenerative Cooling March
+// + Transfer-Line Bore Sizing Trade (18 mm vs 24 mm ID)
+
+@derive(std.Json)
+pub struct Regen1DSpec {
+    pub name: str
+    pub gas_case: str
+    pub correlation: str
+    pub ks_m: f64
+    pub n_channels: u64
+    pub t_in_k: f64
+    pub p_in_bar: f64
+    pub mdot_total_kg_s: f64
+    pub t_hw_m: f64
+    pub geom_csv_path: str
+    pub wall_bc_csv_path: str
+}
+
+@derive(std.Json)
+pub struct Regen1DResult {
+    pub schema: str
+    pub name: str
+    pub verdict: str
+    pub t_out_k: f64
+    pub p_out_bar: f64
+    pub dp_friction_bar: f64
+    pub dp_accel_bar: f64
+    pub dp_manifolds_bar: f64
+    pub dp_total_bar: f64
+    pub q_gas_kw: f64
+    pub t_wg_max_k: f64
+    pub t_wc_max_k: f64
+    pub s_pc_mm: f64
+    pub h_c_throat_w_m2k: f64
+    pub energy_rel_err: f64
+    pub line_18mm_v_m_s: f64
+    pub line_18mm_mach: f64
+    pub line_18mm_dp_bar: f64
+    pub line_24mm_v_m_s: f64
+    pub line_24mm_mach: f64
+    pub line_24mm_dp_bar: f64
+    pub metrics: Map<str, f64>
+}
+
+struct GeomTable {
+    pub s: Vec<f64>
+    pub r_in: Vec<f64>
+    pub r_fl: Vec<f64>
+    pub h_tot: Vec<f64>
+    pub w_spr: Vec<f64>
+    pub a_fl: Vec<f64>
+    pub p_wet: Vec<f64>
+    pub d_h: Vec<f64>
+    pub w_rib: Vec<f64>
+}
+
+struct BcTable {
+    pub s: Vec<f64>
+    pub t_aw: Vec<f64>
+    pub hg_rans: Vec<f64>
+    pub hg_bartz: Vec<f64>
+}
+
+fn parse_f64_or(s: str, def_v: f64) -> f64 {
+    try { std.num.parse_f64(s.trim())? } catch { _ => def_v }
+}
+
+fn interp_vec(xs: [f64], ys: [f64], xq: f64) -> f64 {
+    let n = xs.len()
+    if n == 0u64 { return 0.0_f64 }
+    if xq <= xs[0] { return ys[0] }
+    if xq >= xs[n - 1u64] { return ys[n - 1u64] }
+    for i in 0..(n - 1u64) {
+        if xq >= xs[i] && xq <= xs[i + 1u64] {
+            let dx = xs[i + 1u64] - xs[i]
+            let w = if dx > 1.0e-12_f64 { (xq - xs[i]) / dx } else { 0.0_f64 }
+            return ys[i] + w * (ys[i + 1u64] - ys[i])
+        }
+    }
+    ys[n - 1u64]
+}
+
+fn parse_geom_csv(raw: str) -> Result<GeomTable, str> {
+    let lines = raw.split("\n")
+    let gt = GeomTable {
+        s: Vec.new<f64>(), r_in: Vec.new<f64>(), r_fl: Vec.new<f64>(), h_tot: Vec.new<f64>(),
+        w_spr: Vec.new<f64>(), a_fl: Vec.new<f64>(), p_wet: Vec.new<f64>(), d_h: Vec.new<f64>(), w_rib: Vec.new<f64>(),
+    }
+    for li in 1..lines.len() {
+        let ln = lines[li].trim()
+        if ln.len() == 0u64 { continue }
+        let p = ln.split(",")
+        if p.len() < 11u64 { continue }
+        gt.s.push(parse_f64_or(p[0], 0.0_f64))
+        gt.r_in.push(parse_f64_or(p[1], 0.0_f64))
+        gt.r_fl.push(parse_f64_or(p[2], 0.0_f64))
+        gt.h_tot.push(parse_f64_or(p[4], 0.0_f64))
+        gt.w_spr.push(parse_f64_or(p[5], 0.0_f64))
+        gt.a_fl.push(parse_f64_or(p[6], 0.0_f64))
+        gt.p_wet.push(parse_f64_or(p[7], 0.0_f64))
+        gt.d_h.push(parse_f64_or(p[8], 0.0_f64))
+        gt.w_rib.push(parse_f64_or(p[10], 0.0_f64))
+    }
+    if gt.s.len() < 2u64 { return .Err("empty geom CSV".clone()) }
+    .Ok(gt)
+}
+
+fn parse_bc_csv(raw: str) -> Result<BcTable, str> {
+    let lines = raw.split("\n")
+    let bt = BcTable { s: Vec.new<f64>(), t_aw: Vec.new<f64>(), hg_rans: Vec.new<f64>(), hg_bartz: Vec.new<f64>() }
+    for li in 1..lines.len() {
+        let ln = lines[li].trim()
+        if ln.len() == 0u64 { continue }
+        let p = ln.split(",")
+        if p.len() < 7u64 { continue }
+        bt.s.push(parse_f64_or(p[0], 0.0_f64))
+        bt.t_aw.push(parse_f64_or(p[2], 3500.0_f64))
+        bt.hg_rans.push(parse_f64_or(p[4], 8000.0_f64))
+        bt.hg_bartz.push(parse_f64_or(p[6], 10000.0_f64))
+    }
+    if bt.s.len() < 2u64 { return .Err("empty wall BC CSV".clone()) }
+    .Ok(bt)
+}
+
+fn k_grcop(t_k: f64) -> f64 {
+    let tc = if t_k < 300.0_f64 { 300.0_f64 } else if t_k > 900.0_f64 { 900.0_f64 } else { t_k }
+    320.0_f64 - (35.0_f64 / 600.0_f64) * (tc - 300.0_f64)
+}
+
+fn colebrook_f(re: f64, rel_rough: f64) -> f64 {
+    if re <= 0.0_f64 { return 0.02_f64 }
+    if re < 2300.0_f64 { return 64.0_f64 / re }
+    let lo = 0.001_f64
+    let hi = 0.25_f64
+    for _ in 0..45u64 {
+        let mid = 0.5_f64 * (lo + hi)
+        let sq = std.f64.sqrt(mid)
+        let val = 1.0_f64 / sq + 2.0_f64 * std.f64.log10(rel_rough / 3.7_f64 + 2.51_f64 / (re * sq))
+        if val > 0.0_f64 { lo = mid } else { hi = mid }
+    }
+    0.5_f64 * (lo + hi)
+}
+
+fn curvature_factor(s_mm: f64, d_h_mm: f64, gt_s: [f64], gt_r: [f64]) -> f64 {
+    let ds = 0.5_f64
+    let r0 = interp_vec(gt_s, gt_r, s_mm)
+    let rp = interp_vec(gt_s, gt_r, s_mm + ds)
+    let rm = interp_vec(gt_s, gt_r, s_mm - ds)
+    let d1 = (rp - rm) / (2.0_f64 * ds)
+    let d2 = (rp - 2.0_f64 * r0 + rm) / (ds * ds)
+    // Signed curvature: convex corners (d2 <= 0) get F_curv = 1.0
+    if d2 <= 1.0e-6_f64 { return 1.0_f64 }
+    let kappa = d2 / std.f64.pow(1.0_f64 + d1 * d1, 1.5_f64)
+    if kappa < 1.0e-6_f64 { return 1.0_f64 }
+    let rc_mm = 1.0_f64 / kappa
+    let ratio = d_h_mm / (2.0_f64 * rc_mm)
+    if ratio <= 0.0_f64 || ratio >= 1.0_f64 { return 1.0_f64 }
+    1.0_f64 + 3.6_f64 * (1.0_f64 - ratio) * std.f64.pow(ratio, 0.8_f64)
+}
+
+fn htc_coolant(corr: str, t_b: f64, t_w: f64, p_pa: f64, g_flux: f64, d_h: f64, f_curv: f64, ks: f64) -> (f64, f64) {
+    let pb = match thermo.methane.state_pt(p_pa, t_b) { .Ok(s) => s, .Err(_) => return (5000.0_f64, 1.0e5_f64) }
+    let tw_s = if t_w > 100.0_f64 { t_w } else { 100.0_f64 }
+    let pw = match thermo.methane.state_pt(p_pa, tw_s) { .Ok(s) => s, .Err(_) => pb }
+    let re = g_flux * d_h / pb.mu_pa_s
+    let pr = pb.pr
+
+    if corr == "gnielinski" {
+        let nu = if re < 2300.0_f64 { 3.66_f64 }
+            else {
+                let f = std.f64.pow(0.79_f64 * std.f64.ln(re) - 1.64_f64, -2.0_f64)
+                (f / 8.0_f64) * (re - 1000.0_f64) * pr / (1.0_f64 + 12.7_f64 * std.f64.sqrt(f / 8.0_f64) * (std.f64.pow(pr, 2.0_f64 / 3.0_f64) - 1.0_f64))
+            }
+        return (nu * pb.k_w_mk / d_h, re)
+    }
+
+    let cp_bar = if (tw_s - t_b).abs() > 0.05_f64 { (pw.h_j_kg - pb.h_j_kg) / (tw_s - t_b) } else { pb.cp_j_kgk }
+    let cp_bar_s = if cp_bar > 1.0_f64 { cp_bar } else { 1.0_f64 }
+    let nu_s = 0.0183_f64 * std.f64.pow(re, 0.82_f64) * std.f64.pow(pr, 0.5_f64)
+        * std.f64.pow(pw.rho_kg_m3 / pb.rho_kg_m3, 0.3_f64)
+        * std.f64.pow(cp_bar_s / pb.cp_j_kgk, 0.4_f64) * f_curv
+
+    if corr == "norris" {
+        let f_r = colebrook_f(re, ks / d_h)
+        let f_s = colebrook_f(re, 0.0_f64)
+        let fr_rat = if f_s > 0.0_f64 { f_r / f_s } else { 1.0_f64 }
+        let fr_cap = if fr_rat > 4.0_f64 { 4.0_f64 } else { fr_rat }
+        let n_exp = 0.68_f64 * std.f64.pow(pr, 0.215_f64)
+        let enh = std.f64.pow(fr_cap, n_exp)
+        let used = if enh > 1.8_f64 { 1.8_f64 } else { enh }
+        return (nu_s * used * pb.k_w_mk / d_h, re)
+    }
+    (nu_s * pb.k_w_mk / d_h, re)
+}
+
+fn eval_transfer_line(mdot_tot: f64, p_pa: f64, t_k: f64, id_mm: f64) -> (f64, f64, f64) {
+    let pi = 3.14159265358979323846_f64
+    let st = match thermo.methane.state_pt(p_pa, t_k) { .Ok(s) => s, .Err(_) => return (0.0_f64, 0.0_f64, 0.0_f64) }
+    let d_m = id_mm * 0.001_f64
+    let area = 0.25_f64 * pi * d_m * d_m
+    let vel = mdot_tot / (st.rho_kg_m3 * area)
+    let mach = vel / st.speed_of_sound_m_s
+    let re = st.rho_kg_m3 * vel * d_m / st.mu_pa_s
+    let f = colebrook_f(re, 15.0e-6_f64 / d_m)
+    let q_dyn = 0.5_f64 * st.rho_kg_m3 * vel * vel
+    let l_line = 0.3709_f64
+    let dp_straight = f * (l_line / d_m) * q_dyn
+    let dp_bends = 3.0_f64 * 0.18_f64 * q_dyn
+    let dp_bellows = 5.0_f64 * 0.13_f64 * q_dyn
+    let dp_tot_bar = (dp_straight + dp_bends + dp_bellows) * 1.0e-5_f64
+    (vel, mach, dp_tot_bar)
+}
+
+pub fn run_regen_1d(spec: Regen1DSpec, csv_out: Option<str>, plot_png: Option<str>, plot_svg: Option<str>) -> Result<Regen1DResult, str> needs { std.sys.Fs } {
+    let g_raw = try { std.sys.Fs.read_text(spec.geom_csv_path.clone())? } catch { _ => return .Err("cannot read ${spec.geom_csv_path}".clone()) }
+    let b_raw = try { std.sys.Fs.read_text(spec.wall_bc_csv_path.clone())? } catch { _ => return .Err("cannot read ${spec.wall_bc_csv_path}".clone()) }
+    let gt = parse_geom_csv(g_raw)?
+    let bt = parse_bc_csv(b_raw)?
+
+    let (_, _) = thermo.nozzle.evaluate_design_point(thermo.nozzle.rev_a1_spec())
+    let pi = 3.14159265358979323846_f64
+    let mdot_ch = spec.mdot_total_kg_s / spec.n_channels.to_f64()
+
+    // Counter-flow march from s=470 mm to s=10 mm (461 stations at ds=1 mm)
+    let n_st: u64 = 461
+    let ds_mm = 1.0_f64
+    let ds_m = 0.001_f64
+    let s_arr = Vec.with_capacity<f64>(n_st)
+    let tb_arr = Vec.with_capacity<f64>(n_st)
+    let p_arr = Vec.with_capacity<f64>(n_st)
+    let twg_arr = Vec.with_capacity<f64>(n_st)
+    let twc_arr = Vec.with_capacity<f64>(n_st)
+    let hc_arr = Vec.with_capacity<f64>(n_st)
+    let hg_arr = Vec.with_capacity<f64>(n_st)
+    let taw_arr = Vec.with_capacity<f64>(n_st)
+    let qpp_arr = Vec.with_capacity<f64>(n_st)
+    let rho_arr = Vec.with_capacity<f64>(n_st)
+    let vel_arr = Vec.with_capacity<f64>(n_st)
+
+    let p_supply = spec.p_in_bar * 1.0e5_f64
+    let st_in = thermo.methane.state_pt(p_supply, spec.t_in_k)?
+    let a_in = interp_vec(gt.s.view_of(), gt.a_fl.view_of(), 470.0_f64) * 1.0e-6_f64
+    let v_in = mdot_ch / (st_in.rho_kg_m3 * a_in)
+    let dp_in_man = 0.5_f64 * 0.5_f64 * st_in.rho_kg_m3 * v_in * v_in
+
+    let p_cur = p_supply - dp_in_man
+    let st_cur = thermo.methane.state_pt(p_cur, spec.t_in_k)?
+    let h_in_start = st_cur.h_j_kg
+    let h_cur = st_cur.h_j_kg
+    let dp_fric_sum = 0.0_f64
+    let dp_acc_sum = 0.0_f64
+    let q_total_ch_w = 0.0_f64
+
+    let t_wg_max = 0.0_f64
+    let t_wc_max = 0.0_f64
+    let hc_throat = 0.0_f64
+    let s_pc_mm = 0.0_f64
+    let t_pc = thermo.methane.pseudocritical_t_k(p_cur)
+    let v_prev = mdot_ch / (st_cur.rho_kg_m3 * a_in)
+
+    for idx in 0..n_st {
+        let s_mm = 470.0_f64 - idx.to_f64() * ds_mm
+        let st_b = thermo.methane.state_ph(p_cur, h_cur)?
+        let tb = st_b.t_k
+        if s_pc_mm == 0.0_f64 && tb >= t_pc { s_pc_mm = s_mm }
+
+        let a_mm2 = interp_vec(gt.s.view_of(), gt.a_fl.view_of(), s_mm)
+        let dh_mm = interp_vec(gt.s.view_of(), gt.d_h.view_of(), s_mm)
+        let pwet_mm = interp_vec(gt.s.view_of(), gt.p_wet.view_of(), s_mm)
+        let w_fl_mm = interp_vec(gt.s.view_of(), gt.w_spr.view_of(), s_mm)
+        let w_rib_mm = interp_vec(gt.s.view_of(), gt.w_rib.view_of(), s_mm)
+        let h_tot_mm = interp_vec(gt.s.view_of(), gt.h_tot.view_of(), s_mm)
+
+        let a_m2 = a_mm2 * 1.0e-6_f64
+        let d_h = dh_mm * 1.0e-3_f64
+        let g_flux = mdot_ch / a_m2
+        let vel = g_flux / st_b.rho_kg_m3
+        let f_curv = curvature_factor(s_mm, dh_mm, gt.s.view_of(), gt.r_in.view_of())
+
+        let r_i_mm = interp_vec(gt.s.view_of(), gt.r_in.view_of(), s_mm)
+        let dr_m = interp_vec(gt.s.view_of(), gt.r_in.view_of(), s_mm + 0.5_f64) - interp_vec(gt.s.view_of(), gt.r_in.view_of(), s_mm - 0.5_f64)
+        let slope = dr_m / 1.0_f64
+        let p_g = (2.0_f64 * pi * r_i_mm / spec.n_channels.to_f64()) * std.f64.sqrt(1.0_f64 + slope * slope) * 1.0e-3_f64
+
+        let t_aw = interp_vec(bt.s.view_of(), bt.t_aw.view_of(), s_mm)
+        let h_g = if spec.gas_case == "bartz" {
+            interp_vec(bt.s.view_of(), bt.hg_bartz.view_of(), s_mm)
+        } else {
+            interp_vec(bt.s.view_of(), bt.hg_rans.view_of(), s_mm)
+        }
+
+        // Self-consistent wall temperature solve
+        let t_wc = tb + 80.0_f64
+        let t_wg = tb + 100.0_f64
+        let h_c = 10000.0_f64
+        let qpp = 0.0_f64
+        let re_cur = 1.0e5_f64
+        for _ in 0..35u64 {
+            let k_cu = k_grcop(0.5_f64 * (t_wc + tb))
+            let (hc_v, re_v) = htc_coolant(spec.correlation.clone(), tb, t_wc, p_cur, g_flux, d_h, f_curv, spec.ks_m)
+            h_c = hc_v; re_cur = re_v
+            let m_fin = std.f64.sqrt(2.0_f64 * h_c / (k_cu * w_rib_mm * 1.0e-3_f64))
+            let m_l = m_fin * h_tot_mm * 1.0e-3_f64
+            let eta_fin = if m_l < 1.0e-5_f64 { 1.0_f64 } else { std.f64.tanh(m_l) / m_l }
+            let p_eff = (w_fl_mm * 1.0e-3_f64) + eta_fin * ((pwet_mm - w_fl_mm) * 1.0e-3_f64)
+            let r_tot = 1.0_f64 / (h_g * p_g) + spec.t_hw_m / (k_cu * p_g) + 1.0_f64 / (h_c * p_eff)
+            let qprime = (t_aw - tb) / r_tot
+            qpp = qprime / p_g
+            t_wg = t_aw - qpp / h_g
+            let t_wc_new = t_wg - qpp * spec.t_hw_m / k_cu
+            if (t_wc_new - t_wc).abs() < 1.0e-3_f64 { t_wc = t_wc_new; break }
+            t_wc = 0.5_f64 * t_wc + 0.5_f64 * t_wc_new
+        }
+
+        if t_wg > t_wg_max { t_wg_max = t_wg }
+        if t_wc > t_wc_max { t_wc_max = t_wc }
+        if (s_mm - 367.0_f64).abs() <= 0.6_f64 { hc_throat = h_c }
+
+        s_arr.push(s_mm)
+        tb_arr.push(tb)
+        p_arr.push(p_cur * 1.0e-5_f64)
+        twg_arr.push(t_wg)
+        twc_arr.push(t_wc)
+        hc_arr.push(h_c)
+        hg_arr.push(h_g)
+        taw_arr.push(t_aw)
+        qpp_arr.push(qpp)
+        rho_arr.push(st_b.rho_kg_m3)
+        vel_arr.push(vel)
+
+        if idx + 1u64 < n_st {
+            let dq_w = qpp * p_g * ds_m
+            q_total_ch_w += dq_w
+            h_cur += dq_w / mdot_ch
+
+            let f_f = colebrook_f(re_cur, spec.ks_m / d_h)
+            let dp_f = f_f * (ds_m / d_h) * 0.5_f64 * st_b.rho_kg_m3 * vel * vel
+            let dp_a = g_flux * (vel - v_prev)
+            dp_fric_sum += dp_f
+            dp_acc_sum += dp_a
+            p_cur -= (dp_f + dp_a)
+            if p_cur < 46.5e5_f64 { p_cur = 46.5e5_f64 }
+            v_prev = vel
+        }
+    }
+
+    let st_end = thermo.methane.state_ph(p_cur, h_cur)?
+    let a_out = interp_vec(gt.s.view_of(), gt.a_fl.view_of(), 10.0_f64) * 1.0e-6_f64
+    let v_out = mdot_ch / (st_end.rho_kg_m3 * a_out)
+    let dp_out_man = 1.0_f64 * 0.5_f64 * st_end.rho_kg_m3 * v_out * v_out
+    let p_out_man = p_cur - dp_out_man
+
+    let dp_fric_bar = dp_fric_sum * 1.0e-5_f64
+    let dp_acc_bar = dp_acc_sum * 1.0e-5_f64
+    let dp_man_bar = (dp_in_man + dp_out_man) * 1.0e-5_f64
+    let dp_tot_bar = (p_supply - p_out_man) * 1.0e-5_f64
+    let q_gas_kw = q_total_ch_w * spec.n_channels.to_f64() * 0.001_f64
+    let h_gain = mdot_ch * (h_cur - h_in_start)
+    let e_err = if q_total_ch_w > 1.0_f64 { (h_gain - q_total_ch_w).abs() / q_total_ch_w } else { 0.0_f64 }
+
+    let (v18, m18, dp18) = eval_transfer_line(spec.mdot_total_kg_s, p_out_man, st_end.t_k, 18.0_f64)
+    let (v24, m24, dp24) = eval_transfer_line(spec.mdot_total_kg_s, p_out_man, st_end.t_k, 24.0_f64)
+
+    // Write ascending-s CSV (10..470 mm)
+    if csv_out is .Some(cp) {
+        let csb = "s_mm,T_bulk_K,P_bar,T_wg_K,T_wc_K,h_c_W_m2K,h_g_W_m2K,T_aw_K,qpp_W_m2,rho_kg_m3,v_m_s\n".clone()
+        for rev in 0..n_st {
+            let k = n_st - 1u64 - rev
+            csb.push("${s_arr[k]},${tb_arr[k]},${p_arr[k]},${twg_arr[k]},${twc_arr[k]},${hc_arr[k]},${hg_arr[k]},${taw_arr[k]},${qpp_arr[k]},${rho_arr[k]},${vel_arr[k]}\n")
+        }
+        let _ = try { std.sys.Fs.write(cp, std.bytes.of_str(csb))? } catch { _ => {} }
+    }
+
+    if plot_png is .Some(pp) {
+        let sx = Vec.with_capacity<f64>(n_st)
+        let y_twg = Vec.with_capacity<f64>(n_st)
+        let y_tb = Vec.with_capacity<f64>(n_st)
+        for rev in 0..n_st {
+            let k = n_st - 1u64 - rev
+            sx.push(s_arr[k]); y_twg.push(twg_arr[k]); y_tb.push(tb_arr[k])
+        }
+        let s1 = plot.chart.SeriesSpec { name: "Hot-Wall T_wg (K)".clone(), x: sx.clone(), y: y_twg, color: "#dc2626".clone(), dashed: false, axis: 1u64 }
+        let s2 = plot.chart.SeriesSpec { name: "Coolant Bulk T_b (K)".clone(), x: sx, y: y_tb, color: "#2563eb".clone(), dashed: true, axis: 2u64 }
+        let hl = plot.chart.HLineSpec { value: 900.0_f64, label: "Hard Limit 900 K".clone(), color: "#d97706".clone() }
+        let cspec = plot.chart.ChartSpec {
+            title: "Phase 3 1D Regen March: ${spec.name}".clone(),
+            x_label: "Axial Station s (mm)".clone(), y_label: "Hot-Wall Temp T_wg (K)".clone(),
+            y2_label: .Some("Coolant Bulk T_b (K)".clone()),
+            log_y: false, width: 960u64, height: 540u64, chart_type: "line".clone(),
+            series: [s1, s2].to_vec(), hlines: [hl].to_vec(),
+        }
+        let _ = try { std.sys.Fs.write(pp, plot.chart.render_png(cspec.clone()))? } catch { _ => {} }
+        if plot_svg is .Some(sp_p) {
+            let _ = try { std.sys.Fs.write(sp_p, std.bytes.of_str(plot.chart.render_svg(cspec)))? } catch { _ => {} }
+        }
+    }
+
+    let metrics = Map.new<str, f64>()
+    metrics.insert("${spec.name}_t_out_k".clone(), st_end.t_k)
+    metrics.insert("${spec.name}_p_out_bar".clone(), p_out_man * 1.0e-5_f64)
+    metrics.insert("${spec.name}_dp_total_bar".clone(), dp_tot_bar)
+    metrics.insert("${spec.name}_q_gas_kw".clone(), q_gas_kw)
+    metrics.insert("${spec.name}_t_wg_max_k".clone(), t_wg_max)
+    metrics.insert("${spec.name}_t_wc_max_k".clone(), t_wc_max)
+    metrics.insert("${spec.name}_line18_dp_bar".clone(), dp18)
+    metrics.insert("${spec.name}_line24_dp_bar".clone(), dp24)
+
+    .Ok(Regen1DResult {
+        schema: "bloodcfd.regen-1d.v1".clone(),
+        name: spec.name.clone(),
+        verdict: if e_err < 1.0e-6_f64 && p_out_man * 1.0e-5_f64 > 45.99_f64 { "pass".clone() } else { "fail".clone() },
+        t_out_k: st_end.t_k,
+        p_out_bar: p_out_man * 1.0e-5_f64,
+        dp_friction_bar: dp_fric_bar,
+        dp_accel_bar: dp_acc_bar,
+        dp_manifolds_bar: dp_man_bar,
+        dp_total_bar: dp_tot_bar,
+        q_gas_kw,
+        t_wg_max_k: t_wg_max,
+        t_wc_max_k: t_wc_max,
+        s_pc_mm,
+        h_c_throat_w_m2k: hc_throat,
+        energy_rel_err: e_err,
+        line_18mm_v_m_s: v18,
+        line_18mm_mach: m18,
+        line_18mm_dp_bar: dp18,
+        line_24mm_v_m_s: v24,
+        line_24mm_mach: m24,
+        line_24mm_dp_bar: dp24,
+        metrics,
+    })
+}

@@ -1,0 +1,474 @@
+namespace crucible.regen_cht_3d
+
+// Pure-Blood 3D Coupled Regenerative Cooling CHT Solver (Tet10 / Tet4)
+// Reads Phase 1 conformal MSH 4.1 sector mesh + Phase 3 1D march CSV + Phase 2 wall BC CSV,
+// solves 3D steady conduction with temperature-dependent GRCop-42 & Inconel 625 k(T)
+// across Picard outer iterations, integrates gas/coolant energy balance, and exports VTU + JSON.
+
+@derive(std.Json)
+pub struct RegenCht3DSpec {
+    pub name: str
+    pub mesh_path: str
+    pub march_csv_path: str
+    pub wall_bc_csv_path: str
+    pub gas_case: str
+    pub sector_scale: f64
+    pub outer_iters: u64
+    pub h_ambient_w_m2k: f64
+    pub t_ambient_k: f64
+}
+
+@derive(std.Json)
+pub struct RegenCht3DResult {
+    pub schema: str
+    pub name: str
+    pub verdict: str
+    pub nodes: u64
+    pub elements_3d: u64
+    pub pcg_iters: u64
+    pub q_gas_full360_kw: f64
+    pub q_coolant_full360_kw: f64
+    pub q_outer_full360_kw: f64
+    pub energy_imbalance_pct: f64
+    pub t_wg_max_k: f64
+    pub channel_region_max_k: f64
+    pub throat_region_max_k: f64
+    pub head_end_max_k: f64
+    pub t_wc_max_k: f64
+    pub metrics: Map<str, f64>
+}
+
+@derive(std.Json)
+pub struct NodalTempField {
+    pub schema: str
+    pub name: str
+    pub nodes: u64
+    pub temperatures_k: Vec<f64>
+}
+
+struct AxialProfile {
+    pub s_mm: Vec<f64>
+    pub t_bulk: Vec<f64>
+    pub h_c: Vec<f64>
+    pub s_bc: Vec<f64>
+    pub t_aw: Vec<f64>
+    pub h_g: Vec<f64>
+}
+
+fn parse_f64_or(s: str, def_v: f64) -> f64 {
+    try { std.num.parse_f64(s.trim())? } catch { _ => def_v }
+}
+
+fn interp_v(xs: [f64], ys: [f64], xq: f64) -> f64 {
+    let n = xs.len()
+    if n == 0u64 { return 0.0_f64 }
+    if xq <= xs[0] { return ys[0] }
+    if xq >= xs[n - 1u64] { return ys[n - 1u64] }
+    for i in 0..(n - 1u64) {
+        if xq >= xs[i] && xq <= xs[i + 1u64] {
+            let dx = xs[i + 1u64] - xs[i]
+            let w = if dx > 1.0e-12_f64 { (xq - xs[i]) / dx } else { 0.0_f64 }
+            return ys[i] + w * (ys[i + 1u64] - ys[i])
+        }
+    }
+    ys[n - 1u64]
+}
+
+fn parse_profiles(march_raw: str, bc_raw: str, gas_case: str) -> Result<AxialProfile, str> {
+    let m_lines = march_raw.split("\n")
+    let s_mm = Vec.new<f64>(); let tb = Vec.new<f64>(); let hc = Vec.new<f64>()
+    for i in 1..m_lines.len() {
+        let ln = m_lines[i].trim()
+        if ln.len() == 0u64 { continue }
+        let p = ln.split(",")
+        if p.len() < 6u64 { continue }
+        s_mm.push(parse_f64_or(p[0], 0.0_f64))
+        tb.push(parse_f64_or(p[1], 300.0_f64))
+        hc.push(parse_f64_or(p[5], 10000.0_f64))
+    }
+    let b_lines = bc_raw.split("\n")
+    let s_bc = Vec.new<f64>(); let taw = Vec.new<f64>(); let hg = Vec.new<f64>()
+    for i in 1..b_lines.len() {
+        let ln = b_lines[i].trim()
+        if ln.len() == 0u64 { continue }
+        let p = ln.split(",")
+        if p.len() < 7u64 { continue }
+        s_bc.push(parse_f64_or(p[0], 0.0_f64))
+        taw.push(parse_f64_or(p[2], 3500.0_f64))
+        let hgv = if gas_case == "bartz" { parse_f64_or(p[6], 10000.0_f64) } else { parse_f64_or(p[4], 8000.0_f64) }
+        hg.push(hgv)
+    }
+    if s_mm.len() < 2u64 || s_bc.len() < 2u64 { return .Err("empty march or BC CSV".clone()) }
+    .Ok(AxialProfile { s_mm, t_bulk: tb, h_c: hc, s_bc, t_aw: taw, h_g: hg })
+}
+
+fn k_grcop(t_k: f64) -> f64 {
+    let tc = if t_k < 300.0_f64 { 300.0_f64 } else if t_k > 900.0_f64 { 900.0_f64 } else { t_k }
+    320.0_f64 - (35.0_f64 / 600.0_f64) * (tc - 300.0_f64)
+}
+
+fn k_inconel(t_k: f64) -> f64 {
+    let tc = if t_k < 300.0_f64 { 300.0_f64 } else if t_k > 800.0_f64 { 800.0_f64 } else { t_k }
+    9.8_f64 + (7.7_f64 / 500.0_f64) * (tc - 300.0_f64)
+}
+
+fn find_set_idx(m: mesh.Mesh, name: str) -> Option<u64> {
+    for i in 0..m.sets.len() {
+        if m.sets[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+fn add_tri_robin(
+    m: mesh.Mesh,
+    el_idx: u64,
+    h_val: f64,
+    t_inf: f64,
+    mut amat: linalg.Csr,
+    mut rhs: Vec<f64>,
+) {
+    let el = m.elements[el_idx]
+    let nn = el.nn.to_u64()
+    let kind: u64 = if el.kind is .Tri6 { 6u64 } else { 3u64 }
+    let coords: [f64; 24] = [0.0_f64; 24]
+    for a in 0..nn {
+        let p = m.nodes[el.nodes[a]]
+        coords[a * 3u64] = p[0]
+        coords[a * 3u64 + 1u64] = p[1]
+        coords[a * 3u64 + 2u64] = p[2]
+    }
+    let gp: [[f64; 3]; 3] = [
+        [1.0_f64 / 6.0_f64, 1.0_f64 / 6.0_f64, 1.0_f64 / 6.0_f64],
+        [2.0_f64 / 3.0_f64, 1.0_f64 / 6.0_f64, 1.0_f64 / 6.0_f64],
+        [1.0_f64 / 6.0_f64, 2.0_f64 / 3.0_f64, 1.0_f64 / 6.0_f64],
+    ]
+    for q in 0..3u64 {
+        let fe = crucible.elements.face_eval(kind, nn, coords, gp[q][0], gp[q][1])
+        let w = gp[q][2] * fe.dA
+        for a in 0..nn {
+            let ga = el.nodes[a]
+            rhs[ga] += h_val * t_inf * fe.n[a] * w
+            for b in 0..nn {
+                let gb = el.nodes[b]
+                linalg.csr_add(mut amat, ga, gb, h_val * fe.n[a] * fe.n[b] * w)
+            }
+        }
+    }
+}
+
+fn integrate_tri_heat(m: mesh.Mesh, el_idx: u64, t_vec: [f64], h_val: f64, t_inf: f64) -> (f64, f64) {
+    let el = m.elements[el_idx]
+    let nn = el.nn.to_u64()
+    let kind: u64 = if el.kind is .Tri6 { 6u64 } else { 3u64 }
+    let coords: [f64; 24] = [0.0_f64; 24]
+    for a in 0..nn {
+        let p = m.nodes[el.nodes[a]]
+        coords[a * 3u64] = p[0]; coords[a * 3u64 + 1u64] = p[1]; coords[a * 3u64 + 2u64] = p[2]
+    }
+    let gp: [[f64; 3]; 3] = [
+        [1.0_f64 / 6.0_f64, 1.0_f64 / 6.0_f64, 1.0_f64 / 6.0_f64],
+        [2.0_f64 / 3.0_f64, 1.0_f64 / 6.0_f64, 1.0_f64 / 6.0_f64],
+        [1.0_f64 / 6.0_f64, 2.0_f64 / 3.0_f64, 1.0_f64 / 6.0_f64],
+    ]
+    let q_tot = 0.0_f64
+    let t_max = 0.0_f64
+    for q in 0..3u64 {
+        let fe = crucible.elements.face_eval(kind, nn, coords, gp[q][0], gp[q][1])
+        let t_gp = 0.0_f64
+        for a in 0..nn {
+            let tn = t_vec[el.nodes[a]]
+            t_gp += fe.n[a] * tn
+            if tn > t_max { t_max = tn }
+        }
+        q_tot += h_val * (t_inf - t_gp) * gp[q][2] * fe.dA
+    }
+    (q_tot, t_max)
+}
+
+pub fn solve_regen_cht_3d_mem(spec: RegenCht3DSpec, m: mesh.Mesh, prof: AxialProfile) -> (RegenCht3DResult, Vec<f64>) needs { std.tasks.Tasks } {
+    let nnode = m.nodes.len()
+    let t_cur = Vec.filled(nnode, 500.0_f64)
+
+    let s_liner = find_set_idx(m.clone(), "liner".clone()) ?? 0u64
+    let s_jacket = find_set_idx(m.clone(), "jacket".clone()) ?? 1u64
+    let s_gas_opt = find_set_idx(m.clone(), "gas_hot_wall".clone())
+    let s_cool_opt = find_set_idx(m.clone(), "coolant_wall".clone())
+    let s_amb_opt = find_set_idx(m.clone(), "outer_ambient".clone())
+
+    // Build CSR sparsity pattern once (always include diagonal entry for every node)
+    let adj = Vec.with_capacity<Vec<u64>>(nnode)
+    for k in 0..nnode {
+        let row = Vec.new<u64>()
+        row.push(k)
+        adj.push(row)
+    }
+    let solid_sets: [u64; 2] = [s_liner, s_jacket]
+    for si in 0..2u64 {
+        let set_i = solid_sets[si]
+        for ei in 0..m.sets[set_i].elems.len() {
+            let el = m.elements[m.sets[set_i].elems[ei]]
+            let nn = el.nn.to_u64()
+            for a in 0..nn {
+                for b in 0..nn { adj[el.nodes[a]].push(el.nodes[b]) }
+            }
+        }
+    }
+    let amat_base = linalg.build_csr_from_rows(nnode, nnode, mut adj)
+
+    let out_iters = if spec.outer_iters < 1u64 { 1u64 } else { spec.outer_iters }
+    let pcg_iters: u64 = 0
+
+    for _ in 0..out_iters {
+        let amat = amat_base.clone()
+        for k in 0..amat.vals.len() { amat.vals[k] = 0.0_f64 }
+        let rhs = Vec.filled(nnode, 0.0_f64)
+
+        // Assemble 3D conductivity (liner = GRCop-42, jacket = Inconel 625)
+        let bad_elems: u64 = 0
+        let total_elems: u64 = 0
+        for si in 0..2u64 {
+            let set_i = solid_sets[si]
+            let is_liner = (si == 0u64)
+            for ei in 0..m.sets[set_i].elems.len() {
+                total_elems += 1u64
+                let el = m.elements[m.sets[set_i].elems[ei]]
+                let nn = el.nn.to_u64()
+                let kind: u64 = 10u64
+                let coords: [f64; 30] = [0.0_f64; 30]
+                let t_sum = 0.0_f64
+                for a in 0..nn {
+                    let p = m.nodes[el.nodes[a]]
+                    coords[a * 3u64] = p[0]; coords[a * 3u64 + 1u64] = p[1]; coords[a * 3u64 + 2u64] = p[2]
+                    t_sum += t_cur[el.nodes[a]]
+                }
+                let t_avg = t_sum / nn.to_f64()
+                let kcond = if is_liner { k_grcop(t_avg) } else { k_inconel(t_avg) }
+                let ke: [f64; 100] = [0.0_f64; 100]
+                let (ok_e, _) = crucible.elements.solid_conductivity(kind, nn, coords, kcond, mut ke)
+                if ok_e {
+                    for a in 0..nn {
+                        for b in 0..nn {
+                            linalg.csr_add(mut amat, el.nodes[a], el.nodes[b], ke[a * nn + b])
+                        }
+                    }
+                } else {
+                    bad_elems += 1u64
+                }
+            }
+        }
+        // bad_elems tracked for solver health
+
+        // Gas-side Robin BC
+        if s_gas_opt is .Some(sg) {
+            for ei in 0..m.sets[sg].elems.len() {
+                let e_idx = m.sets[sg].elems[ei]
+                let el = m.elements[e_idx]
+                let z_c = (m.nodes[el.nodes[0]][2] + m.nodes[el.nodes[1]][2] + m.nodes[el.nodes[2]][2]) / 3.0_f64
+                let s_mm = -z_c * 1000.0_f64
+                let hg = interp_v(prof.s_bc.view_of(), prof.h_g.view_of(), s_mm)
+                let taw = interp_v(prof.s_bc.view_of(), prof.t_aw.view_of(), s_mm)
+                add_tri_robin(m.clone(), e_idx, hg, taw, mut amat, mut rhs)
+            }
+        }
+
+        // Coolant-side Robin BC
+        if s_cool_opt is .Some(sc) {
+            for ei in 0..m.sets[sc].elems.len() {
+                let e_idx = m.sets[sc].elems[ei]
+                let el = m.elements[e_idx]
+                let z_c = (m.nodes[el.nodes[0]][2] + m.nodes[el.nodes[1]][2] + m.nodes[el.nodes[2]][2]) / 3.0_f64
+                let s_mm = -z_c * 1000.0_f64
+                let hc = interp_v(prof.s_mm.view_of(), prof.h_c.view_of(), s_mm)
+                let tb = interp_v(prof.s_mm.view_of(), prof.t_bulk.view_of(), s_mm)
+                add_tri_robin(m.clone(), e_idx, hc, tb, mut amat, mut rhs)
+            }
+        }
+
+        // Optional outer ambient convection
+        if spec.h_ambient_w_m2k > 0.0_f64 {
+            if s_amb_opt is .Some(sa) {
+                for ei in 0..m.sets[sa].elems.len() {
+                    add_tri_robin(m.clone(), m.sets[sa].elems[ei], spec.h_ambient_w_m2k, spec.t_ambient_k, mut amat, mut rhs)
+                }
+            }
+        }
+
+        // Guard against orphan / zero-diagonal / non-finite rows
+        let guarded_rows: u64 = 0
+        for k in 0..nnode {
+            let r0 = amat.row_ptr[k]
+            let r1 = amat.row_ptr[k + 1u64]
+            let dval = 0.0_f64
+            let dpos: u64 = r0
+            let has_diag = false
+            for p in r0..r1 {
+                if amat.col_idx[p] == k {
+                    dval = amat.vals[p]
+                    dpos = p
+                    has_diag = true
+                }
+            }
+            if !has_diag || !dval.is_finite() || dval <= 1.0e-18_f64 {
+                guarded_rows += 1u64
+                for p in r0..r1 {
+                    if !amat.vals[p].is_finite() { amat.vals[p] = 0.0_f64 }
+                }
+                if has_diag { amat.vals[dpos] = 1.0_f64 }
+                rhs[k] = 300.0_f64
+            }
+        }
+
+        let opts_ic0 = linalg.SolveOptions { max_iter: 4000, tol: 1.0e-10_f64, precond: .Ic0 }
+        let out0 = linalg.solve_pcg_par_block(amat, rhs.view_of(), opts_ic0, 1u64)
+        if out0.converged && !out0.singular && !out0.nonfinite {
+            pcg_iters = out0.iterations
+            for k in 0..nnode { t_cur[k] = out0.x[k] }
+        } else {
+            let opts_amg = linalg.SolveOptions { max_iter: 4000, tol: 1.0e-10_f64, precond: .Amg }
+            let out_amg = linalg.solve_pcg_par_block(amat, rhs.view_of(), opts_amg, 1u64)
+            if out_amg.converged && !out_amg.singular && !out_amg.nonfinite {
+                pcg_iters = out_amg.iterations
+                for k in 0..nnode { t_cur[k] = out_amg.x[k] }
+            } else {
+                let opts_jac = linalg.SolveOptions { max_iter: 8000, tol: 1.0e-10_f64, precond: .Jacobi }
+                let out_jac = linalg.solve_pcg_par_block(amat, rhs.view_of(), opts_jac, 1u64)
+                pcg_iters = out_jac.iterations
+                if !out_jac.nonfinite {
+                    for k in 0..nnode { t_cur[k] = out_jac.x[k] }
+                }
+            }
+        }
+    }
+
+    // Integrate heat flows & extract regional peaks
+    let q_gas_sec = 0.0_f64
+    let t_wg_max = 0.0_f64
+    let chan_reg_max = 0.0_f64
+    let throat_reg_max = 0.0_f64
+    let head_end_max = 0.0_f64
+    if s_gas_opt is .Some(sg) {
+        for ei in 0..m.sets[sg].elems.len() {
+            let e_idx = m.sets[sg].elems[ei]
+            let el = m.elements[e_idx]
+            let z_c = (m.nodes[el.nodes[0]][2] + m.nodes[el.nodes[1]][2] + m.nodes[el.nodes[2]][2]) / 3.0_f64
+            let s_mm = -z_c * 1000.0_f64
+            let hg = interp_v(prof.s_bc.view_of(), prof.h_g.view_of(), s_mm)
+            let taw = interp_v(prof.s_bc.view_of(), prof.t_aw.view_of(), s_mm)
+            let (dq, tm) = integrate_tri_heat(m.clone(), e_idx, t_cur.view_of(), hg, taw)
+            q_gas_sec += dq
+            if tm > t_wg_max { t_wg_max = tm }
+            if s_mm < 10.0_f64 { if tm > head_end_max { head_end_max = tm } }
+            if s_mm >= 10.0_f64 && s_mm <= 470.0_f64 { if tm > chan_reg_max { chan_reg_max = tm } }
+            if s_mm >= 340.0_f64 && s_mm <= 390.0_f64 { if tm > throat_reg_max { throat_reg_max = tm } }
+        }
+    }
+
+    let q_cool_sec = 0.0_f64
+    let t_wc_max = 0.0_f64
+    if s_cool_opt is .Some(sc) {
+        for ei in 0..m.sets[sc].elems.len() {
+            let e_idx = m.sets[sc].elems[ei]
+            let el = m.elements[e_idx]
+            let z_c = (m.nodes[el.nodes[0]][2] + m.nodes[el.nodes[1]][2] + m.nodes[el.nodes[2]][2]) / 3.0_f64
+            let s_mm = -z_c * 1000.0_f64
+            let hc = interp_v(prof.s_mm.view_of(), prof.h_c.view_of(), s_mm)
+            let tb = interp_v(prof.s_mm.view_of(), prof.t_bulk.view_of(), s_mm)
+            let (dq, tm) = integrate_tri_heat(m.clone(), e_idx, t_cur.view_of(), hc, tb)
+            q_cool_sec += -dq
+            if tm > t_wc_max { t_wc_max = tm }
+        }
+    }
+
+    let q_out_sec = 0.0_f64
+    if spec.h_ambient_w_m2k > 0.0_f64 {
+        if s_amb_opt is .Some(sa) {
+            for ei in 0..m.sets[sa].elems.len() {
+                let (dq, _) = integrate_tri_heat(m.clone(), m.sets[sa].elems[ei], t_cur.view_of(), spec.h_ambient_w_m2k, spec.t_ambient_k)
+                q_out_sec += dq
+            }
+        }
+    }
+
+    let q_gas_full = q_gas_sec * spec.sector_scale * 0.001_f64
+    let q_cool_full = q_cool_sec * spec.sector_scale * 0.001_f64
+    let q_out_full = q_out_sec * spec.sector_scale * 0.001_f64
+    let imb_pct = if q_gas_full.abs() > 1.0_f64 {
+        ((q_gas_full + q_out_full - q_cool_full) / q_gas_full).abs() * 100.0_f64
+    } else { 0.0_f64 }
+
+    let n3d = m.sets[s_liner].elems.len() + m.sets[s_jacket].elems.len()
+    let verdict = if imb_pct < 0.5_f64 && t_wg_max.is_finite() { "pass".clone() } else { "fail".clone() }
+
+    let metrics = Map.new<str, f64>()
+    metrics.insert("${spec.name}_q_gas_kw".clone(), q_gas_full)
+    metrics.insert("${spec.name}_q_coolant_kw".clone(), q_cool_full)
+    metrics.insert("${spec.name}_energy_imbalance_pct".clone(), imb_pct)
+    metrics.insert("${spec.name}_throat_region_max_k".clone(), throat_reg_max)
+    metrics.insert("${spec.name}_head_end_max_k".clone(), head_end_max)
+    metrics.insert("${spec.name}_t_wc_max_k".clone(), t_wc_max)
+
+    let res = RegenCht3DResult {
+        schema: "crucible.regen-cht-3d.v1".clone(),
+        name: spec.name.clone(),
+        verdict,
+        nodes: nnode,
+        elements_3d: n3d,
+        pcg_iters,
+        q_gas_full360_kw: q_gas_full,
+        q_coolant_full360_kw: q_cool_full,
+        q_outer_full360_kw: q_out_full,
+        energy_imbalance_pct: imb_pct,
+        t_wg_max_k: t_wg_max,
+        channel_region_max_k: chan_reg_max,
+        throat_region_max_k: throat_reg_max,
+        head_end_max_k: head_end_max,
+        t_wc_max_k: t_wc_max,
+        metrics,
+    }
+    (res, t_cur)
+}
+
+fn write_temp_vtu(m: mesh.Mesh, t_vec: [f64]) -> str {
+    let npts = m.nodes.len()
+    let tets = Vec.new<u64>()
+    let s_liner = find_set_idx(m.clone(), "liner".clone()) ?? 0u64
+    let s_jacket = find_set_idx(m.clone(), "jacket".clone()) ?? 1u64
+    for ei in 0..m.sets[s_liner].elems.len() { tets.push(m.sets[s_liner].elems[ei]) }
+    for ei in 0..m.sets[s_jacket].elems.len() { tets.push(m.sets[s_jacket].elems[ei]) }
+    let ncells = tets.len()
+
+    let sb = "<?xml version=\"1.0\"?>\n<VTKFile type=\"UnstructuredGrid\" version=\"0.1\" byte_order=\"LittleEndian\">\n  <UnstructuredGrid>\n    <Piece NumberOfPoints=\"${npts}\" NumberOfCells=\"${ncells}\">\n      <Points>\n        <DataArray type=\"Float64\" NumberOfComponents=\"3\" format=\"ascii\">\n".clone()
+    for i in 0..npts { let p = m.nodes[i]; sb.push("${p[0]} ${p[1]} ${p[2]}\n") }
+    sb.push("        </DataArray>\n      </Points>\n      <Cells>\n        <DataArray type=\"Int32\" Name=\"connectivity\" format=\"ascii\">\n")
+    let offs = "".clone(); let typs = "".clone(); let cur: u64 = 0
+    for ti in 0..ncells {
+        let el = m.elements[tets[ti]]
+        let nn = el.nn.to_u64()
+        for k in 0..nn { if k > 0u64 { sb.push(" ") }; sb.push("${el.nodes[k]}") }
+        sb.push("\n"); cur += nn; offs.push("${cur} ")
+        typs.push(if el.kind is .Tet10 { "24 " } else { "10 " })
+    }
+    let ts = "".clone()
+    for i in 0..npts { ts.push("${t_vec[i]} ") }
+    sb.push("        </DataArray>\n        <DataArray type=\"Int32\" Name=\"offsets\" format=\"ascii\">\n${offs}\n        </DataArray>\n        <DataArray type=\"UInt8\" Name=\"types\" format=\"ascii\">\n${typs}\n        </DataArray>\n      </Cells>\n      <PointData Scalars=\"temperature_K\">\n        <DataArray type=\"Float64\" Name=\"temperature_K\" format=\"ascii\">\n${ts}\n        </DataArray>\n      </PointData>\n    </Piece>\n  </UnstructuredGrid>\n</VTKFile>\n")
+    sb
+}
+
+pub fn run_regen_cht_3d(spec: RegenCht3DSpec, vtu_opt: Option<str>, temp_json_opt: Option<str>) -> Result<RegenCht3DResult, str> needs { std.sys.Fs, std.tasks.Tasks } {
+    let mraw = try { std.sys.Fs.read_text(spec.mesh_path.clone())? } catch { _ => return .Err("cannot read ${spec.mesh_path}".clone()) }
+    let m = mesh.parse_auto(mraw)
+    if m.error is .Some(msg) { return .Err("mesh parse error: ${msg}".clone()) }
+    let m_raw = try { std.sys.Fs.read_text(spec.march_csv_path.clone())? } catch { _ => return .Err("cannot read ${spec.march_csv_path}".clone()) }
+    let b_raw = try { std.sys.Fs.read_text(spec.wall_bc_csv_path.clone())? } catch { _ => return .Err("cannot read ${spec.wall_bc_csv_path}".clone()) }
+    let prof = parse_profiles(m_raw, b_raw, spec.gas_case.clone())?
+
+    let (res, t_vec) = solve_regen_cht_3d_mem(spec.clone(), m.clone(), prof)
+    if vtu_opt is .Some(vp) {
+        let _ = try { std.sys.Fs.write(vp, std.bytes.of_str(write_temp_vtu(m, t_vec.view_of())))? } catch { _ => {} }
+    }
+    if temp_json_opt is .Some(tp) {
+        let ntf = NodalTempField { schema: "crucible.nodal-temp.v1".clone(), name: spec.name.clone(), nodes: t_vec.len(), temperatures_k: t_vec }
+        let _ = try { std.sys.Fs.write(tp, std.bytes.of_str(std.json.encode(ntf)))? } catch { _ => {} }
+    }
+    .Ok(res)
+}

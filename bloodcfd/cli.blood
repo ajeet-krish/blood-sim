@@ -20,7 +20,7 @@ fn err_envelope(move e: CliError) -> str {
 pub struct Parsed { pub verb: str, pub pos: Vec<str>, pub opts: Map<str, str>, pub flags: Map<str, bool> }
 
 fn is_value_flag(name: str) -> bool {
-    name == "approve" || name == "out" || name == "threads" || name == "memory-mb" || name == "profile" || name == "lease-file" || name == "nx" || name == "ny" || name == "nz" || name == "steps" || name == "mode" || name == "mesh" || name == "bc-csv" || name == "vtu" || name == "plot-png" || name == "plot-svg"
+    name == "approve" || name == "out" || name == "threads" || name == "memory-mb" || name == "profile" || name == "lease-file" || name == "nx" || name == "ny" || name == "nz" || name == "steps" || name == "mode" || name == "mesh" || name == "bc-csv" || name == "vtu" || name == "plot-png" || name == "plot-svg" || name == "csv"
 }
 
 fn parse_args(args: Vec<str>) -> Parsed {
@@ -94,10 +94,11 @@ fn route(ps: Parsed) -> Result<str, CliError> needs { std.sys.Fs, std.sys.Stdio,
     if v == "run" { return handle_run(ps) }
     if v == "axisym-nozzle" { return handle_axisym_nozzle(ps) }
     if v == "axisym-plume" { return handle_axisym_plume(ps) }
+    if v == "regen-1d" { return handle_regen_1d(ps) }
     if v == "vv" { return handle_vv(ps) }
     if v == "mcp" { return serve_mcp() }
     if v == "help" || v == "--help" || v == "-h" || v.len() == 0 {
-        return .Ok("{\"schema\":\"bloodcfd.help.v2\",\"product\":\"bloodcfd\",\"verbs\":[\"version\",\"capabilities\",\"doctor\",\"inspect\",\"check\",\"plan\",\"run\",\"axisym-nozzle\",\"axisym-plume\",\"vv\",\"mcp\",\"help\"]}".clone())
+        return .Ok("{\"schema\":\"bloodcfd.help.v2\",\"product\":\"bloodcfd\",\"verbs\":[\"version\",\"capabilities\",\"doctor\",\"inspect\",\"check\",\"plan\",\"run\",\"axisym-nozzle\",\"axisym-plume\",\"regen-1d\",\"vv\",\"mcp\",\"help\"]}".clone())
     }
     .Err(bad_err("usage_error".clone(), "unknown command '${v}'".clone(), .Some("argv[0]".clone()), .Some("run bloodcfd help".clone()), 2))
 }
@@ -430,6 +431,24 @@ fn handle_axisym_plume(ps: Parsed) -> Result<str, CliError> needs { std.sys.Fs }
     if get_opt(ps, "out") is .Some(op) { fs_write_text(op, j.clone())? }
     if res.verdict != "pass" {
         return .Err(bad_err("verification_failed".clone(), "axisym-plume verification failed (drift_m=${res.centerline_rms_drift_m_pct}%)".clone(), .Some("urans_drift".clone()), .None, 8))
+    }
+    .Ok(j)
+}
+
+fn handle_regen_1d(ps: Parsed) -> Result<str, CliError> needs { std.sys.Fs } {
+    if ps.pos.len() == 0u64 {
+        return .Err(bad_err("usage_error".clone(), "usage: bloodcfd regen-1d <spec.json> [--out <res.json>] [--csv <march.csv>] [--plot-png <png>] [--plot-svg <svg>]".clone(), .Some("argv[1]".clone()), .None, 2))
+    }
+    let raw = fs_read_text(ps.pos[0].clone())?
+    let sp = try { std.json.decode<bloodcfd.regen_1d.Regen1DSpec>(raw)? } catch { _ => return .Err(bad_err("schema_error".clone(), "invalid Regen1DSpec JSON".clone(), .Some("spec".clone()), .None, 2)) }
+    let res = match bloodcfd.regen_1d.run_regen_1d(sp, get_opt(ps, "csv"), get_opt(ps, "plot-png"), get_opt(ps, "plot-svg")) {
+        .Ok(r) => r,
+        .Err(e) => return .Err(bad_err("regen_1d_error".clone(), e, .Some("regen_1d".clone()), .None, 2)),
+    }
+    let j = std.json.encode(res.clone())
+    if get_opt(ps, "out") is .Some(op) { fs_write_text(op, j.clone())? }
+    if res.verdict != "pass" {
+        return .Err(bad_err("verification_failed".clone(), "regen-1d verification failed".clone(), .Some("energy_balance".clone()), .None, 8))
     }
     .Ok(j)
 }
