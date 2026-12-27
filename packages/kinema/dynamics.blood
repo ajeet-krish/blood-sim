@@ -1,0 +1,367 @@
+namespace kinema
+
+// Dense 6x6 symmetric matrix in row-major storage for Featherstone ABA articulated inertias
+pub struct Mat6 {
+    pub data: Vec<f64>
+}
+
+pub fn mat6_zero() -> Mat6 {
+    Mat6 { data: Vec.filled(36u64, 0.0_f64) }
+}
+
+pub fn mat6_get(m: Mat6, r: u64, c: u64) -> f64 {
+    m.data[r * 6u64 + c]
+}
+
+pub fn mat6_set(mut m: Mat6, r: u64, c: u64, val: f64) {
+    m.data[r * 6u64 + c] = val
+}
+
+pub fn mat6_from_inertia(inrt: SpatialInertia) -> Mat6 {
+    let m = inrt.mass
+    let c = inrt.com
+    let sc = skew(c)
+    let sc_t = mat3_transpose(sc)
+    // I_origin = I_com + m * [c]x * [c]x^T
+    let i_orig = mat3_add(inrt.i_com, mat3_scale(mat3_mul(sc, sc_t), m))
+    let m_sc = mat3_scale(sc, m)
+    let m_sc_t = mat3_scale(sc_t, m)
+    let res = mat6_zero()
+    // Top-left: i_orig
+    res.data[0] = i_orig.m00; res.data[1] = i_orig.m01; res.data[2] = i_orig.m02
+    res.data[6] = i_orig.m10; res.data[7] = i_orig.m11; res.data[8] = i_orig.m12
+    res.data[12] = i_orig.m20; res.data[13] = i_orig.m21; res.data[14] = i_orig.m22
+    // Top-right: m * [c]x
+    res.data[3] = m_sc.m00; res.data[4] = m_sc.m01; res.data[5] = m_sc.m02
+    res.data[9] = m_sc.m10; res.data[10] = m_sc.m11; res.data[11] = m_sc.m12
+    res.data[15] = m_sc.m20; res.data[16] = m_sc.m21; res.data[17] = m_sc.m22
+    // Bottom-left: m * [c]x^T
+    res.data[18] = m_sc_t.m00; res.data[19] = m_sc_t.m01; res.data[20] = m_sc_t.m02
+    res.data[24] = m_sc_t.m10; res.data[25] = m_sc_t.m11; res.data[26] = m_sc_t.m12
+    res.data[30] = m_sc_t.m20; res.data[31] = m_sc_t.m21; res.data[32] = m_sc_t.m22
+    // Bottom-right: m * I_3
+    res.data[21] = m
+    res.data[28] = m
+    res.data[35] = m
+    res
+}
+
+pub fn vec6_to_arr(v: Vec6) -> [f64; 6] {
+    [v.w.x, v.w.y, v.w.z, v.v.x, v.v.y, v.v.z]
+}
+
+pub fn arr_to_vec6(a: [f64; 6]) -> Vec6 {
+    Vec6 { w: vec3(a[0], a[1], a[2]), v: vec3(a[3], a[4], a[5]) }
+}
+
+pub fn mat6_mul_vec6(m: Mat6, v: Vec6) -> Vec6 {
+    let a = vec6_to_arr(v)
+    let out = [0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64]
+    for r in 0u64..6u64 {
+        let s = 0.0_f64
+        for c in 0u64..6u64 {
+            s += m.data[r * 6u64 + c] * a[c]
+        }
+        out[r] = s
+    }
+    arr_to_vec6(out)
+}
+
+pub fn mat6_add(a: Mat6, b: Mat6) -> Mat6 {
+    let data = Vec.with_capacity<f64>(36u64)
+    for k in 0u64..36u64 {
+        data.push(a.data[k] + b.data[k])
+    }
+    Mat6 { data }
+}
+
+// Transform articulated inertia from child frame to parent frame: X^* I_a X^-1
+// Equivalently, compute columns by applying X^* (I_a (X_motion_to_child e_k))
+pub fn xform_mat6_to_parent(x_p_c: Transform, ia_c: Mat6) -> Mat6 {
+    let out = mat6_zero()
+    for col in 0u64..6u64 {
+        let e = [0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64]
+        e[col] = 1.0_f64
+        let v_p = arr_to_vec6(e)
+        let v_c = xform_motion_to_child(x_p_c, v_p)
+        let f_c = mat6_mul_vec6(ia_c, v_c)
+        let f_p = xform_force_to_parent(x_p_c, f_c)
+        let f_arr = vec6_to_arr(f_p)
+        for row in 0u64..6u64 {
+            out.data[row * 6u64 + col] = f_arr[row]
+        }
+    }
+    out
+}
+
+// Featherstone O(n) Recursive Newton-Euler Algorithm (RNEA)
+pub fn rnea(model: RobotModel, q: Vec<f64>, qd: Vec<f64>, qdd: Vec<f64>) -> Vec<f64> {
+    let n = model.bodies.len()
+    let x_rel = Vec.with_capacity<Transform>(n)
+    let v = Vec.with_capacity<Vec6>(n)
+    let a = Vec.with_capacity<Vec6>(n)
+    let f = Vec.with_capacity<Vec6>(n)
+
+    let a_grav = Vec6 { w: vec3_zero(), v: vec3_scale(model.gravity, -1.0_f64) }
+
+    // Forward pass
+    for i in 0..n {
+        let b = model.bodies[i]
+        let x_p_i = xform_mul(b.x_tree, joint_transform(b.joint, q[i]))
+        x_rel.push(x_p_i)
+
+        let s_i = joint_motion_subspace(b.joint)
+        let v_j = vec6_scale(s_i, qd[i])
+        let v_i = if b.parent < 0 {
+            v_j
+        } else {
+            let p = b.parent.to_u64()
+            vec6_add(xform_motion_to_child(x_p_i, v[p]), v_j)
+        }
+        v.push(v_i)
+
+        let a_p = if b.parent < 0 {
+            xform_motion_to_child(x_p_i, a_grav)
+        } else {
+            let p = b.parent.to_u64()
+            xform_motion_to_child(x_p_i, a[p])
+        }
+        let a_i = vec6_add(vec6_add(a_p, vec6_scale(s_i, qdd[i])), cross_motion(v_i, v_j))
+        a.push(a_i)
+
+        let f_i = vec6_add(
+            inertia_mul_vec6(b.inertia, a_i),
+            cross_force(v_i, inertia_mul_vec6(b.inertia, v_i)),
+        )
+        f.push(f_i)
+    }
+
+    // Backward pass
+    let tau = Vec.filled(n, 0.0_f64)
+    let k = n
+    while k > 0 {
+        k -= 1
+        let b = model.bodies[k]
+        let s_k = joint_motion_subspace(b.joint)
+        tau[k] = vec6_dot(s_k, f[k]) + b.damping * qd[k]
+        if b.parent >= 0 {
+            let p = b.parent.to_u64()
+            f[p] = vec6_add(f[p], xform_force_to_parent(x_rel[k], f[k]))
+        }
+    }
+    tau
+}
+
+// Featherstone Composite Rigid Body Algorithm (CRBA): returns flattened n x n mass matrix M(q)
+pub fn crba(model: RobotModel, q: Vec<f64>) -> Vec<f64> {
+    let n = model.bodies.len()
+    let x_rel = Vec.with_capacity<Transform>(n)
+    let ic = Vec.with_capacity<Mat6>(n)
+    for i in 0..n {
+        let b = model.bodies[i]
+        x_rel.push(xform_mul(b.x_tree, joint_transform(b.joint, q[i])))
+        ic.push(mat6_from_inertia(b.inertia))
+    }
+
+    let k = n
+    while k > 0 {
+        k -= 1
+        let p_i = model.bodies[k].parent
+        if p_i >= 0 {
+            let p = p_i.to_u64()
+            ic[p] = mat6_add(ic[p], xform_mat6_to_parent(x_rel[k], ic[k]))
+        }
+    }
+
+    let mass_mat = Vec.filled(n * n, 0.0_f64)
+    for i in 0..n {
+        let s_i = joint_motion_subspace(model.bodies[i].joint)
+        let fh = mat6_mul_vec6(ic[i], s_i)
+        mass_mat[i * n + i] = vec6_dot(s_i, fh)
+        let j_cur = i
+        while model.bodies[j_cur].parent >= 0 {
+            fh = xform_force_to_parent(x_rel[j_cur], fh)
+            j_cur = model.bodies[j_cur].parent.to_u64()
+            let s_j = joint_motion_subspace(model.bodies[j_cur].joint)
+            let m_ij = vec6_dot(s_j, fh)
+            mass_mat[i * n + j_cur] = m_ij
+            mass_mat[j_cur * n + i] = m_ij
+        }
+    }
+    mass_mat
+}
+
+// Featherstone O(n) Articulated Body Algorithm (ABA) for forward dynamics qdd
+pub fn aba(model: RobotModel, q: Vec<f64>, qd: Vec<f64>, tau: Vec<f64>) -> Vec<f64> {
+    let n = model.bodies.len()
+    let x_rel = Vec.with_capacity<Transform>(n)
+    let v = Vec.with_capacity<Vec6>(n)
+    let c_bias = Vec.with_capacity<Vec6>(n)
+    let ia = Vec.with_capacity<Mat6>(n)
+    let pa = Vec.with_capacity<Vec6>(n)
+
+    // Pass 1: velocities and bias forces
+    for i in 0..n {
+        let b = model.bodies[i]
+        let x_p_i = xform_mul(b.x_tree, joint_transform(b.joint, q[i]))
+        x_rel.push(x_p_i)
+
+        let s_i = joint_motion_subspace(b.joint)
+        let v_j = vec6_scale(s_i, qd[i])
+        let v_i = if b.parent < 0 {
+            v_j
+        } else {
+            let p = b.parent.to_u64()
+            vec6_add(xform_motion_to_child(x_p_i, v[p]), v_j)
+        }
+        v.push(v_i)
+        c_bias.push(cross_motion(v_i, v_j))
+        ia.push(mat6_from_inertia(b.inertia))
+        pa.push(cross_force(v_i, inertia_mul_vec6(b.inertia, v_i)))
+    }
+
+    // Pass 2: backward articulated-body inertias and bias forces
+    let u_vec = Vec.with_capacity<Vec6>(n)
+    let d_scalar = Vec.filled(n, 0.0_f64)
+    let u_scalar = Vec.filled(n, 0.0_f64)
+    for i in 0..n {
+        u_vec.push(vec6_zero())
+    }
+
+    let k = n
+    while k > 0 {
+        k -= 1
+        let b = model.bodies[k]
+        let s_k = joint_motion_subspace(b.joint)
+        let u_k = mat6_mul_vec6(ia[k], s_k)
+        let d_k = vec6_dot(s_k, u_k)
+        let tau_eff = tau[k] - b.damping * qd[k]
+        let u_s = tau_eff - vec6_dot(s_k, pa[k])
+        u_vec[k] = u_k
+        d_scalar[k] = d_k
+        u_scalar[k] = u_s
+
+        if b.parent >= 0 {
+            let p = b.parent.to_u64()
+            if d_k.abs() > 1.0e-18_f64 {
+                let inv_d = 1.0_f64 / d_k
+                let u_arr = vec6_to_arr(u_k)
+                let ia_minus = ia[k].data.clone()
+                for r in 0u64..6u64 {
+                    for c in 0u64..6u64 {
+                        ia_minus[r * 6u64 + c] -= u_arr[r] * u_arr[c] * inv_d
+                    }
+                }
+                let ia_a = Mat6 { data: ia_minus }
+                let p_a = vec6_add(
+                    pa[k],
+                    vec6_add(mat6_mul_vec6(ia_a, c_bias[k]), vec6_scale(u_k, u_s * inv_d)),
+                )
+                ia[p] = mat6_add(ia[p], xform_mat6_to_parent(x_rel[k], ia_a))
+                pa[p] = vec6_add(pa[p], xform_force_to_parent(x_rel[k], p_a))
+            } else {
+                // Fixed joint: pass full inertia and bias directly
+                let p_a = vec6_add(pa[k], mat6_mul_vec6(ia[k], c_bias[k]))
+                ia[p] = mat6_add(ia[p], xform_mat6_to_parent(x_rel[k], ia[k]))
+                pa[p] = vec6_add(pa[p], xform_force_to_parent(x_rel[k], p_a))
+            }
+        }
+    }
+
+    // Pass 3: forward accelerations
+    let a = Vec.with_capacity<Vec6>(n)
+    let qdd = Vec.filled(n, 0.0_f64)
+    let a_grav = Vec6 { w: vec3_zero(), v: vec3_scale(model.gravity, -1.0_f64) }
+    for i in 0..n {
+        let b = model.bodies[i]
+        let s_i = joint_motion_subspace(b.joint)
+        let a_p = if b.parent < 0 {
+            xform_motion_to_child(x_rel[i], a_grav)
+        } else {
+            let p = b.parent.to_u64()
+            xform_motion_to_child(x_rel[i], a[p])
+        }
+        let a_prime = vec6_add(a_p, c_bias[i])
+        let qdd_i = if d_scalar[i].abs() > 1.0e-18_f64 {
+            (u_scalar[i] - vec6_dot(u_vec[i], a_prime)) / d_scalar[i]
+        } else {
+            0.0_f64
+        }
+        qdd[i] = qdd_i
+        a.push(vec6_add(a_prime, vec6_scale(s_i, qdd_i)))
+    }
+    qdd
+}
+
+pub fn mechanical_energy(model: RobotModel, q: Vec<f64>, qd: Vec<f64>) -> f64 {
+    let n = model.bodies.len()
+    let fk = forward_kinematics(model, q.clone())
+    let v = Vec.with_capacity<Vec6>(n)
+    let ke = 0.0_f64
+    let pe = 0.0_f64
+    for i in 0..n {
+        let b = model.bodies[i]
+        let x_p_i = xform_mul(b.x_tree, joint_transform(b.joint, q[i]))
+        let s_i = joint_motion_subspace(b.joint)
+        let v_j = vec6_scale(s_i, qd[i])
+        let v_i = if b.parent < 0 {
+            v_j
+        } else {
+            let p = b.parent.to_u64()
+            vec6_add(xform_motion_to_child(x_p_i, v[p]), v_j)
+        }
+        v.push(v_i)
+        let iv = inertia_mul_vec6(b.inertia, v_i)
+        ke += 0.5_f64 * vec6_dot(v_i, iv)
+        let com_w = xform_point(fk[i], b.inertia.com)
+        pe -= b.inertia.mass * vec3_dot(model.gravity, com_w)
+    }
+    ke + pe
+}
+
+pub struct DynState {
+    pub q: Vec<f64>
+    pub qd: Vec<f64>
+}
+
+pub fn step_rk4(model: RobotModel, q: Vec<f64>, qd: Vec<f64>, tau: Vec<f64>, dt: f64) -> DynState {
+    let n = model.bodies.len()
+    let k1_q = qd.clone()
+    let k1_v = aba(model, q.clone(), qd.clone(), tau.clone())
+
+    let q2 = Vec.with_capacity<f64>(n)
+    let v2 = Vec.with_capacity<f64>(n)
+    for i in 0..n {
+        q2.push(q[i] + 0.5_f64 * dt * k1_q[i])
+        v2.push(qd[i] + 0.5_f64 * dt * k1_v[i])
+    }
+    let k2_q = v2.clone()
+    let k2_v = aba(model, q2, v2, tau.clone())
+
+    let q3 = Vec.with_capacity<f64>(n)
+    let v3 = Vec.with_capacity<f64>(n)
+    for i in 0..n {
+        q3.push(q[i] + 0.5_f64 * dt * k2_q[i])
+        v3.push(qd[i] + 0.5_f64 * dt * k2_v[i])
+    }
+    let k3_q = v3.clone()
+    let k3_v = aba(model, q3, v3, tau.clone())
+
+    let q4 = Vec.with_capacity<f64>(n)
+    let v4 = Vec.with_capacity<f64>(n)
+    for i in 0..n {
+        q4.push(q[i] + dt * k3_q[i])
+        v4.push(qd[i] + dt * k3_v[i])
+    }
+    let k4_q = v4.clone()
+    let k4_v = aba(model, q4, v4, tau.clone())
+
+    let q_next = Vec.with_capacity<f64>(n)
+    let v_next = Vec.with_capacity<f64>(n)
+    let h6 = dt / 6.0_f64
+    for i in 0..n {
+        q_next.push(q[i] + h6 * (k1_q[i] + 2.0_f64 * k2_q[i] + 2.0_f64 * k3_q[i] + k4_q[i]))
+        v_next.push(qd[i] + h6 * (k1_v[i] + 2.0_f64 * k2_v[i] + 2.0_f64 * k3_v[i] + k4_v[i]))
+    }
+    DynState { q: q_next, qd: v_next }
+}

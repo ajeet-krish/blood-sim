@@ -1,0 +1,125 @@
+namespace kinema
+
+// 2-DOF parallel push-pull rod wrist on a Cardan universal joint (pitch around X, yaw around Y)
+@derive(Copy, Show)
+pub struct ParallelWristSpec {
+    pub anchor_p1: Vec3
+    pub anchor_p2: Vec3
+    pub gimbal_b1: Vec3
+    pub gimbal_b2: Vec3
+    pub rod_l0_1: f64
+    pub rod_l0_2: f64
+}
+
+@derive(Copy, Show)
+pub struct WristRods {
+    pub l1: f64
+    pub l2: f64
+    pub dl1: f64
+    pub dl2: f64
+}
+
+@derive(Copy, Show)
+pub struct Mat2 {
+    pub a00: f64, pub a01: f64,
+    pub a10: f64, pub a11: f64,
+}
+
+@derive(Copy, Show)
+pub struct Vec2 {
+    pub x: f64
+    pub y: f64
+}
+
+pub fn parallel_wrist_rod_lengths(spec: ParallelWristSpec, pitch: f64, yaw: f64) -> WristRods {
+    let r_w = mat3_mul(rot_x(pitch), rot_y(yaw))
+    let b1_w = mat3_mul_vec(r_w, spec.gimbal_b1)
+    let b2_w = mat3_mul_vec(r_w, spec.gimbal_b2)
+    let l1 = vec3_norm(vec3_sub(b1_w, spec.anchor_p1))
+    let l2 = vec3_norm(vec3_sub(b2_w, spec.anchor_p2))
+    WristRods {
+        l1,
+        l2,
+        dl1: l1 - spec.rod_l0_1,
+        dl2: l2 - spec.rod_l0_2,
+    }
+}
+
+// 2x2 parallel wrist Jacobian J_w = d(l1, l2) / d(pitch, yaw)
+pub fn parallel_wrist_jacobian(spec: ParallelWristSpec, pitch: f64, yaw: f64) -> Mat2 {
+    let eps = 1.0e-7_f64
+    let inv2h = 0.5_f64 / eps
+    let rp_hi = parallel_wrist_rod_lengths(spec, pitch + eps, yaw)
+    let rp_lo = parallel_wrist_rod_lengths(spec, pitch - eps, yaw)
+    let ry_hi = parallel_wrist_rod_lengths(spec, pitch, yaw + eps)
+    let ry_lo = parallel_wrist_rod_lengths(spec, pitch, yaw - eps)
+    Mat2 {
+        a00: (rp_hi.l1 - rp_lo.l1) * inv2h,
+        a01: (ry_hi.l1 - ry_lo.l1) * inv2h,
+        a10: (rp_hi.l2 - rp_lo.l2) * inv2h,
+        a11: (ry_hi.l2 - ry_lo.l2) * inv2h,
+    }
+}
+
+// Solve J_w^T * [F1, F2] = [tau_pitch, tau_yaw] for required push-pull rod forces
+pub fn wrist_rod_forces_for_torque(
+    spec: ParallelWristSpec,
+    pitch: f64,
+    yaw: f64,
+    tau_pitch: f64,
+    tau_yaw: f64,
+) -> Vec2 {
+    let jw = parallel_wrist_jacobian(spec, pitch, yaw)
+    // J_w^T = [[a00, a10], [a01, a11]]
+    let det = jw.a00 * jw.a11 - jw.a01 * jw.a10
+    if det.abs() < 1.0e-15_f64 {
+        return Vec2 { x: 0.0_f64, y: 0.0_f64 }
+    }
+    let inv_det = 1.0_f64 / det
+    Vec2 {
+        x: (jw.a11 * tau_pitch - jw.a10 * tau_yaw) * inv_det,
+        y: (-jw.a01 * tau_pitch + jw.a00 * tau_yaw) * inv_det,
+    }
+}
+
+// Linear tendon routing matrix R (n_tendon x n_joint) and wrist-coupling matrix R_w (n_tendon x 2)
+// theta_capstan = R * q_joints + R_w * q_wrist
+pub struct TendonRouting {
+    pub n_tendon: u64
+    pub n_joint: u64
+    pub r_mat: Vec<f64>
+    pub r_wrist: Vec<f64>
+}
+
+pub fn capstan_angles_from_joints(routing: TendonRouting, q_joints: Vec<f64>, q_wrist: Vec2) -> Vec<f64> {
+    let theta = Vec.filled(routing.n_tendon, 0.0_f64)
+    for t in 0..routing.n_tendon {
+        let s = routing.r_wrist[t * 2u64] * q_wrist.x + routing.r_wrist[t * 2u64 + 1u64] * q_wrist.y
+        for j in 0..routing.n_joint {
+            s += routing.r_mat[t * routing.n_joint + j] * q_joints[j]
+        }
+        theta[t] = s
+    }
+    theta
+}
+
+pub fn wrist_coupling_compensation(routing: TendonRouting, q_wrist: Vec2) -> Vec<f64> {
+    let comp = Vec.filled(routing.n_tendon, 0.0_f64)
+    for t in 0..routing.n_tendon {
+        comp[t] = -(routing.r_wrist[t * 2u64] * q_wrist.x + routing.r_wrist[t * 2u64 + 1u64] * q_wrist.y)
+    }
+    comp
+}
+
+// tau_joints = R^T * tensions
+pub fn joint_torques_from_tensions(routing: TendonRouting, tensions: Vec<f64>) -> Vec<f64> {
+    let tau = Vec.filled(routing.n_joint, 0.0_f64)
+    for j in 0..routing.n_joint {
+        let s = 0.0_f64
+        for t in 0..routing.n_tendon {
+            s += routing.r_mat[t * routing.n_joint + j] * tensions[t]
+        }
+        tau[j] = s
+    }
+    tau
+}

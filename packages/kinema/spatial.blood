@@ -1,0 +1,318 @@
+namespace kinema
+
+// 3D Euclidean vector
+@derive(Copy, Show)
+pub struct Vec3 {
+    pub x: f64
+    pub y: f64
+    pub z: f64
+}
+
+// Row-major 3x3 matrix
+@derive(Copy, Show)
+pub struct Mat3 {
+    pub m00: f64, pub m01: f64, pub m02: f64,
+    pub m10: f64, pub m11: f64, pub m12: f64,
+    pub m20: f64, pub m21: f64, pub m22: f64,
+}
+
+// SE(3) rigid transform: r maps local vectors to parent frame, p is child origin in parent frame
+@derive(Copy, Show)
+pub struct Transform {
+    pub r: Mat3
+    pub p: Vec3
+}
+
+// Plucker 6D spatial vector: w/n is angular/torque, v/f is linear/force
+@derive(Copy, Show)
+pub struct Vec6 {
+    pub w: Vec3
+    pub v: Vec3
+}
+
+// Spatial rigid-body inertia about body origin, parameterized by mass, CoM in body frame, and I_com
+@derive(Copy, Show)
+pub struct SpatialInertia {
+    pub mass: f64
+    pub com: Vec3
+    pub i_com: Mat3
+}
+
+pub fn vec3(x: f64, y: f64, z: f64) -> Vec3 {
+    Vec3 { x, y, z }
+}
+
+pub fn vec3_zero() -> Vec3 {
+    Vec3 { x: 0.0_f64, y: 0.0_f64, z: 0.0_f64 }
+}
+
+pub fn vec3_add(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3 { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z }
+}
+
+pub fn vec3_sub(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3 { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z }
+}
+
+pub fn vec3_scale(a: Vec3, s: f64) -> Vec3 {
+    Vec3 { x: a.x * s, y: a.y * s, z: a.z * s }
+}
+
+pub fn vec3_dot(a: Vec3, b: Vec3) -> f64 {
+    a.x * b.x + a.y * b.y + a.z * b.z
+}
+
+pub fn vec3_cross(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3 {
+        x: a.y * b.z - a.z * b.y,
+        y: a.z * b.x - a.x * b.z,
+        z: a.x * b.y - a.y * b.x,
+    }
+}
+
+pub fn vec3_norm(a: Vec3) -> f64 {
+    vec3_dot(a, a).sqrt()
+}
+
+pub fn mat3_zero() -> Mat3 {
+    Mat3 {
+        m00: 0.0_f64, m01: 0.0_f64, m02: 0.0_f64,
+        m10: 0.0_f64, m11: 0.0_f64, m12: 0.0_f64,
+        m20: 0.0_f64, m21: 0.0_f64, m22: 0.0_f64,
+    }
+}
+
+pub fn mat3_identity() -> Mat3 {
+    Mat3 {
+        m00: 1.0_f64, m01: 0.0_f64, m02: 0.0_f64,
+        m10: 0.0_f64, m11: 1.0_f64, m12: 0.0_f64,
+        m20: 0.0_f64, m21: 0.0_f64, m22: 1.0_f64,
+    }
+}
+
+pub fn mat3_add(a: Mat3, b: Mat3) -> Mat3 {
+    Mat3 {
+        m00: a.m00 + b.m00, m01: a.m01 + b.m01, m02: a.m02 + b.m02,
+        m10: a.m10 + b.m10, m11: a.m11 + b.m11, m12: a.m12 + b.m12,
+        m20: a.m20 + b.m20, m21: a.m21 + b.m21, m22: a.m22 + b.m22,
+    }
+}
+
+pub fn mat3_sub(a: Mat3, b: Mat3) -> Mat3 {
+    Mat3 {
+        m00: a.m00 - b.m00, m01: a.m01 - b.m01, m02: a.m02 - b.m02,
+        m10: a.m10 - b.m10, m11: a.m11 - b.m11, m12: a.m12 - b.m12,
+        m20: a.m20 - b.m20, m21: a.m21 - b.m21, m22: a.m22 - b.m22,
+    }
+}
+
+pub fn mat3_scale(a: Mat3, s: f64) -> Mat3 {
+    Mat3 {
+        m00: a.m00 * s, m01: a.m01 * s, m02: a.m02 * s,
+        m10: a.m10 * s, m11: a.m11 * s, m12: a.m12 * s,
+        m20: a.m20 * s, m21: a.m21 * s, m22: a.m22 * s,
+    }
+}
+
+pub fn mat3_transpose(a: Mat3) -> Mat3 {
+    Mat3 {
+        m00: a.m00, m01: a.m10, m02: a.m20,
+        m10: a.m01, m11: a.m11, m12: a.m21,
+        m20: a.m02, m21: a.m12, m22: a.m22,
+    }
+}
+
+pub fn mat3_mul(a: Mat3, b: Mat3) -> Mat3 {
+    Mat3 {
+        m00: a.m00 * b.m00 + a.m01 * b.m10 + a.m02 * b.m20,
+        m01: a.m00 * b.m01 + a.m01 * b.m11 + a.m02 * b.m21,
+        m02: a.m00 * b.m02 + a.m01 * b.m12 + a.m02 * b.m22,
+        m10: a.m10 * b.m00 + a.m11 * b.m10 + a.m12 * b.m20,
+        m11: a.m10 * b.m01 + a.m11 * b.m11 + a.m12 * b.m21,
+        m12: a.m10 * b.m02 + a.m11 * b.m12 + a.m12 * b.m22,
+        m20: a.m20 * b.m00 + a.m21 * b.m10 + a.m22 * b.m20,
+        m21: a.m20 * b.m01 + a.m21 * b.m11 + a.m22 * b.m21,
+        m22: a.m20 * b.m02 + a.m21 * b.m12 + a.m22 * b.m22,
+    }
+}
+
+pub fn mat3_mul_vec(a: Mat3, v: Vec3) -> Vec3 {
+    Vec3 {
+        x: a.m00 * v.x + a.m01 * v.y + a.m02 * v.z,
+        y: a.m10 * v.x + a.m11 * v.y + a.m12 * v.z,
+        z: a.m20 * v.x + a.m21 * v.y + a.m22 * v.z,
+    }
+}
+
+pub fn skew(v: Vec3) -> Mat3 {
+    Mat3 {
+        m00: 0.0_f64, m01: -v.z,    m02: v.y,
+        m10: v.z,     m11: 0.0_f64, m12: -v.x,
+        m20: -v.y,    m21: v.x,     m22: 0.0_f64,
+    }
+}
+
+pub fn rot_x(rad: f64) -> Mat3 {
+    let c = std.f64.cos(rad)
+    let s = std.f64.sin(rad)
+    Mat3 {
+        m00: 1.0_f64, m01: 0.0_f64, m02: 0.0_f64,
+        m10: 0.0_f64, m11: c,       m12: -s,
+        m20: 0.0_f64, m21: s,       m22: c,
+    }
+}
+
+pub fn rot_y(rad: f64) -> Mat3 {
+    let c = std.f64.cos(rad)
+    let s = std.f64.sin(rad)
+    Mat3 {
+        m00: c,       m01: 0.0_f64, m02: s,
+        m10: 0.0_f64, m11: 1.0_f64, m12: 0.0_f64,
+        m20: -s,      m21: 0.0_f64, m22: c,
+    }
+}
+
+pub fn rot_z(rad: f64) -> Mat3 {
+    let c = std.f64.cos(rad)
+    let s = std.f64.sin(rad)
+    Mat3 {
+        m00: c,       m01: -s,      m02: 0.0_f64,
+        m10: s,       m11: c,       m12: 0.0_f64,
+        m20: 0.0_f64, m21: 0.0_f64, m22: 1.0_f64,
+    }
+}
+
+pub fn rot_axis_angle(axis: Vec3, rad: f64) -> Mat3 {
+    let n = vec3_norm(axis)
+    if n < 1.0e-15_f64 {
+        return mat3_identity()
+    }
+    let u = vec3_scale(axis, 1.0_f64 / n)
+    let k = skew(u)
+    let k2 = mat3_mul(k, k)
+    let s = std.f64.sin(rad)
+    let c = std.f64.cos(rad)
+    mat3_add(mat3_identity(), mat3_add(mat3_scale(k, s), mat3_scale(k2, 1.0_f64 - c)))
+}
+
+pub fn xform_identity() -> Transform {
+    Transform { r: mat3_identity(), p: vec3_zero() }
+}
+
+pub fn xform_mul(a: Transform, b: Transform) -> Transform {
+    Transform {
+        r: mat3_mul(a.r, b.r),
+        p: vec3_add(a.p, mat3_mul_vec(a.r, b.p)),
+    }
+}
+
+pub fn xform_inv(a: Transform) -> Transform {
+    let rt = mat3_transpose(a.r)
+    let p_inv = vec3_scale(mat3_mul_vec(rt, a.p), -1.0_f64)
+    Transform { r: rt, p: p_inv }
+}
+
+pub fn xform_point(a: Transform, pt: Vec3) -> Vec3 {
+    vec3_add(a.p, mat3_mul_vec(a.r, pt))
+}
+
+pub fn vec6_zero() -> Vec6 {
+    Vec6 { w: vec3_zero(), v: vec3_zero() }
+}
+
+pub fn vec6_add(a: Vec6, b: Vec6) -> Vec6 {
+    Vec6 { w: vec3_add(a.w, b.w), v: vec3_add(a.v, b.v) }
+}
+
+pub fn vec6_sub(a: Vec6, b: Vec6) -> Vec6 {
+    Vec6 { w: vec3_sub(a.w, b.w), v: vec3_sub(a.v, b.v) }
+}
+
+pub fn vec6_scale(a: Vec6, s: f64) -> Vec6 {
+    Vec6 { w: vec3_scale(a.w, s), v: vec3_scale(a.v, s) }
+}
+
+pub fn vec6_dot(a: Vec6, b: Vec6) -> f64 {
+    vec3_dot(a.w, b.w) + vec3_dot(a.v, b.v)
+}
+
+// Plucker motion transform: given child-to-parent Transform(r, p),
+// maps a spatial motion vector from parent frame to child frame.
+pub fn xform_motion_to_child(x_p_c: Transform, v_p: Vec6) -> Vec6 {
+    let rt = mat3_transpose(x_p_c.r)
+    let w_c = mat3_mul_vec(rt, v_p.w)
+    let v_lin = vec3_sub(v_p.v, vec3_cross(x_p_c.p, v_p.w))
+    let v_c = mat3_mul_vec(rt, v_lin)
+    Vec6 { w: w_c, v: v_c }
+}
+
+// Plucker motion transform from child frame to parent frame.
+pub fn xform_motion_to_parent(x_p_c: Transform, v_c: Vec6) -> Vec6 {
+    let w_p = mat3_mul_vec(x_p_c.r, v_c.w)
+    let v_p = vec3_add(mat3_mul_vec(x_p_c.r, v_c.v), vec3_cross(x_p_c.p, w_p))
+    Vec6 { w: w_p, v: v_p }
+}
+
+// Dual Plucker force transform from child frame to parent frame: f_p^T v_p == f_c^T v_c.
+pub fn xform_force_to_parent(x_p_c: Transform, f_c: Vec6) -> Vec6 {
+    let f_p = mat3_mul_vec(x_p_c.r, f_c.v)
+    let n_p = vec3_add(mat3_mul_vec(x_p_c.r, f_c.w), vec3_cross(x_p_c.p, f_p))
+    Vec6 { w: n_p, v: f_p }
+}
+
+// Dual Plucker force transform from parent frame to child frame.
+pub fn xform_force_to_child(x_p_c: Transform, f_p: Vec6) -> Vec6 {
+    let rt = mat3_transpose(x_p_c.r)
+    let f_c = mat3_mul_vec(rt, f_p.v)
+    let n_lin = vec3_sub(f_p.w, vec3_cross(x_p_c.p, f_p.v))
+    let n_c = mat3_mul_vec(rt, n_lin)
+    Vec6 { w: n_c, v: f_c }
+}
+
+// Spatial motion cross product: v x u
+pub fn cross_motion(v: Vec6, u: Vec6) -> Vec6 {
+    Vec6 {
+        w: vec3_cross(v.w, u.w),
+        v: vec3_add(vec3_cross(v.w, u.v), vec3_cross(v.v, u.w)),
+    }
+}
+
+// Spatial force cross product: v x* f
+pub fn cross_force(v: Vec6, f: Vec6) -> Vec6 {
+    Vec6 {
+        w: vec3_add(vec3_cross(v.w, f.w), vec3_cross(v.v, f.v)),
+        v: vec3_cross(v.w, f.v),
+    }
+}
+
+// Multiply 6x6 spatial inertia I by spatial motion vector v = [w, v_lin]
+pub fn inertia_mul_vec6(inrt: SpatialInertia, vel: Vec6) -> Vec6 {
+    let m = inrt.mass
+    let c = inrt.com
+    // f = m * (v_lin + w x c)
+    let f = vec3_scale(vec3_add(vel.v, vec3_cross(vel.w, c)), m)
+    // n = I_com * w + c x f
+    let n = vec3_add(mat3_mul_vec(inrt.i_com, vel.w), vec3_cross(c, f))
+    Vec6 { w: n, v: f }
+}
+
+pub fn inertia_from_box(mass: f64, lx: f64, ly: f64, lz: f64, com: Vec3) -> SpatialInertia {
+    let k = mass / 12.0_f64
+    let i_com = Mat3 {
+        m00: k * (ly * ly + lz * lz), m01: 0.0_f64, m02: 0.0_f64,
+        m10: 0.0_f64, m11: k * (lx * lx + lz * lz), m12: 0.0_f64,
+        m20: 0.0_f64, m21: 0.0_f64, m22: k * (lx * lx + ly * ly),
+    }
+    SpatialInertia { mass, com, i_com }
+}
+
+pub fn inertia_from_cylinder_z(mass: f64, radius: f64, length: f64, com: Vec3) -> SpatialInertia {
+    let i_xy = (mass / 12.0_f64) * (3.0_f64 * radius * radius + length * length)
+    let i_z = 0.5_f64 * mass * radius * radius
+    let i_com = Mat3 {
+        m00: i_xy,    m01: 0.0_f64, m02: 0.0_f64,
+        m10: 0.0_f64, m11: i_xy,    m12: 0.0_f64,
+        m20: 0.0_f64, m21: 0.0_f64, m22: i_z,
+    }
+    SpatialInertia { mass, com, i_com }
+}

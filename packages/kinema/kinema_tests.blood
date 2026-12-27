@@ -1,0 +1,235 @@
+namespace kinema
+
+fn make_pendulum(mass: f64, len: f64, g: f64) -> RobotModel {
+    let bodies = Vec.with_capacity<BodySpec>(1u64)
+    let inrt = SpatialInertia {
+        mass,
+        com: vec3(0.0_f64, 0.0_f64, -len),
+        i_com: mat3_zero(),
+    }
+    bodies.push(BodySpec {
+        name: "link1",
+        parent: -1,
+        joint: JointKind.RevoluteX,
+        x_tree: xform_identity(),
+        inertia: inrt,
+        q_min: -3.14159265_f64,
+        q_max: 3.14159265_f64,
+        damping: 0.0_f64,
+    })
+    RobotModel { name: "pendulum", bodies, gravity: vec3(0.0_f64, 0.0_f64, -g) }
+}
+
+fn make_double_pendulum() -> RobotModel {
+    let bodies = Vec.with_capacity<BodySpec>(2u64)
+    bodies.push(BodySpec {
+        name: "link1",
+        parent: -1,
+        joint: JointKind.RevoluteX,
+        x_tree: xform_identity(),
+        inertia: inertia_from_box(1.5_f64, 0.04_f64, 0.04_f64, 0.4_f64, vec3(0.0_f64, 0.0_f64, -0.2_f64)),
+        q_min: -3.14_f64,
+        q_max: 3.14_f64,
+        damping: 0.0_f64,
+    })
+    bodies.push(BodySpec {
+        name: "link2",
+        parent: 0,
+        joint: JointKind.RevoluteX,
+        x_tree: Transform { r: mat3_identity(), p: vec3(0.0_f64, 0.0_f64, -0.4_f64) },
+        inertia: inertia_from_box(0.8_f64, 0.03_f64, 0.03_f64, 0.3_f64, vec3(0.0_f64, 0.0_f64, -0.15_f64)),
+        q_min: -3.14_f64,
+        q_max: 3.14_f64,
+        damping: 0.0_f64,
+    })
+    RobotModel { name: "double_pendulum", bodies, gravity: vec3(0.0_f64, 0.0_f64, -9.81_f64) }
+}
+
+fn make_spatial_3dof() -> RobotModel {
+    let bodies = Vec.with_capacity<BodySpec>(3u64)
+    bodies.push(BodySpec {
+        name: "shoulder_yaw",
+        parent: -1,
+        joint: JointKind.RevoluteZ,
+        x_tree: xform_identity(),
+        inertia: inertia_from_box(1.0_f64, 0.05_f64, 0.05_f64, 0.1_f64, vec3_zero()),
+        q_min: -3.0_f64,
+        q_max: 3.0_f64,
+        damping: 0.0_f64,
+    })
+    bodies.push(BodySpec {
+        name: "shoulder_pitch",
+        parent: 0,
+        joint: JointKind.RevoluteY,
+        x_tree: Transform { r: mat3_identity(), p: vec3(0.0_f64, 0.0_f64, 0.1_f64) },
+        inertia: inertia_from_box(0.8_f64, 0.25_f64, 0.04_f64, 0.04_f64, vec3(0.125_f64, 0.0_f64, 0.0_f64)),
+        q_min: -2.0_f64,
+        q_max: 2.0_f64,
+        damping: 0.0_f64,
+    })
+    bodies.push(BodySpec {
+        name: "elbow_pitch",
+        parent: 1,
+        joint: JointKind.RevoluteY,
+        x_tree: Transform { r: mat3_identity(), p: vec3(0.25_f64, 0.0_f64, 0.0_f64) },
+        inertia: inertia_from_box(0.5_f64, 0.20_f64, 0.03_f64, 0.03_f64, vec3(0.10_f64, 0.0_f64, 0.0_f64)),
+        q_min: -2.5_f64,
+        q_max: 2.5_f64,
+        damping: 0.0_f64,
+    })
+    RobotModel { name: "arm_3dof", bodies, gravity: vec3(0.0_f64, 0.0_f64, -9.81_f64) }
+}
+
+test "test_spatial_duality_and_se3" {
+    let x = Transform { r: mat3_mul(rot_z(0.4_f64), rot_x(-0.3_f64)), p: vec3(0.12_f64, -0.05_f64, 0.22_f64) }
+    let x_inv = xform_inv(x)
+    let id = xform_mul(x, x_inv)
+    assert vec3_norm(id.p) < 1.0e-12_f64
+    assert (id.r.m00 - 1.0_f64).abs() < 1.0e-12_f64
+    assert (id.r.m11 - 1.0_f64).abs() < 1.0e-12_f64
+    assert (id.r.m22 - 1.0_f64).abs() < 1.0e-12_f64
+
+    let v_c = Vec6 { w: vec3(0.7_f64, -1.2_f64, 0.3_f64), v: vec3(0.4_f64, 0.8_f64, -0.5_f64) }
+    let f_c = Vec6 { w: vec3(-0.9_f64, 0.2_f64, 1.1_f64), v: vec3(2.3_f64, -1.4_f64, 0.6_f64) }
+    let v_p = xform_motion_to_parent(x, v_c)
+    let f_p = xform_force_to_parent(x, f_c)
+    let p_c = vec6_dot(f_c, v_c)
+    let p_p = vec6_dot(f_p, v_p)
+    assert (p_c - p_p).abs() < 1.0e-12_f64
+    let v_c_rt = xform_motion_to_child(x, v_p)
+    assert vec3_norm(vec3_sub(v_c_rt.w, v_c.w)) < 1.0e-12_f64
+    assert vec3_norm(vec3_sub(v_c_rt.v, v_c.v)) < 1.0e-12_f64
+}
+
+test "test_pendulum_rnea_aba_energy" {
+    let m = 2.0_f64
+    let l = 0.5_f64
+    let g = 9.81_f64
+    let model = make_pendulum(m, l, g)
+    let theta = 0.6_f64
+
+    let q = Vec.filled(1u64, theta)
+    let qd = Vec.filled(1u64, 0.0_f64)
+    let qdd_zero = Vec.filled(1u64, 0.0_f64)
+    let tau_grav = rnea(model, q.clone(), qd.clone(), qdd_zero)
+    let expected_tau = m * g * l * std.f64.sin(theta)
+    assert (tau_grav[0] - expected_tau).abs() < 1.0e-12_f64
+
+    let tau_zero = Vec.filled(1u64, 0.0_f64)
+    let qdd_free = aba(model, q.clone(), qd.clone(), tau_zero.clone())
+    let expected_qdd = -(g / l) * std.f64.sin(theta)
+    assert (qdd_free[0] - expected_qdd).abs() < 1.0e-12_f64
+
+    // Conserve mechanical energy over 500 RK4 steps (dt = 0.002 s -> 1.0 s)
+    let e0 = mechanical_energy(model, q.clone(), qd.clone())
+    let cur_q = q
+    let cur_qd = qd
+    for step in 0..500 {
+        let st = step_rk4(model, cur_q, cur_qd, tau_zero.clone(), 0.002_f64)
+        cur_q = st.q
+        cur_qd = st.qd
+    }
+    let e1 = mechanical_energy(model, cur_q, cur_qd)
+    assert ((e1 - e0) / (e0.abs() + 1.0_f64)).abs() < 1.0e-6_f64
+}
+
+test "test_double_pendulum_rnea_crba_aba_parity" {
+    let model = make_double_pendulum()
+    let q = Vec.with_capacity<f64>(2u64)
+    q.push(0.45_f64); q.push(-0.75_f64)
+    let qd = Vec.with_capacity<f64>(2u64)
+    qd.push(1.2_f64); qd.push(-0.9_f64)
+    let tau = Vec.with_capacity<f64>(2u64)
+    tau.push(1.8_f64); tau.push(-0.6_f64)
+
+    let qdd = aba(model, q.clone(), qd.clone(), tau.clone())
+    let tau_check = rnea(model, q.clone(), qd.clone(), qdd.clone())
+    assert (tau_check[0] - tau[0]).abs() < 1.0e-9_f64
+    assert (tau_check[1] - tau[1]).abs() < 1.0e-9_f64
+
+    // CRBA mass matrix symmetry and M(q)*qdd + C(q,qd) == tau
+    let mass_mat = crba(model, q.clone())
+    assert (mass_mat[1] - mass_mat[2]).abs() < 1.0e-12_f64
+    let qdd_zero = Vec.filled(2u64, 0.0_f64)
+    let bias = rnea(model, q.clone(), qd.clone(), qdd_zero)
+    let tau_crba_0 = mass_mat[0] * qdd[0] + mass_mat[1] * qdd[1] + bias[0]
+    let tau_crba_1 = mass_mat[2] * qdd[0] + mass_mat[3] * qdd[1] + bias[1]
+    assert (tau_crba_0 - tau[0]).abs() < 1.0e-9_f64
+    assert (tau_crba_1 - tau[1]).abs() < 1.0e-9_f64
+
+    // Energy conservation under zero torque
+    let tau_zero = Vec.filled(2u64, 0.0_f64)
+    let e0 = mechanical_energy(model, q.clone(), qd.clone())
+    let cur_q = q
+    let cur_qd = qd
+    for step in 0..500 {
+        let st = step_rk4(model, cur_q, cur_qd, tau_zero.clone(), 0.002_f64)
+        cur_q = st.q
+        cur_qd = st.qd
+    }
+    let e1 = mechanical_energy(model, cur_q, cur_qd)
+    assert ((e1 - e0) / (e0.abs() + 1.0_f64)).abs() < 1.0e-5_f64
+}
+
+test "test_3dof_jacobian_and_ik" {
+    let model = make_spatial_3dof()
+    let q = Vec.with_capacity<f64>(3u64)
+    q.push(0.4_f64); q.push(0.3_f64); q.push(-0.5_f64)
+    let tip = vec3(0.20_f64, 0.0_f64, 0.0_f64)
+    let jac = body_position_jacobian(model, q.clone(), 2u64, tip)
+
+    let eps = 1.0e-6_f64
+    for i in 0u64..3u64 {
+        let q_hi = q.clone()
+        let q_lo = q.clone()
+        q_hi[i] += eps
+        q_lo[i] -= eps
+        let p_hi = body_point_pos(forward_kinematics(model, q_hi), 2u64, tip)
+        let p_lo = body_point_pos(forward_kinematics(model, q_lo), 2u64, tip)
+        let fd = vec3_scale(vec3_sub(p_hi, p_lo), 0.5_f64 / eps)
+        assert vec3_norm(vec3_sub(jac[i], fd)) < 1.0e-6_f64
+    }
+
+    let target = vec3(0.22_f64, 0.14_f64, 0.18_f64)
+    let q_init = Vec.filled(3u64, 0.1_f64)
+    let q_sol = solve_ik_dls(model, q_init, 2u64, tip, target, 80u64, 1.0e-5_f64, 0.02_f64)
+    let p_sol = body_point_pos(forward_kinematics(model, q_sol), 2u64, tip)
+    assert vec3_norm(vec3_sub(p_sol, target)) < 1.0e-4_f64
+}
+
+test "test_parallel_wrist_and_tendon_decoupling" {
+    let spec = ParallelWristSpec {
+        anchor_p1: vec3(0.025_f64, 0.020_f64, -0.120_f64),
+        anchor_p2: vec3(-0.025_f64, 0.020_f64, -0.120_f64),
+        gimbal_b1: vec3(0.025_f64, 0.022_f64, 0.015_f64),
+        gimbal_b2: vec3(-0.025_f64, 0.022_f64, 0.015_f64),
+        rod_l0_1: 0.135015_f64,
+        rod_l0_2: 0.135015_f64,
+    }
+    let pitch = 0.25_f64
+    let yaw = -0.15_f64
+    let tau_p = 2.5_f64
+    let tau_y = -1.2_f64
+    let forces = wrist_rod_forces_for_torque(spec, pitch, yaw, tau_p, tau_y)
+    let jw = parallel_wrist_jacobian(spec, pitch, yaw)
+    // Virtual work parity: J_w^T * F == [tau_p, tau_y]
+    let check_p = jw.a00 * forces.x + jw.a10 * forces.y
+    let check_y = jw.a01 * forces.x + jw.a11 * forces.y
+    assert (check_p - tau_p).abs() < 1.0e-10_f64
+    assert (check_y - tau_y).abs() < 1.0e-10_f64
+
+    // Tendon routing & wrist decoupling check
+    let r_mat = Vec.filled(4u64, 0.0_f64)
+    r_mat[0] = 1.0_f64; r_mat[3] = 1.0_f64
+    let r_wrist = Vec.filled(4u64, 0.0_f64)
+    r_wrist[0] = 0.08_f64; r_wrist[1] = -0.05_f64
+    r_wrist[2] = 0.08_f64; r_wrist[3] = 0.05_f64
+    let routing = TendonRouting { n_tendon: 2u64, n_joint: 2u64, r_mat, r_wrist }
+
+    let q_j = Vec.filled(2u64, 0.5_f64)
+    let qw = Vec2 { x: pitch, y: yaw }
+    let theta_raw = capstan_angles_from_joints(routing, q_j.clone(), qw)
+    let comp = wrist_coupling_compensation(routing, qw)
+    assert ((theta_raw[0] + comp[0]) - 0.5_f64).abs() < 1.0e-12_f64
+    assert ((theta_raw[1] + comp[1]) - 0.5_f64).abs() < 1.0e-12_f64
+}

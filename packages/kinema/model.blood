@@ -1,0 +1,184 @@
+namespace kinema
+
+@derive(Copy, Show, Eq)
+pub enum JointKind {
+    RevoluteX,
+    RevoluteY,
+    RevoluteZ,
+    PrismaticX,
+    PrismaticY,
+    PrismaticZ,
+    Fixed,
+}
+
+pub struct BodySpec {
+    pub name: str
+    pub parent: i64
+    pub joint: JointKind
+    pub x_tree: Transform
+    pub inertia: SpatialInertia
+    pub q_min: f64
+    pub q_max: f64
+    pub damping: f64
+}
+
+pub struct RobotModel {
+    pub name: str
+    pub bodies: Vec<BodySpec>
+    pub gravity: Vec3
+}
+
+pub fn joint_transform(kind: JointKind, q: f64) -> Transform {
+    match kind {
+        JointKind.RevoluteX => Transform { r: rot_x(q), p: vec3_zero() },
+        JointKind.RevoluteY => Transform { r: rot_y(q), p: vec3_zero() },
+        JointKind.RevoluteZ => Transform { r: rot_z(q), p: vec3_zero() },
+        JointKind.PrismaticX => Transform { r: mat3_identity(), p: vec3(q, 0.0_f64, 0.0_f64) },
+        JointKind.PrismaticY => Transform { r: mat3_identity(), p: vec3(0.0_f64, q, 0.0_f64) },
+        JointKind.PrismaticZ => Transform { r: mat3_identity(), p: vec3(0.0_f64, 0.0_f64, q) },
+        JointKind.Fixed => xform_identity(),
+    }
+}
+
+pub fn joint_motion_subspace(kind: JointKind) -> Vec6 {
+    match kind {
+        JointKind.RevoluteX => Vec6 { w: vec3(1.0_f64, 0.0_f64, 0.0_f64), v: vec3_zero() },
+        JointKind.RevoluteY => Vec6 { w: vec3(0.0_f64, 1.0_f64, 0.0_f64), v: vec3_zero() },
+        JointKind.RevoluteZ => Vec6 { w: vec3(0.0_f64, 0.0_f64, 1.0_f64), v: vec3_zero() },
+        JointKind.PrismaticX => Vec6 { w: vec3_zero(), v: vec3(1.0_f64, 0.0_f64, 0.0_f64) },
+        JointKind.PrismaticY => Vec6 { w: vec3_zero(), v: vec3(0.0_f64, 1.0_f64, 0.0_f64) },
+        JointKind.PrismaticZ => Vec6 { w: vec3_zero(), v: vec3(0.0_f64, 0.0_f64, 1.0_f64) },
+        JointKind.Fixed => vec6_zero(),
+    }
+}
+
+pub fn forward_kinematics(model: RobotModel, q: Vec<f64>) -> Vec<Transform> {
+    let n = model.bodies.len()
+    let fk = Vec.with_capacity<Transform>(n)
+    for i in 0..n {
+        let b = model.bodies[i]
+        let x_j = joint_transform(b.joint, q[i])
+        let x_p_i = xform_mul(b.x_tree, x_j)
+        if b.parent < 0 {
+            fk.push(x_p_i)
+        } else {
+            let p_idx = b.parent.to_u64()
+            fk.push(xform_mul(fk[p_idx], x_p_i))
+        }
+    }
+    fk
+}
+
+pub fn body_point_pos(fk: Vec<Transform>, body_idx: u64, local_pt: Vec3) -> Vec3 {
+    xform_point(fk[body_idx], local_pt)
+}
+
+// 3 x n linear velocity Jacobian in world frame for a point on body_idx
+pub fn body_position_jacobian(model: RobotModel, q: Vec<f64>, body_idx: u64, local_pt: Vec3) -> Vec<Vec3> {
+    let n = model.bodies.len()
+    let fk = forward_kinematics(model, q)
+    let p_target = body_point_pos(fk, body_idx, local_pt)
+
+    let is_ancestor = Vec.filled(n, false)
+    let cur: i64 = body_idx.to_i64()
+    while cur >= 0 {
+        let c_u = cur.to_u64()
+        is_ancestor[c_u] = true
+        cur = model.bodies[c_u].parent
+    }
+
+    let cols = Vec.with_capacity<Vec3>(n)
+    for i in 0..n {
+        if !is_ancestor[i] {
+            cols.push(vec3_zero())
+        } else {
+            let b = model.bodies[i]
+            let s_local = joint_motion_subspace(b.joint)
+            let x_w_i = fk[i]
+            match b.joint {
+                JointKind.Fixed => { cols.push(vec3_zero()) },
+                JointKind.PrismaticX | JointKind.PrismaticY | JointKind.PrismaticZ => {
+                    cols.push(mat3_mul_vec(x_w_i.r, s_local.v))
+                },
+                JointKind.RevoluteX | JointKind.RevoluteY | JointKind.RevoluteZ => {
+                    let axis_w = mat3_mul_vec(x_w_i.r, s_local.w)
+                    let r_vec = vec3_sub(p_target, x_w_i.p)
+                    cols.push(vec3_cross(axis_w, r_vec))
+                },
+            }
+        }
+    }
+    cols
+}
+
+// Damped least-squares inverse kinematics: dq = J^T (J J^T + lambda^2 I)^-1 e
+pub fn solve_ik_dls(
+    model: RobotModel,
+    q_init: Vec<f64>,
+    body_idx: u64,
+    local_pt: Vec3,
+    target_world: Vec3,
+    max_iter: u64,
+    tol: f64,
+    lambda: f64,
+) -> Vec<f64> {
+    let n = model.bodies.len()
+    let q = q_init.clone()
+    let lam2 = lambda * lambda
+    for iter in 0..max_iter {
+        let fk = forward_kinematics(model, q.clone())
+        let pos = body_point_pos(fk, body_idx, local_pt)
+        let err = vec3_sub(target_world, pos)
+        if vec3_norm(err) < tol {
+            return q
+        }
+        let jac = body_position_jacobian(model, q.clone(), body_idx, local_pt)
+        // Build 3x3 A = J J^T + lam^2 I
+        let a00 = lam2
+        let a01 = 0.0_f64
+        let a02 = 0.0_f64
+        let a11 = lam2
+        let a12 = 0.0_f64
+        let a22 = lam2
+        for i in 0..n {
+            let c = jac[i]
+            a00 += c.x * c.x
+            a01 += c.x * c.y
+            a02 += c.x * c.z
+            a11 += c.y * c.y
+            a12 += c.y * c.z
+            a22 += c.z * c.z
+        }
+        // Solve 3x3 symmetric linear system A * y = err via cofactor inverse
+        let c00 = a11 * a22 - a12 * a12
+        let c01 = a02 * a12 - a01 * a22
+        let c02 = a01 * a12 - a02 * a11
+        let c11 = a00 * a22 - a02 * a02
+        let c12 = a01 * a02 - a00 * a12
+        let c22 = a00 * a11 - a01 * a01
+        let det = a00 * c00 + a01 * c01 + a02 * c02
+        if det.abs() < 1.0e-18_f64 {
+            return q
+        }
+        let inv_det = 1.0_f64 / det
+        let y = Vec3 {
+            x: (c00 * err.x + c01 * err.y + c02 * err.z) * inv_det,
+            y: (c01 * err.x + c11 * err.y + c12 * err.z) * inv_det,
+            z: (c02 * err.x + c12 * err.y + c22 * err.z) * inv_det,
+        }
+        for i in 0..n {
+            let dq = vec3_dot(jac[i], y)
+            let q_next = q[i] + dq
+            let lo = model.bodies[i].q_min
+            let hi = model.bodies[i].q_max
+            if q_next < lo {
+                q[i] = lo
+            } else if q_next > hi {
+                q[i] = hi
+            } else {
+                q[i] = q_next
+            }
+        }
+    }
+    q
+}
