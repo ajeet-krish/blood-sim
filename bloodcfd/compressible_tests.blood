@@ -51,3 +51,31 @@ test "test_quasi1d_rocket_nozzle_choked_supersonic" {
     let mu_hot = bloodcfd.compressible.sutherland_mu(2500.0_f64)
     assert mu_hot > 5.0e-5_f64 && mu_hot < 1.0e-4_f64
 }
+
+test "test_axisym_nozzle_euler_and_rans" {
+    let sp = bloodcfd.axisym_nozzle.AxisymNozzleSpec {
+        name: "test_tca".clone(),
+        mode: "rans".clone(),
+        nx: 100u64,
+        nr: 24u64,
+        steps: 4000u64,
+        cfl: 0.3_f64,
+        p0_pa: 30.0e5_f64,
+        t0_k: 3550.0_f64,
+        p_back_pa: 101325.0_f64,
+        gamma: 1.14_f64,
+        r_gas: 356.0_f64,
+        t_wall_k: 800.0_f64,
+        pr_lam: 0.72_f64,
+        pr_turb: 0.90_f64,
+        y1_throat_m: 1.0e-6_f64,
+    }
+    let res = bloodcfd.axisym_nozzle.solve_axisym_case(sp)
+    assert res.verdict == "pass"
+    assert res.mass_imbalance_pct < 0.5_f64
+    assert res.exit_mach > 2.5_f64 && res.exit_mach < 2.8_f64
+    assert res.thrust_n > 13000.0_f64 && res.thrust_n < 14500.0_f64
+    assert res.throat_hg_bartz_w_m2k > 13000.0_f64 && res.throat_hg_bartz_w_m2k < 15000.0_f64
+    assert res.q_total_bartz_kw > 2300.0_f64 && res.q_total_bartz_kw < 2700.0_f64
+    assert res.throat_hg_w_m2k > 7500.0_f64 && res.throat_hg_w_m2k < 12000.0_f64
+}

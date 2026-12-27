@@ -10,5 +10,7 @@ Package {
         Dep { name: "guard" },
         Dep { name: "gpu" },
         Dep { name: "vv" },
+        Dep { name: "thermo" },
+        Dep { name: "plot" },
     ]
 }

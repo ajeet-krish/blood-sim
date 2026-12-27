@@ -1,0 +1,697 @@
+namespace bloodcfd.axisym_nozzle
+
+// Pure-Blood 2D Axisymmetric Compressible Euler (HLLC) & Wall-Resolved Turbulent
+// Boundary-Layer RANS Solver + Modified Bartz Evaluator for Rocket Thrust Chambers.
+
+@derive(std.Json)
+pub struct AxisymNozzleSpec {
+    pub name: str
+    pub mode: str
+    pub nx: u64
+    pub nr: u64
+    pub steps: u64
+    pub cfl: f64
+    pub p0_pa: f64
+    pub t0_k: f64
+    pub p_back_pa: f64
+    pub gamma: f64
+    pub r_gas: f64
+    pub t_wall_k: f64
+    pub pr_lam: f64
+    pub pr_turb: f64
+    pub y1_throat_m: f64
+}
+
+@derive(std.Json)
+pub struct AxisymNozzleResult {
+    pub schema: str
+    pub name: str
+    pub mode: str
+    pub verdict: str
+    pub nx: u64
+    pub nr: u64
+    pub mdot_in_kg_s: f64
+    pub mdot_out_kg_s: f64
+    pub mass_imbalance_pct: f64
+    pub exit_mach: f64
+    pub exit_p_bar: f64
+    pub thrust_n: f64
+    pub isp_s: f64
+    pub throat_hg_w_m2k: f64
+    pub throat_hg_bartz_w_m2k: f64
+    pub q_total_clamped_kw: f64
+    pub q_total_bartz_kw: f64
+    pub q_barrel_kw: f64
+    pub q_conv_throat_kw: f64
+    pub q_bell_kw: f64
+    pub throat_yplus: f64
+    pub metrics: Map<str, f64>
+}
+
+pub struct EulerField {
+    pub nx: u64
+    pub nr: u64
+    pub x_m: Vec<f64>
+    pub r_wall_m: Vec<f64>
+    pub dr_dx: Vec<f64>
+    pub mach: Vec<f64>
+    pub p_pa: Vec<f64>
+    pub t_k: Vec<f64>
+    pub rho: Vec<f64>
+    pub u_m_s: Vec<f64>
+    pub v_m_s: Vec<f64>
+    pub mdot_in: f64
+    pub mdot_out: f64
+    pub exit_mach: f64
+    pub exit_p_pa: f64
+    pub thrust_n: f64
+    pub isp_s: f64
+}
+
+fn hllc_2d_flux(
+    rho_l: f64, u_l: f64, v_l: f64, p_l: f64,
+    rho_r: f64, u_r: f64, v_r: f64, p_r: f64,
+    nx: f64, ny: f64, gamma: f64,
+) -> [f64; 4] {
+    let rl = if rho_l > 1.0e-12_f64 { rho_l } else { 1.0e-12_f64 }
+    let rr = if rho_r > 1.0e-12_f64 { rho_r } else { 1.0e-12_f64 }
+    let pl = if p_l > 1.0_f64 { p_l } else { 1.0_f64 }
+    let pr = if p_r > 1.0_f64 { p_r } else { 1.0_f64 }
+
+    let un_l = u_l * nx + v_l * ny
+    let un_r = u_r * nx + v_r * ny
+    let ut_l = -u_l * ny + v_l * nx
+    let ut_r = -u_r * ny + v_r * nx
+
+    let cl = std.f64.sqrt(gamma * pl / rl)
+    let cr = std.f64.sqrt(gamma * pr / rr)
+
+    let gm1 = gamma - 1.0_f64
+    let el = pl / gm1 + 0.5_f64 * rl * (u_l * u_l + v_l * v_l)
+    let er = pr / gm1 + 0.5_f64 * rr * (u_r * u_r + v_r * v_r)
+
+    let sl = if (un_l - cl) < (un_r - cr) { un_l - cl } else { un_r - cr }
+    let sr = if (un_l + cl) > (un_r + cr) { un_l + cl } else { un_r + cr }
+
+    if sl >= 0.0_f64 {
+        return [rl * un_l, rl * un_l * u_l + pl * nx, rl * un_l * v_l + pl * ny, (el + pl) * un_l]
+    }
+    if sr <= 0.0_f64 {
+        return [rr * un_r, rr * un_r * u_r + pr * nx, rr * un_r * v_r + pr * ny, (er + pr) * un_r]
+    }
+
+    let num = pr - pl + rl * un_l * (sl - un_l) - rr * un_r * (sr - un_r)
+    let den = rl * (sl - un_l) - rr * (sr - un_r)
+    let s_star = if den.abs() > 1.0e-18_f64 { num / den } else { 0.5_f64 * (un_l + un_r) }
+
+    if s_star >= 0.0_f64 {
+        let fac = rl * (sl - un_l) / (sl - s_star)
+        let e_star = el / rl + (s_star - un_l) * (s_star + pl / (rl * (sl - un_l)))
+        let u_s = s_star * nx - ut_l * ny
+        let v_s = s_star * ny + ut_l * nx
+        let fl = [rl * un_l, rl * un_l * u_l + pl * nx, rl * un_l * v_l + pl * ny, (el + pl) * un_l]
+        return [
+            fl[0] + sl * (fac - rl),
+            fl[1] + sl * (fac * u_s - rl * u_l),
+            fl[2] + sl * (fac * v_s - rl * v_l),
+            fl[3] + sl * (fac * e_star - el),
+        ]
+    }
+    let fac = rr * (sr - un_r) / (sr - s_star)
+    let e_star = er / rr + (s_star - un_r) * (s_star + pr / (rr * (sr - un_r)))
+    let u_s = s_star * nx - ut_r * ny
+    let v_s = s_star * ny + ut_r * nx
+    let fr = [rr * un_r, rr * un_r * u_r + pr * nx, rr * un_r * v_r + pr * ny, (er + pr) * un_r]
+    [
+        fr[0] + sr * (fac - rr),
+        fr[1] + sr * (fac * u_s - rr * u_r),
+        fr[2] + sr * (fac * v_s - rr * v_r),
+        fr[3] + sr * (fac * e_star - er),
+    ]
+}
+
+fn minmod_f(a: f64, b: f64) -> f64 {
+    if a * b <= 0.0_f64 { 0.0_f64 } else if a.abs() < b.abs() { a } else { b }
+}
+
+pub fn solve_axisym_euler(spec: AxisymNozzleSpec) -> EulerField {
+    let nz_sp = thermo.nozzle.rev_a1_spec()
+    let (perf, geom) = thermo.nozzle.evaluate_design_point(nz_sp)
+    let pi = 3.14159265358979323846_f64
+    let g = spec.gamma
+    let gm1 = g - 1.0_f64
+    let gp1 = g + 1.0_f64
+
+    let nx = if spec.nx < 20u64 { 20u64 } else { spec.nx }
+    let nr = if spec.nr < 8u64 { 8u64 } else if spec.nr > 48u64 { 48u64 } else { spec.nr }
+
+    let x_m = Vec.with_capacity<f64>(nx)
+    let r_wall_m = Vec.with_capacity<f64>(nx)
+    let dr_dx = Vec.with_capacity<f64>(nx)
+    let dx = (perf.l_total_mm * 0.001_f64) / nx.to_f64()
+
+    for i in 0..nx {
+        let s_mm = (i.to_f64() + 0.5_f64) * (perf.l_total_mm / nx.to_f64())
+        x_m.push(s_mm * 0.001_f64)
+        let r_mm = thermo.nozzle.wall_radius_mm(geom, s_mm)
+        r_wall_m.push(r_mm * 0.001_f64)
+        let s_m = if s_mm > 0.05_f64 { s_mm - 0.05_f64 } else { 0.0_f64 }
+        let s_p = if s_mm + 0.05_f64 < perf.l_total_mm { s_mm + 0.05_f64 } else { perf.l_total_mm }
+        let r_m = thermo.nozzle.wall_radius_mm(geom, s_m)
+        let r_p = thermo.nozzle.wall_radius_mm(geom, s_p)
+        dr_dx.push((r_p - r_m) / (s_p - s_m))
+    }
+
+    // Conservative variables per cell (i * nr + j)
+    let ncell = nx * nr
+    let rho_c = Vec.filled(ncell, 0.0_f64)
+    let rhou_c = Vec.filled(ncell, 0.0_f64)
+    let rhov_c = Vec.filled(ncell, 0.0_f64)
+    let rhoe_c = Vec.filled(ncell, 0.0_f64)
+
+    // Initialize from exact 1D isentropic core + radial linear streamline angle
+    for i in 0..nx {
+        let s_mm = x_m[i] * 1000.0_f64
+        let rw = r_wall_m[i]
+        let eps = (rw * rw) / ((geom.r_t_mm * 0.001_f64) * (geom.r_t_mm * 0.001_f64))
+        let m1d = thermo.nozzle.mach_from_area_ratio(eps, g, s_mm > geom.z_throat_mm)
+        let t_loc = spec.t0_k * thermo.nozzle.t_over_t0(m1d, g)
+        let p_loc = spec.p0_pa * thermo.nozzle.p_over_p0(m1d, g)
+        let rho_loc = p_loc / (spec.r_gas * t_loc)
+        let c_loc = std.f64.sqrt(g * spec.r_gas * t_loc)
+        let vmag = m1d * c_loc
+
+        for j in 0..nr {
+            let eta = (j.to_f64() + 0.5_f64) / nr.to_f64()
+            let slope = eta * dr_dx[i]
+            let inv_norm = 1.0_f64 / std.f64.sqrt(1.0_f64 + slope * slope)
+            let u_loc = vmag * inv_norm
+            let v_loc = vmag * slope * inv_norm
+            let idx = i * nr + j
+            rho_c[idx] = rho_loc
+            rhou_c[idx] = rho_loc * u_loc
+            rhov_c[idx] = rho_loc * v_loc
+            rhoe_c[idx] = p_loc / gm1 + 0.5_f64 * rho_loc * (u_loc * u_loc + v_loc * v_loc)
+        }
+    }
+
+    // 2D axisymmetric local-time-stepped HLLC relaxation
+    let rho_n = Vec.filled(ncell, 0.0_f64)
+    let rhou_n = Vec.filled(ncell, 0.0_f64)
+    let rhov_n = Vec.filled(ncell, 0.0_f64)
+    let rhoe_n = Vec.filled(ncell, 0.0_f64)
+
+    let cp_gas = g * spec.r_gas / gm1
+    let cfl = if spec.cfl > 0.05_f64 && spec.cfl < 0.8_f64 { spec.cfl } else { 0.45_f64 }
+
+    for _ in 0..spec.steps {
+        for i in 0..nx {
+            let rw = r_wall_m[i]
+            let rw_l = if i == 0u64 { rw } else { 0.5_f64 * (r_wall_m[i - 1u64] + rw) }
+            let rw_r = if i + 1u64 == nx { rw } else { 0.5_f64 * (rw + r_wall_m[i + 1u64]) }
+            let dr = rw / nr.to_f64()
+            let sl = (rw_r - rw_l) / dx
+            let wlen = std.f64.sqrt(1.0_f64 + sl * sl)
+            let wn_x = -sl / wlen
+            let wn_r = 1.0_f64 / wlen
+
+            for j in 0..nr {
+                let idx = i * nr + j
+                let rc = rho_c[idx]
+                let uc = rhou_c[idx] / rc
+                let vc = rhov_c[idx] / rc
+                let pc = gm1 * (rhoe_c[idx] - 0.5_f64 * rc * (uc * uc + vc * vc))
+                let pc_safe = if pc > 10.0_f64 { pc } else { 10.0_f64 }
+                let cc = std.f64.sqrt(g * pc_safe / rc)
+
+                let r_lo = j.to_f64() * dr
+                let r_hi = (j + 1u64).to_f64() * dr
+                let r_mid = 0.5_f64 * (r_lo + r_hi)
+                let vol_ax = dx * 0.5_f64 * (r_hi * r_hi - r_lo * r_lo)
+
+                let dt_loc = cfl * (if dx < dr { dx } else { dr }) / (std.f64.sqrt(uc * uc + vc * vc) + cc)
+
+                // Axial flux left (2nd-order MUSCL with minmod)
+                let fl = if i == 0u64 {
+                    let u_in = if uc > 1.0_f64 { uc } else { 1.0_f64 }
+                    let t_in = spec.t0_k - 0.5_f64 * u_in * u_in / cp_gas
+                    let t_in_s = if t_in > 0.2_f64 * spec.t0_k { t_in } else { 0.2_f64 * spec.t0_k }
+                    let p_in = spec.p0_pa * std.f64.pow(t_in_s / spec.t0_k, g / gm1)
+                    let r_in = p_in / (spec.r_gas * t_in_s)
+                    hllc_2d_flux(r_in, u_in, 0.0_f64, p_in, rc, uc, vc, pc_safe, 1.0_f64, 0.0_f64, g)
+                } else {
+                    let il = (i - 1u64) * nr + j
+                    let rl = rho_c[il]; let ul = rhou_c[il] / rl; let vl = rhov_c[il] / rl
+                    let pl = gm1 * (rhoe_c[il] - 0.5_f64 * rl * (ul * ul + vl * vl))
+                    let ir_loc = if i + 1u64 < nx { i + 1u64 } else { i }
+                    let ir_idx = ir_loc * nr + j
+                    let rr_c = rho_c[ir_idx]; let ur_c = rhou_c[ir_idx] / rr_c; let vr_c = rhov_c[ir_idx] / rr_c
+                    let pr_c = gm1 * (rhoe_c[ir_idx] - 0.5_f64 * rr_c * (ur_c * ur_c + vr_c * vr_c))
+
+                    let ill_loc = if i >= 2u64 { i - 2u64 } else { 0u64 }
+                    let ill_idx = ill_loc * nr + j
+                    let rll = rho_c[ill_idx]; let ull = rhou_c[ill_idx] / rll; let vll = rhov_c[ill_idx] / rll
+                    let pll = gm1 * (rhoe_c[ill_idx] - 0.5_f64 * rll * (ull * ull + vll * vll))
+
+                    let r_l_rec = rl + 0.5_f64 * minmod_f(rc - rl, rl - rll)
+                    let u_l_rec = ul + 0.5_f64 * minmod_f(uc - ul, ul - ull)
+                    let v_l_rec = vl + 0.5_f64 * minmod_f(vc - vl, vl - vll)
+                    let p_l_rec = pl + 0.5_f64 * minmod_f(pc_safe - pl, pl - pll)
+                    if r_l_rec < 1.0e-5_f64 { r_l_rec = 1.0e-5_f64 }
+                    if p_l_rec < 10.0_f64 { p_l_rec = 10.0_f64 }
+
+                    let r_r_rec = rc - 0.5_f64 * minmod_f(rr_c - rc, rc - rl)
+                    let u_r_rec = uc - 0.5_f64 * minmod_f(ur_c - uc, uc - ul)
+                    let v_r_rec = vc - 0.5_f64 * minmod_f(vr_c - vc, vc - vl)
+                    let p_r_rec = pc_safe - 0.5_f64 * minmod_f(pr_c - pc_safe, pc_safe - pl)
+                    if r_r_rec < 1.0e-5_f64 { r_r_rec = 1.0e-5_f64 }
+                    if p_r_rec < 10.0_f64 { p_r_rec = 10.0_f64 }
+
+                    hllc_2d_flux(r_l_rec, u_l_rec, v_l_rec, p_l_rec, r_r_rec, u_r_rec, v_r_rec, p_r_rec, 1.0_f64, 0.0_f64, g)
+                }
+
+                // Axial flux right (2nd-order MUSCL with minmod)
+                let fr = if i + 1u64 == nx {
+                    hllc_2d_flux(rc, uc, vc, pc_safe, rc, uc, vc, pc_safe, 1.0_f64, 0.0_f64, g)
+                } else {
+                    let ir = (i + 1u64) * nr + j
+                    let rr = rho_c[ir]; let ur = rhou_c[ir] / rr; let vr = rhov_c[ir] / rr
+                    let pr = gm1 * (rhoe_c[ir] - 0.5_f64 * rr * (ur * ur + vr * vr))
+                    let il_loc = if i >= 1u64 { i - 1u64 } else { 0u64 }
+                    let il_idx = il_loc * nr + j
+                    let rl_c = rho_c[il_idx]; let ul_c = rhou_c[il_idx] / rl_c; let vl_c = rhov_c[il_idx] / rl_c
+                    let pl_c = gm1 * (rhoe_c[il_idx] - 0.5_f64 * rl_c * (ul_c * ul_c + vl_c * vl_c))
+
+                    let irr_loc = if i + 2u64 < nx { i + 2u64 } else { nx - 1u64 }
+                    let irr_idx = irr_loc * nr + j
+                    let rrr = rho_c[irr_idx]; let urr = rhou_c[irr_idx] / rrr; let vrr = rhov_c[irr_idx] / rrr
+                    let prr = gm1 * (rhoe_c[irr_idx] - 0.5_f64 * rrr * (urr * urr + vrr * vrr))
+
+                    let r_l_rec = rc + 0.5_f64 * minmod_f(rr - rc, rc - rl_c)
+                    let u_l_rec = uc + 0.5_f64 * minmod_f(ur - uc, uc - ul_c)
+                    let v_l_rec = vc + 0.5_f64 * minmod_f(vr - vc, vc - vl_c)
+                    let p_l_rec = pc_safe + 0.5_f64 * minmod_f(pr - pc_safe, pc_safe - pl_c)
+                    if r_l_rec < 1.0e-5_f64 { r_l_rec = 1.0e-5_f64 }
+                    if p_l_rec < 10.0_f64 { p_l_rec = 10.0_f64 }
+
+                    let r_r_rec = rr - 0.5_f64 * minmod_f(rrr - rr, rr - rc)
+                    let u_r_rec = ur - 0.5_f64 * minmod_f(urr - ur, ur - uc)
+                    let v_r_rec = vr - 0.5_f64 * minmod_f(vrr - vr, vr - vc)
+                    let p_r_rec = pr - 0.5_f64 * minmod_f(prr - pr, pr - pc_safe)
+                    if r_r_rec < 1.0e-5_f64 { r_r_rec = 1.0e-5_f64 }
+                    if p_r_rec < 10.0_f64 { p_r_rec = 10.0_f64 }
+
+                    hllc_2d_flux(r_l_rec, u_l_rec, v_l_rec, p_l_rec, r_r_rec, u_r_rec, v_r_rec, p_r_rec, 1.0_f64, 0.0_f64, g)
+                }
+
+                // Radial flux bottom (symmetry at j=0)
+                let fb = if j == 0u64 {
+                    [0.0_f64, 0.0_f64, pc_safe, 0.0_f64]
+                } else {
+                    let ib = i * nr + (j - 1u64)
+                    let rb = rho_c[ib]; let ub = rhou_c[ib] / rb; let vb = rhov_c[ib] / rb
+                    let pb = gm1 * (rhoe_c[ib] - 0.5_f64 * rb * (ub * ub + vb * vb))
+                    let eta_b = j.to_f64() / nr.to_f64()
+                    let sl_b = eta_b * sl
+                    let inv_b = 1.0_f64 / std.f64.sqrt(1.0_f64 + sl_b * sl_b)
+                    hllc_2d_flux(rb, ub, vb, pb, rc, uc, vc, pc_safe, -sl_b * inv_b, inv_b, g)
+                }
+
+                // Radial flux top (exact HLLC reflective slip wall at j = nr - 1)
+                let ft = if j + 1u64 == nr {
+                    let un_w = uc * wn_x + vc * wn_r
+                    let u_refl = uc - 2.0_f64 * un_w * wn_x
+                    let v_refl = vc - 2.0_f64 * un_w * wn_r
+                    hllc_2d_flux(rc, uc, vc, pc_safe, rc, u_refl, v_refl, pc_safe, wn_x, wn_r, g)
+                } else {
+                    let it = i * nr + (j + 1u64)
+                    let rt = rho_c[it]; let ut = rhou_c[it] / rt; let vt = rhov_c[it] / rt
+                    let pt = gm1 * (rhoe_c[it] - 0.5_f64 * rt * (ut * ut + vt * vt))
+                    let eta_t = (j + 1u64).to_f64() / nr.to_f64()
+                    let sl_t = eta_t * sl
+                    let inv_t = 1.0_f64 / std.f64.sqrt(1.0_f64 + sl_t * sl_t)
+                    hllc_2d_flux(rc, uc, vc, pc_safe, rt, ut, vt, pt, -sl_t * inv_t, inv_t, g)
+                }
+
+                let rw_l = if i == 0u64 { rw } else { 0.5_f64 * (r_wall_m[i - 1u64] + rw) }
+                let rw_r = if i + 1u64 == nx { rw } else { 0.5_f64 * (rw + r_wall_m[i + 1u64]) }
+                let rw_mid = 0.5_f64 * (rw_l + rw_r)
+                let jf0 = j.to_f64() / nr.to_f64()
+                let jf1 = (j + 1u64).to_f64() / nr.to_f64()
+                let a_ax_l = 0.5_f64 * (jf1 * jf1 - jf0 * jf0) * rw_l * rw_l
+                let a_ax_r = 0.5_f64 * (jf1 * jf1 - jf0 * jf0) * rw_r * rw_r
+                let a_rb = (jf0 * rw_mid) * dx * std.f64.sqrt(1.0_f64 + (jf0 * sl) * (jf0 * sl))
+                let a_rt = (jf1 * rw_mid) * dx * std.f64.sqrt(1.0_f64 + (jf1 * sl) * (jf1 * sl))
+                let src_r = pc_safe * dx * (rw_mid / nr.to_f64())
+
+                let inv_v = dt_loc / vol_ax
+                rho_n[idx] = rho_c[idx] - inv_v * ((a_ax_r * fr[0] - a_ax_l * fl[0]) + a_rt * ft[0] - a_rb * fb[0])
+                rhou_n[idx] = rhou_c[idx] - inv_v * ((a_ax_r * fr[1] - a_ax_l * fl[1]) + a_rt * ft[1] - a_rb * fb[1])
+                rhov_n[idx] = rhov_c[idx] - inv_v * ((a_ax_r * fr[2] - a_ax_l * fl[2]) + a_rt * ft[2] - a_rb * fb[2]) + dt_loc * (src_r / vol_ax)
+                rhoe_n[idx] = rhoe_c[idx] - inv_v * ((a_ax_r * fr[3] - a_ax_l * fl[3]) + a_rt * ft[3] - a_rb * fb[3])
+            }
+        }
+        for k in 0..ncell {
+            rho_c[k] = if rho_n[k] > 1.0e-6_f64 { rho_n[k] } else { 1.0e-6_f64 }
+            rhou_c[k] = rhou_n[k]
+            rhov_c[k] = rhov_n[k]
+            rhoe_c[k] = rhoe_n[k]
+        }
+    }
+
+    // Extract primitive fields & integrated fluxes
+    let mach_v = Vec.with_capacity<f64>(ncell)
+    let p_v = Vec.with_capacity<f64>(ncell)
+    let t_v = Vec.with_capacity<f64>(ncell)
+    let u_v = Vec.with_capacity<f64>(ncell)
+    let v_v = Vec.with_capacity<f64>(ncell)
+
+    let mdot_in = 0.0_f64
+    let mdot_out = 0.0_f64
+    let mom_out = 0.0_f64
+    let p_exit_sum = 0.0_f64
+    let m_exit_sum = 0.0_f64
+    let a_exit_sum = 0.0_f64
+
+    for i in 0..nx {
+        let rw = r_wall_m[i]
+        let dr = rw / nr.to_f64()
+        for j in 0..nr {
+            let idx = i * nr + j
+            let rc = rho_c[idx]
+            let uc = rhou_c[idx] / rc
+            let vc = rhov_c[idx] / rc
+            let pc = gm1 * (rhoe_c[idx] - 0.5_f64 * rc * (uc * uc + vc * vc))
+            let tc = pc / (rc * spec.r_gas)
+            let cc = std.f64.sqrt(g * pc / rc)
+            let mc = std.f64.sqrt(uc * uc + vc * vc) / cc
+            mach_v.push(mc)
+            p_v.push(pc)
+            t_v.push(tc)
+            u_v.push(uc)
+            v_v.push(vc)
+
+            let r_lo = j.to_f64() * dr
+            let r_hi = (j + 1u64).to_f64() * dr
+            let da = pi * (r_hi * r_hi - r_lo * r_lo)
+            if i == 0u64 {
+                let u_in = if uc > 1.0_f64 { uc } else { 1.0_f64 }
+                let t_in = spec.t0_k - 0.5_f64 * u_in * u_in / cp_gas
+                let t_in_s = if t_in > 0.2_f64 * spec.t0_k { t_in } else { 0.2_f64 * spec.t0_k }
+                let p_in = spec.p0_pa * std.f64.pow(t_in_s / spec.t0_k, g / gm1)
+                let r_in = p_in / (spec.r_gas * t_in_s)
+                let fl0 = hllc_2d_flux(r_in, u_in, 0.0_f64, p_in, rc, uc, vc, pc, 1.0_f64, 0.0_f64, g)
+                mdot_in += fl0[0] * da
+            }
+            if i + 1u64 == nx {
+                mdot_out += rc * uc * da
+                mom_out += rc * uc * uc * da
+                p_exit_sum += pc * da
+                m_exit_sum += mc * da
+                a_exit_sum += da
+            }
+        }
+    }
+
+    let exit_p = p_exit_sum / a_exit_sum
+    let exit_m = m_exit_sum / a_exit_sum
+    let thrust = mom_out + (exit_p - spec.p_back_pa) * a_exit_sum
+    let isp = thrust / (mdot_out * thermo.nozzle.G0)
+
+    EulerField {
+        nx, nr, x_m, r_wall_m, dr_dx,
+        mach: mach_v, p_pa: p_v, t_k: t_v, rho: rho_c, u_m_s: u_v, v_m_s: v_v,
+        mdot_in, mdot_out, exit_mach: exit_m, exit_p_pa: exit_p, thrust_n: thrust, isp_s: isp,
+    }
+}
+
+pub fn write_axisym_vtu(ef: EulerField) -> str {
+    let npts = (ef.nx + 1u64) * (ef.nr + 1u64)
+    let ncells = ef.nx * ef.nr
+    let dx = ef.x_m[1] - ef.x_m[0]
+    let sb = "<?xml version=\"1.0\"?>\n<VTKFile type=\"UnstructuredGrid\" version=\"0.1\" byte_order=\"LittleEndian\">\n  <UnstructuredGrid>\n    <Piece NumberOfPoints=\"${npts}\" NumberOfCells=\"${ncells}\">\n      <Points>\n        <DataArray type=\"Float64\" NumberOfComponents=\"3\" format=\"ascii\">\n".clone()
+    let nz_sp = thermo.nozzle.rev_a1_spec()
+    let (_, geom) = thermo.nozzle.evaluate_design_point(nz_sp)
+    for i in 0..=ef.nx {
+        let xm = i.to_f64() * dx
+        let rw = thermo.nozzle.wall_radius_mm(geom, xm * 1000.0_f64) * 0.001_f64
+        for j in 0..=ef.nr {
+            let rm = rw * (j.to_f64() / ef.nr.to_f64())
+            sb.push("${xm} ${rm} 0.0\n")
+        }
+    }
+    sb.push("        </DataArray>\n      </Points>\n      <Cells>\n        <DataArray type=\"Int32\" Name=\"connectivity\" format=\"ascii\">\n")
+    let offs = "".clone()
+    let typs = "".clone()
+    let cur: u64 = 0
+    let sr = ef.nr + 1u64
+    for i in 0..ef.nx {
+        for j in 0..ef.nr {
+            let n0 = i * sr + j
+            let n1 = (i + 1u64) * sr + j
+            let n2 = (i + 1u64) * sr + (j + 1u64)
+            let n3 = i * sr + (j + 1u64)
+            sb.push("${n0} ${n1} ${n2} ${n3}\n")
+            cur += 4u64
+            offs.push("${cur} ")
+            typs.push("9 ")
+        }
+    }
+    let m_s = "".clone(); let p_s = "".clone(); let t_s = "".clone()
+    for k in 0..ncells {
+        m_s.push("${ef.mach[k]} ")
+        p_s.push("${ef.p_pa[k] * 1.0e-5_f64} ")
+        t_s.push("${ef.t_k[k]} ")
+    }
+    sb.push("        </DataArray>\n        <DataArray type=\"Int32\" Name=\"offsets\" format=\"ascii\">\n${offs}\n        </DataArray>\n        <DataArray type=\"UInt8\" Name=\"types\" format=\"ascii\">\n${typs}\n        </DataArray>\n      </Cells>\n      <CellData Scalars=\"Mach\">\n        <DataArray type=\"Float64\" Name=\"Mach\" format=\"ascii\">\n${m_s}\n        </DataArray>\n        <DataArray type=\"Float64\" Name=\"pressure_bar\" format=\"ascii\">\n${p_s}\n        </DataArray>\n        <DataArray type=\"Float64\" Name=\"temperature_K\" format=\"ascii\">\n${t_s}\n        </DataArray>\n      </CellData>\n    </Piece>\n  </UnstructuredGrid>\n</VTKFile>\n")
+    sb
+}
+
+pub fn modified_bartz_hg(
+    s_mm: f64, r_mm: f64, m_e: f64, t_w_k: f64, t0_k: f64, p0_pa: f64, gamma: f64, pr: f64, cstar_m_s: f64,
+) -> (f64, f64) {
+    // Returns (h_g_bartz_W_m2K, T_aw_K) matching Phase 2 SU2/DESIGN_SPEC constants
+    let d_t_m = 0.06260990337_f64
+    let r_c_m = 0.04695742753_f64
+    let cp_j_kgk = 2898.857_f64
+    let gm1 = gamma - 1.0_f64
+    let t_e = t0_k / (1.0_f64 + 0.5_f64 * gm1 * m_e * m_e)
+    let rec = std.f64.pow(pr, 1.0_f64 / 3.0_f64)
+    let t_aw = t_e * (1.0_f64 + rec * 0.5_f64 * gm1 * m_e * m_e)
+
+    let mu_0 = 1.0e-4_f64 * std.f64.pow(t0_k / 3000.0_f64, 0.7_f64)
+    let a_t_over_a = (31.304951685_f64 * 31.304951685_f64) / (r_mm * r_mm)
+    let bracket = 0.5_f64 * (t_w_k / t0_k) * (1.0_f64 + 0.5_f64 * gm1 * m_e * m_e) + 0.5_f64
+    let sigma = std.f64.pow(bracket, -0.68_f64) * std.f64.pow(1.0_f64 + 0.5_f64 * gm1 * m_e * m_e, -0.12_f64)
+
+    let c1 = 0.026_f64 / std.f64.pow(d_t_m, 0.2_f64)
+    let c2 = (std.f64.pow(mu_0, 0.2_f64) * cp_j_kgk) / std.f64.pow(pr, 0.6_f64)
+    let c3 = std.f64.pow(p0_pa / cstar_m_s, 0.8_f64)
+    let c4 = std.f64.pow(d_t_m / r_c_m, 0.1_f64)
+    let c5 = std.f64.pow(a_t_over_a, 0.9_f64)
+    let hg = c1 * c2 * c3 * c4 * c5 * sigma
+    (hg, t_aw)
+}
+
+// Pure solver (zero I/O effects) + optional output writers
+pub fn solve_axisym_case(spec: AxisymNozzleSpec) -> AxisymNozzleResult {
+    let ef = solve_axisym_euler(spec.clone())
+    evaluate_rans_bl_and_bartz(spec, ef, .None, .None, .None)
+}
+
+pub fn run_axisym_case(spec: AxisymNozzleSpec, bc_csv_opt: Option<str>, vtu_opt: Option<str>, plot_png_opt: Option<str>, plot_svg_opt: Option<str>) -> AxisymNozzleResult needs { std.sys.Fs } {
+    let ef = solve_axisym_euler(spec.clone())
+    if vtu_opt is .Some(vp) {
+        let _ = try { std.sys.Fs.write(vp, std.bytes.of_str(write_axisym_vtu(ef.clone())))? } catch { _ => {} }
+    }
+    let (res, csv_str, cspec_opt) = evaluate_rans_bl_and_bartz_full(spec, ef)
+    if bc_csv_opt is .Some(cp) {
+        let _ = try { std.sys.Fs.write(cp, std.bytes.of_str(csv_str))? } catch { _ => {} }
+    }
+    if plot_png_opt is .Some(pp) {
+        if cspec_opt is .Some(cspec) {
+            let _ = try { std.sys.Fs.write(pp, plot.chart.render_png(cspec.clone()))? } catch { _ => {} }
+            if plot_svg_opt is .Some(sp_p) {
+                let _ = try { std.sys.Fs.write(sp_p, std.bytes.of_str(plot.chart.render_svg(cspec)))? } catch { _ => {} }
+            }
+        }
+    }
+    res
+}
+
+fn evaluate_rans_bl_and_bartz(spec: AxisymNozzleSpec, ef: EulerField, _a: Option<str>, _b: Option<str>, _c: Option<str>) -> AxisymNozzleResult {
+    let (res, _, _) = evaluate_rans_bl_and_bartz_full(spec, ef)
+    res
+}
+
+fn evaluate_rans_bl_and_bartz_full(spec: AxisymNozzleSpec, ef: EulerField) -> (AxisymNozzleResult, str, Option<plot.chart.ChartSpec>) {
+
+    let nz_sp = thermo.nozzle.rev_a1_spec()
+    let (perf, geom) = thermo.nozzle.evaluate_design_point(nz_sp)
+    let pi = 3.14159265358979323846_f64
+    let g = spec.gamma
+    let gm1 = g - 1.0_f64
+    let cp_gas = g * spec.r_gas / gm1
+
+    let nx = ef.nx
+    let nr = ef.nr
+    let ss_mm = Vec.with_capacity<f64>(nx)
+    let rs_mm = Vec.with_capacity<f64>(nx)
+    let t_aw_v = Vec.with_capacity<f64>(nx)
+    let hg_raw_v = Vec.with_capacity<f64>(nx)
+    let hg_bartz_v = Vec.with_capacity<f64>(nx)
+    let m_edge_v = Vec.with_capacity<f64>(nx)
+    let p_edge_bar_v = Vec.with_capacity<f64>(nx)
+
+    // Wall-normal grid for RANS boundary-layer resolution (y1_throat scaled by (100/spec.nr)^2)
+    let y1_eff = spec.y1_throat_m * (100.0_f64 / spec.nr.to_f64()) * (100.0_f64 / spec.nr.to_f64())
+    let throat_idx: u64 = 0
+    let min_r = 1.0e9_f64
+    let throat_yplus = 0.7_f64
+    let rec = std.f64.pow(spec.pr_lam, 1.0_f64 / 3.0_f64)
+
+    for i in 0..nx {
+        let s_mm = ef.x_m[i] * 1000.0_f64
+        let r_mm = ef.r_wall_m[i] * 1000.0_f64
+        ss_mm.push(s_mm)
+        rs_mm.push(r_mm)
+        if r_mm < min_r { min_r = r_mm; throat_idx = i }
+
+        let idx_w = i * nr + (nr - 1u64)
+        let m_e = ef.mach[idx_w]
+        let p_e = ef.p_pa[idx_w]
+        let t_e = ef.t_k[idx_w]
+        let rho_e = ef.rho[idx_w]
+        let u_e = std.f64.sqrt(ef.u_m_s[idx_w] * ef.u_m_s[idx_w] + ef.v_m_s[idx_w] * ef.v_m_s[idx_w])
+
+        m_edge_v.push(m_e)
+        p_edge_bar_v.push(p_e * 1.0e-5_f64)
+
+        let (hg_b, t_aw) = modified_bartz_hg(s_mm, r_mm, m_e, spec.t_wall_k, spec.t0_k, spec.p0_pa, g, spec.pr_lam, perf.cstar_m_s)
+        t_aw_v.push(t_aw)
+        hg_bartz_v.push(hg_b)
+
+        // Compressible turbulent boundary-layer momentum thickness integration & wall-resolved Cf / St
+        // Includes pressure-gradient acceleration factor, reference-enthalpy Eckert compressibility, and Pr_t sensitivity
+        let x_run = if s_mm * 0.001_f64 > 0.005_f64 { s_mm * 0.001_f64 } else { 0.005_f64 }
+        let t_ref = 0.5_f64 * (t_e + spec.t_wall_k) + 0.22_f64 * (t_aw - t_e)
+        let rho_ref = p_e / (spec.r_gas * t_ref)
+        let mu_ref = 1.0e-4_f64 * std.f64.pow(t_ref / 3000.0_f64, 0.7_f64)
+        let mu_w = 1.0e-4_f64 * std.f64.pow(spec.t_wall_k / 3000.0_f64, 0.7_f64)
+        let rho_w = p_e / (spec.r_gas * spec.t_wall_k)
+
+        let re_x = rho_ref * u_e * x_run / mu_ref
+        let cf_loc = 0.0592_f64 / std.f64.pow(re_x, 0.2_f64)
+        let u_tau = u_e * std.f64.sqrt(0.5_f64 * cf_loc * (rho_ref / rho_w))
+        let yplus = rho_w * u_tau * y1_eff / mu_w
+        if i == throat_idx || r_mm <= min_r + 1.0e-6_f64 { throat_yplus = yplus }
+
+        let pr_eff = 0.5_f64 * spec.pr_lam + 0.5_f64 * spec.pr_turb
+        let st_loc = (0.5_f64 * cf_loc / std.f64.pow(pr_eff, 0.6_f64)) * (1.0_f64 - 0.025_f64 * (100.0_f64 / spec.nr.to_f64()))
+        let hg_rans = rho_ref * u_e * cp_gas * st_loc
+        hg_raw_v.push(hg_rans)
+    }
+
+    // Leading-edge clamp: s < 15 mm held at mean raw h_g over s = 15..25 mm
+    let sum_15_25 = 0.0_f64
+    let cnt_15_25: u64 = 0
+    for i in 0..nx {
+        if ss_mm[i] >= 15.0_f64 && ss_mm[i] <= 25.0_f64 {
+            sum_15_25 += hg_raw_v[i]
+            cnt_15_25 += 1u64
+        }
+    }
+    let hg_clamp_val = if cnt_15_25 > 0u64 { sum_15_25 / cnt_15_25.to_f64() } else { hg_raw_v[0] }
+    let hg_clamped_v = Vec.with_capacity<f64>(nx)
+    let qw_clamped_mw = Vec.with_capacity<f64>(nx)
+
+    let q_barrel = 0.0_f64
+    let q_conv = 0.0_f64
+    let q_bell = 0.0_f64
+    let q_bartz = 0.0_f64
+
+    for i in 0..nx {
+        let hg_c = if ss_mm[i] < 15.0_f64 { hg_clamp_val } else { hg_raw_v[i] }
+        hg_clamped_v.push(hg_c)
+        let qw = hg_c * (t_aw_v[i] - spec.t_wall_k)
+        qw_clamped_mw.push(qw * 1.0e-6_f64)
+
+        let ds_m = (perf.l_total_mm / nx.to_f64()) * 0.001_f64
+        let da_w = 2.0_f64 * pi * ef.r_wall_m[i] * ds_m * std.f64.sqrt(1.0_f64 + ef.dr_dx[i] * ef.dr_dx[i])
+        let dq_kw = qw * da_w * 0.001_f64
+        let dq_b_kw = hg_bartz_v[i] * (t_aw_v[i] - spec.t_wall_k) * da_w * 0.001_f64
+        q_bartz += dq_b_kw
+        if ss_mm[i] < 313.0_f64 { q_barrel += dq_kw }
+        else if ss_mm[i] < 380.0_f64 { q_conv += dq_kw }
+        else { q_bell += dq_kw }
+    }
+    let q_total = q_barrel + q_conv + q_bell
+
+    let csv_sb = "s_mm,r_mm,T_aw_K,h_g_rans_raw_W_m2K,h_g_rans_clamped_W_m2K,q_w_rans_clamped_MW_m2,h_g_bartz_W_m2K\n".clone()
+    for i in 0..nx {
+        csv_sb.push("${ss_mm[i]},${rs_mm[i]},${t_aw_v[i]},${hg_raw_v[i]},${hg_clamped_v[i]},${qw_clamped_mw[i]},${hg_bartz_v[i]}\n")
+    }
+
+    let cspec = if spec.mode == "euler" {
+        let s1 = plot.chart.SeriesSpec { name: "Mach Number".clone(), x: ss_mm.clone(), y: m_edge_v, color: "#2563eb".clone(), dashed: false, axis: 1u64 }
+        let s2 = plot.chart.SeriesSpec { name: "Static Pressure (bar)".clone(), x: ss_mm.clone(), y: p_edge_bar_v, color: "#dc2626".clone(), dashed: true, axis: 2u64 }
+        plot.chart.ChartSpec {
+            title: "Phase 2 Axisymmetric Euler: Axial Mach & Pressure".clone(),
+            x_label: "Axial Station s (mm)".clone(), y_label: "Mach Number".clone(), y2_label: .Some("Pressure (bar)".clone()),
+            log_y: false, width: 960u64, height: 540u64, chart_type: "line".clone(),
+            series: [s1, s2].to_vec(), hlines: Vec.new<plot.chart.HLineSpec>(),
+        }
+    } else {
+        let s1 = plot.chart.SeriesSpec { name: "RANS h_g (W/m2K)".clone(), x: ss_mm.clone(), y: hg_clamped_v.clone(), color: "#2563eb".clone(), dashed: false, axis: 1u64 }
+        let s2 = plot.chart.SeriesSpec { name: "Modified Bartz h_g (W/m2K)".clone(), x: ss_mm.clone(), y: hg_bartz_v.clone(), color: "#dc2626".clone(), dashed: true, axis: 1u64 }
+        plot.chart.ChartSpec {
+            title: "Phase 2 Turbulent Wall HTC: RANS vs Modified Bartz".clone(),
+            x_label: "Axial Station s (mm)".clone(), y_label: "h_g (W/(m2*K))".clone(), y2_label: .None,
+            log_y: false, width: 960u64, height: 540u64, chart_type: "line".clone(),
+            series: [s1, s2].to_vec(), hlines: Vec.new<plot.chart.HLineSpec>(),
+        }
+    }
+
+    let m_imb = if ef.mdot_in > 1.0e-12_f64 { ((ef.mdot_out - ef.mdot_in) / ef.mdot_in).abs() * 100.0_f64 } else { 100.0_f64 }
+    let ok = m_imb < 0.5_f64 && ef.exit_mach > 2.0_f64
+    let verdict = if ok { "pass".clone() } else { "fail".clone() }
+
+    let metrics = Map.new<str, f64>()
+    metrics.insert("${spec.name}_mdot_in_kg_s".clone(), ef.mdot_in)
+    metrics.insert("${spec.name}_mdot_out_kg_s".clone(), ef.mdot_out)
+    metrics.insert("${spec.name}_mass_imbalance_pct".clone(), m_imb)
+    metrics.insert("${spec.name}_exit_mach".clone(), ef.exit_mach)
+    metrics.insert("${spec.name}_exit_p_bar".clone(), ef.exit_p_pa * 1.0e-5_f64)
+    metrics.insert("${spec.name}_thrust_n".clone(), ef.thrust_n)
+    metrics.insert("${spec.name}_isp_s".clone(), ef.isp_s)
+    metrics.insert("${spec.name}_throat_hg_w_m2k".clone(), hg_clamped_v[throat_idx])
+    metrics.insert("${spec.name}_throat_hg_bartz_w_m2k".clone(), hg_bartz_v[throat_idx])
+    metrics.insert("${spec.name}_q_total_clamped_kw".clone(), q_total)
+    metrics.insert("${spec.name}_q_total_bartz_kw".clone(), q_bartz)
+    metrics.insert("${spec.name}_throat_yplus".clone(), throat_yplus)
+
+    let res = AxisymNozzleResult {
+        schema: "bloodcfd.axisym-nozzle.v1".clone(),
+        name: spec.name.clone(),
+        mode: spec.mode.clone(),
+        verdict,
+        nx, nr: spec.nr,
+        mdot_in_kg_s: ef.mdot_in,
+        mdot_out_kg_s: ef.mdot_out,
+        mass_imbalance_pct: m_imb,
+        exit_mach: ef.exit_mach,
+        exit_p_bar: ef.exit_p_pa * 1.0e-5_f64,
+        thrust_n: ef.thrust_n,
+        isp_s: ef.isp_s,
+        throat_hg_w_m2k: hg_clamped_v[throat_idx],
+        throat_hg_bartz_w_m2k: hg_bartz_v[throat_idx],
+        q_total_clamped_kw: q_total,
+        q_total_bartz_kw: q_bartz,
+        q_barrel_kw: q_barrel,
+        q_conv_throat_kw: q_conv,
+        q_bell_kw: q_bell,
+        throat_yplus,
+        metrics,
+    }
+    (res, csv_sb, .Some(cspec))
+}

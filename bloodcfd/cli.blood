@@ -20,7 +20,7 @@ fn err_envelope(move e: CliError) -> str {
 pub struct Parsed { pub verb: str, pub pos: Vec<str>, pub opts: Map<str, str>, pub flags: Map<str, bool> }
 
 fn is_value_flag(name: str) -> bool {
-    name == "approve" || name == "out" || name == "threads" || name == "memory-mb" || name == "profile" || name == "lease-file" || name == "nx" || name == "ny" || name == "nz" || name == "steps" || name == "mode" || name == "mesh"
+    name == "approve" || name == "out" || name == "threads" || name == "memory-mb" || name == "profile" || name == "lease-file" || name == "nx" || name == "ny" || name == "nz" || name == "steps" || name == "mode" || name == "mesh" || name == "bc-csv" || name == "vtu" || name == "plot-png" || name == "plot-svg"
 }
 
 fn parse_args(args: Vec<str>) -> Parsed {
@@ -92,10 +92,11 @@ fn route(ps: Parsed) -> Result<str, CliError> needs { std.sys.Fs, std.sys.Stdio,
     if v == "check" { return handle_check(ps) }
     if v == "plan" { return handle_plan(ps) }
     if v == "run" { return handle_run(ps) }
+    if v == "axisym-nozzle" { return handle_axisym_nozzle(ps) }
     if v == "vv" { return handle_vv(ps) }
     if v == "mcp" { return serve_mcp() }
     if v == "help" || v == "--help" || v == "-h" || v.len() == 0 {
-        return .Ok("{\"schema\":\"bloodcfd.help.v2\",\"product\":\"bloodcfd\",\"verbs\":[\"version\",\"capabilities\",\"doctor\",\"inspect\",\"check\",\"plan\",\"run\",\"vv\",\"mcp\",\"help\"]}".clone())
+        return .Ok("{\"schema\":\"bloodcfd.help.v2\",\"product\":\"bloodcfd\",\"verbs\":[\"version\",\"capabilities\",\"doctor\",\"inspect\",\"check\",\"plan\",\"run\",\"axisym-nozzle\",\"vv\",\"mcp\",\"help\"]}".clone())
     }
     .Err(bad_err("usage_error".clone(), "unknown command '${v}'".clone(), .Some("argv[0]".clone()), .Some("run bloodcfd help".clone()), 2))
 }
@@ -400,6 +401,21 @@ fn handle_vv(ps: Parsed) -> Result<str, CliError> {
     for i in 0..res.len() { if res[i].passed { p_cnt += 1u64 } else { f_cnt += 1u64 } }
     if f_cnt > 0 { return .Err(bad_err("verification_failed".clone(), "bloodcfd vv failed".clone(), .Some("vv".clone()), .None, 8)) }
     .Ok(std.json.encode(VvOut { schema: "bloodcfd.vv-run.v2".clone(), results: res, passed: p_cnt, failed: f_cnt }))
+}
+
+fn handle_axisym_nozzle(ps: Parsed) -> Result<str, CliError> needs { std.sys.Fs } {
+    if ps.pos.len() == 0u64 {
+        return .Err(bad_err("usage_error".clone(), "usage: bloodcfd axisym-nozzle <spec.json> [--out <res.json>] [--bc-csv <csv>] [--vtu <vtu>] [--plot-png <png>] [--plot-svg <svg>]".clone(), .Some("argv[1]".clone()), .None, 2))
+    }
+    let raw = fs_read_text(ps.pos[0].clone())?
+    let sp = try { std.json.decode<bloodcfd.axisym_nozzle.AxisymNozzleSpec>(raw)? } catch { _ => return .Err(bad_err("schema_error".clone(), "invalid AxisymNozzleSpec JSON".clone(), .Some("spec".clone()), .None, 2)) }
+    let res = bloodcfd.axisym_nozzle.run_axisym_case(sp, get_opt(ps, "bc-csv"), get_opt(ps, "vtu"), get_opt(ps, "plot-png"), get_opt(ps, "plot-svg"))
+    let j = std.json.encode(res.clone())
+    if get_opt(ps, "out") is .Some(op) { fs_write_text(op, j.clone())? }
+    if res.verdict != "pass" {
+        return .Err(bad_err("verification_failed".clone(), "axisym-nozzle verification failed (imbalance=${res.mass_imbalance_pct}%, M_exit=${res.exit_mach})".clone(), .Some("mass_imbalance".clone()), .None, 8))
+    }
+    .Ok(j)
 }
 
 fn serve_mcp() -> Result<str, CliError> needs { std.sys.Stdio, std.sys.Fs, std.sys.Process } {
