@@ -93,10 +93,11 @@ fn route(ps: Parsed) -> Result<str, CliError> needs { std.sys.Fs, std.sys.Stdio,
     if v == "plan" { return handle_plan(ps) }
     if v == "run" { return handle_run(ps) }
     if v == "axisym-nozzle" { return handle_axisym_nozzle(ps) }
+    if v == "axisym-plume" { return handle_axisym_plume(ps) }
     if v == "vv" { return handle_vv(ps) }
     if v == "mcp" { return serve_mcp() }
     if v == "help" || v == "--help" || v == "-h" || v.len() == 0 {
-        return .Ok("{\"schema\":\"bloodcfd.help.v2\",\"product\":\"bloodcfd\",\"verbs\":[\"version\",\"capabilities\",\"doctor\",\"inspect\",\"check\",\"plan\",\"run\",\"axisym-nozzle\",\"vv\",\"mcp\",\"help\"]}".clone())
+        return .Ok("{\"schema\":\"bloodcfd.help.v2\",\"product\":\"bloodcfd\",\"verbs\":[\"version\",\"capabilities\",\"doctor\",\"inspect\",\"check\",\"plan\",\"run\",\"axisym-nozzle\",\"axisym-plume\",\"vv\",\"mcp\",\"help\"]}".clone())
     }
     .Err(bad_err("usage_error".clone(), "unknown command '${v}'".clone(), .Some("argv[0]".clone()), .Some("run bloodcfd help".clone()), 2))
 }
@@ -414,6 +415,21 @@ fn handle_axisym_nozzle(ps: Parsed) -> Result<str, CliError> needs { std.sys.Fs 
     if get_opt(ps, "out") is .Some(op) { fs_write_text(op, j.clone())? }
     if res.verdict != "pass" {
         return .Err(bad_err("verification_failed".clone(), "axisym-nozzle verification failed (imbalance=${res.mass_imbalance_pct}%, M_exit=${res.exit_mach})".clone(), .Some("mass_imbalance".clone()), .None, 8))
+    }
+    .Ok(j)
+}
+
+fn handle_axisym_plume(ps: Parsed) -> Result<str, CliError> needs { std.sys.Fs } {
+    if ps.pos.len() == 0u64 {
+        return .Err(bad_err("usage_error".clone(), "usage: bloodcfd axisym-plume <spec.json> [--out <res.json>] [--vtu <vtu>] [--plot-png <png>] [--plot-svg <svg>]".clone(), .Some("argv[1]".clone()), .None, 2))
+    }
+    let raw = fs_read_text(ps.pos[0].clone())?
+    let sp = try { std.json.decode<bloodcfd.axisym_plume.AxisymPlumeSpec>(raw)? } catch { _ => return .Err(bad_err("schema_error".clone(), "invalid AxisymPlumeSpec JSON".clone(), .Some("spec".clone()), .None, 2)) }
+    let res = bloodcfd.axisym_plume.run_axisym_plume(sp, get_opt(ps, "vtu"), get_opt(ps, "plot-png"), get_opt(ps, "plot-svg"))
+    let j = std.json.encode(res.clone())
+    if get_opt(ps, "out") is .Some(op) { fs_write_text(op, j.clone())? }
+    if res.verdict != "pass" {
+        return .Err(bad_err("verification_failed".clone(), "axisym-plume verification failed (drift_m=${res.centerline_rms_drift_m_pct}%)".clone(), .Some("urans_drift".clone()), .None, 8))
     }
     .Ok(j)
 }

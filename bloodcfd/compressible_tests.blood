@@ -79,3 +79,30 @@ test "test_axisym_nozzle_euler_and_rans" {
     assert res.q_total_bartz_kw > 2300.0_f64 && res.q_total_bartz_kw < 2700.0_f64
     assert res.throat_hg_w_m2k > 7500.0_f64 && res.throat_hg_w_m2k < 12000.0_f64
 }
+
+test "test_axisym_plume_urans" {
+    let sp = bloodcfd.axisym_plume.AxisymPlumeSpec {
+        name: "test_plume".clone(),
+        nx: 60u64,
+        nr: 24u64,
+        steps: 600u64,
+        steps_avg: 150u64,
+        cfl: 0.22_f64,
+        l_plume_m: 1.0_f64,
+        r_max_m: 0.4_f64,
+        r_exit_m: 0.071939_f64,
+        s_exit_mm: 488.11_f64,
+        p0_pa: 30.0e5_f64,
+        p_exit_pa: 104795.0_f64,
+        t_exit_k: 2341.7_f64,
+        m_exit: 2.694_f64,
+        p_back_pa: 101325.0_f64,
+        t_amb_k: 300.0_f64,
+        m_amb: 0.04_f64,
+        gamma: 1.14_f64,
+        r_gas: 356.0_f64,
+    }
+    let pf = bloodcfd.axisym_plume.solve_axisym_plume(sp)
+    assert pf.res.jet_mdot_kg_s > 4.9_f64 && pf.res.jet_mdot_kg_s < 5.5_f64
+    assert pf.res.centerline_rms_drift_m_pct < 15.0_f64
+}

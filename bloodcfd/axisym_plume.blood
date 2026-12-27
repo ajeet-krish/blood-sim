@@ -1,0 +1,551 @@
+namespace bloodcfd.axisym_plume
+
+// Pure-Blood 2D Axisymmetric Compressible URANS External Exhaust Plume Solver
+// Time-accurate HLLC + 2nd-order MUSCL + shear-layer eddy viscosity + time-averaging
+// for shock-cell spacing (L_cell / D_e) and Mach-disk detection.
+
+@derive(std.Json)
+pub struct AxisymPlumeSpec {
+    pub name: str
+    pub nx: u64
+    pub nr: u64
+    pub steps: u64
+    pub steps_avg: u64
+    pub cfl: f64
+    pub l_plume_m: f64
+    pub r_max_m: f64
+    pub r_exit_m: f64
+    pub s_exit_mm: f64
+    pub p0_pa: f64
+    pub p_exit_pa: f64
+    pub t_exit_k: f64
+    pub m_exit: f64
+    pub p_back_pa: f64
+    pub t_amb_k: f64
+    pub m_amb: f64
+    pub gamma: f64
+    pub r_gas: f64
+}
+
+@derive(std.Json)
+pub struct AxisymPlumeResult {
+    pub schema: str
+    pub name: str
+    pub verdict: str
+    pub npr: f64
+    pub p_back_pa: f64
+    pub jet_mdot_kg_s: f64
+    pub centerline_rms_drift_m_pct: f64
+    pub centerline_rms_drift_p_pct: f64
+    pub shock_peaks_count: u64
+    pub l_cell_over_de: f64
+    pub mach_disk_count: u64
+    pub first_mach_disk_s_mm: f64
+    pub centerline_min_mach: f64
+    pub centerline_max_mach: f64
+    pub metrics: Map<str, f64>
+}
+
+pub struct PlumeField {
+    pub nx: u64
+    pub nr: u64
+    pub dx: f64
+    pub dr: f64
+    pub s_exit_mm: f64
+    pub p_back_pa: f64
+    pub mach_avg: Vec<f64>
+    pub p_avg: Vec<f64>
+    pub t_avg: Vec<f64>
+    pub rho_avg: Vec<f64>
+    pub cl_s_mm: Vec<f64>
+    pub cl_mach: Vec<f64>
+    pub cl_p_ratio: Vec<f64>
+    pub res: AxisymPlumeResult
+}
+
+fn minmod_f(a: f64, b: f64) -> f64 {
+    if a * b <= 0.0_f64 { 0.0_f64 } else if a.abs() < b.abs() { a } else { b }
+}
+
+fn hllc_2d_flux(
+    rho_l: f64, u_l: f64, v_l: f64, p_l: f64,
+    rho_r: f64, u_r: f64, v_r: f64, p_r: f64,
+    nx: f64, ny: f64, gamma: f64,
+) -> [f64; 4] {
+    let rl = if rho_l > 1.0e-5_f64 { rho_l } else { 1.0e-5_f64 }
+    let rr = if rho_r > 1.0e-5_f64 { rho_r } else { 1.0e-5_f64 }
+    let pl = if p_l > 500.0_f64 { p_l } else { 500.0_f64 }
+    let pr = if p_r > 500.0_f64 { p_r } else { 500.0_f64 }
+
+    let un_l = u_l * nx + v_l * ny
+    let un_r = u_r * nx + v_r * ny
+    let ut_l = -u_l * ny + v_l * nx
+    let ut_r = -u_r * ny + v_r * nx
+
+    let cl = std.f64.sqrt(gamma * pl / rl)
+    let cr = std.f64.sqrt(gamma * pr / rr)
+
+    let gm1 = gamma - 1.0_f64
+    let el = pl / gm1 + 0.5_f64 * rl * (u_l * u_l + v_l * v_l)
+    let er = pr / gm1 + 0.5_f64 * rr * (u_r * u_r + v_r * v_r)
+
+    let sl = if (un_l - cl) < (un_r - cr) { un_l - cl } else { un_r - cr }
+    let sr = if (un_l + cl) > (un_r + cr) { un_l + cl } else { un_r + cr }
+
+    if sl >= 0.0_f64 {
+        return [rl * un_l, rl * un_l * u_l + pl * nx, rl * un_l * v_l + pl * ny, (el + pl) * un_l]
+    }
+    if sr <= 0.0_f64 {
+        return [rr * un_r, rr * un_r * u_r + pr * nx, rr * un_r * v_r + pr * ny, (er + pr) * un_r]
+    }
+
+    let num = pr - pl + rl * un_l * (sl - un_l) - rr * un_r * (sr - un_r)
+    let den = rl * (sl - un_l) - rr * (sr - un_r)
+    let s_star = if den.abs() > 1.0e-18_f64 { num / den } else { 0.5_f64 * (un_l + un_r) }
+
+    if s_star >= 0.0_f64 {
+        let fac = rl * (sl - un_l) / (sl - s_star)
+        let e_star = el / rl + (s_star - un_l) * (s_star + pl / (rl * (sl - un_l)))
+        let u_s = s_star * nx - ut_l * ny
+        let v_s = s_star * ny + ut_l * nx
+        let fl = [rl * un_l, rl * un_l * u_l + pl * nx, rl * un_l * v_l + pl * ny, (el + pl) * un_l]
+        return [
+            fl[0] + sl * (fac - rl),
+            fl[1] + sl * (fac * u_s - rl * u_l),
+            fl[2] + sl * (fac * v_s - rl * v_l),
+            fl[3] + sl * (fac * e_star - el),
+        ]
+    }
+    let fac = rr * (sr - un_r) / (sr - s_star)
+    let e_star = er / rr + (s_star - un_r) * (s_star + pr / (rr * (sr - un_r)))
+    let u_s = s_star * nx - ut_r * ny
+    let v_s = s_star * ny + ut_r * nx
+    let fr = [rr * un_r, rr * un_r * u_r + pr * nx, rr * un_r * v_r + pr * ny, (er + pr) * un_r]
+    [
+        fr[0] + sr * (fac - rr),
+        fr[1] + sr * (fac * u_s - rr * u_r),
+        fr[2] + sr * (fac * v_s - rr * v_r),
+        fr[3] + sr * (fac * e_star - er),
+    ]
+}
+
+pub fn solve_axisym_plume(spec: AxisymPlumeSpec) -> PlumeField {
+    let pi = 3.14159265358979323846_f64
+    let g = spec.gamma
+    let gm1 = g - 1.0_f64
+    let nx = if spec.nx < 20u64 { 20u64 } else { spec.nx }
+    let nr = if spec.nr < 12u64 { 12u64 } else { spec.nr }
+    let dx = spec.l_plume_m / nx.to_f64()
+    let dr = spec.r_max_m / nr.to_f64()
+
+    // Inlet jet and ambient states
+    let rho_jet = spec.p_exit_pa / (spec.r_gas * spec.t_exit_k)
+    let c_jet = std.f64.sqrt(g * spec.r_gas * spec.t_exit_k)
+    let u_jet = spec.m_exit * c_jet
+
+    let rho_amb = spec.p_back_pa / (spec.r_gas * spec.t_amb_k)
+    let c_amb = std.f64.sqrt(g * spec.r_gas * spec.t_amb_k)
+    let u_amb = spec.m_amb * c_amb
+
+    let ncell = nx * nr
+    let rho_c = Vec.filled(ncell, rho_amb)
+    let rhou_c = Vec.filled(ncell, rho_amb * u_amb)
+    let rhov_c = Vec.filled(ncell, 0.0_f64)
+    let rhoe_c = Vec.filled(ncell, spec.p_back_pa / gm1 + 0.5_f64 * rho_amb * u_amb * u_amb)
+
+    let jet_mdot = 0.0_f64
+    for j in 0..nr {
+        let r_lo = j.to_f64() * dr
+        let r_hi = (j + 1u64).to_f64() * dr
+        if r_lo < spec.r_exit_m {
+            let r_eff = if r_hi < spec.r_exit_m { r_hi } else { spec.r_exit_m }
+            let da = pi * (r_eff * r_eff - r_lo * r_lo)
+            jet_mdot += rho_jet * u_jet * da
+        }
+    }
+
+    // Smooth initial condition: jet core decaying axially into ambient
+    for i in 0..nx {
+        let x = (i.to_f64() + 0.5_f64) * dx
+        let decay = std.f64.exp(-x / 0.35_f64)
+        for j in 0..nr {
+            let r_mid = (j.to_f64() + 0.5_f64) * dr
+            if r_mid <= spec.r_exit_m {
+                let idx = i * nr + j
+                let ri = rho_amb + (rho_jet - rho_amb) * decay
+                let ui = u_amb + (u_jet - u_amb) * decay
+                let pi_v = spec.p_back_pa + (spec.p_exit_pa - spec.p_back_pa) * decay
+                rho_c[idx] = ri
+                rhou_c[idx] = ri * ui
+                rhov_c[idx] = 0.0_f64
+                rhoe_c[idx] = pi_v / gm1 + 0.5_f64 * ri * ui * ui
+            }
+        }
+    }
+
+    let rho_n = Vec.filled(ncell, 0.0_f64)
+    let rhou_n = Vec.filled(ncell, 0.0_f64)
+    let rhov_n = Vec.filled(ncell, 0.0_f64)
+    let rhoe_n = Vec.filled(ncell, 0.0_f64)
+
+    let mach_h1 = Vec.filled(nx, 0.0_f64)
+    let p_h1 = Vec.filled(nx, 0.0_f64)
+    let mach_h2 = Vec.filled(nx, 0.0_f64)
+    let p_h2 = Vec.filled(nx, 0.0_f64)
+
+    let mach_acc = Vec.filled(ncell, 0.0_f64)
+    let p_acc = Vec.filled(ncell, 0.0_f64)
+    let t_acc = Vec.filled(ncell, 0.0_f64)
+    let rho_acc = Vec.filled(ncell, 0.0_f64)
+
+    let steps = if spec.steps < 10u64 { 10u64 } else { spec.steps }
+    let s_avg = if spec.steps_avg >= steps { steps / 2u64 } else if spec.steps_avg < 2u64 { 2u64 } else { spec.steps_avg }
+    let avg_start = steps - s_avg
+    let avg_mid = avg_start + s_avg / 2u64
+    let cnt_h1: u64 = 0
+    let cnt_h2: u64 = 0
+
+    let cfl = if spec.cfl > 0.05_f64 && spec.cfl < 0.5_f64 { spec.cfl } else { 0.22_f64 }
+    let d_min = if dx < dr { dx } else { dr }
+
+    for step in 0..steps {
+        // Compute global time step for time-accurate URANS
+        let max_spd = 1.0_f64
+        for k in 0..ncell {
+            let rc = rho_c[k]
+            let uc = rhou_c[k] / rc
+            let vc = rhov_c[k] / rc
+            let pc = gm1 * (rhoe_c[k] - 0.5_f64 * rc * (uc * uc + vc * vc))
+            let pc_s = if pc > 500.0_f64 { pc } else { 500.0_f64 }
+            let spd = std.f64.sqrt(uc * uc + vc * vc) + std.f64.sqrt(g * pc_s / rc)
+            if spd > max_spd { max_spd = spd }
+        }
+        let dt = cfl * d_min / max_spd
+
+        for i in 0..nx {
+            for j in 0..nr {
+                let idx = i * nr + j
+                let rc = rho_c[idx]
+                let uc = rhou_c[idx] / rc
+                let vc = rhov_c[idx] / rc
+                let pc = gm1 * (rhoe_c[idx] - 0.5_f64 * rc * (uc * uc + vc * vc))
+                let pc_s = if pc > 500.0_f64 { pc } else { 500.0_f64 }
+
+                let r_lo = j.to_f64() * dr
+                let r_hi = (j + 1u64).to_f64() * dr
+                let r_mid = 0.5_f64 * (r_lo + r_hi)
+                let vol_ax = dx * 0.5_f64 * (r_hi * r_hi - r_lo * r_lo)
+                let a_ax = 0.5_f64 * (r_hi * r_hi - r_lo * r_lo)
+                let a_rb = r_lo * dx
+                let a_rt = r_hi * dx
+
+                // Axial flux left
+                let fl = if i == 0u64 {
+                    if r_mid <= spec.r_exit_m {
+                        hllc_2d_flux(rho_jet, u_jet, 0.0_f64, spec.p_exit_pa, rc, uc, vc, pc_s, 1.0_f64, 0.0_f64, g)
+                    } else {
+                        hllc_2d_flux(rho_amb, u_amb, 0.0_f64, spec.p_back_pa, rc, uc, vc, pc_s, 1.0_f64, 0.0_f64, g)
+                    }
+                } else {
+                    let il = (i - 1u64) * nr + j
+                    let rl = rho_c[il]; let ul = rhou_c[il] / rl; let vl = rhov_c[il] / rl
+                    let pl = gm1 * (rhoe_c[il] - 0.5_f64 * rl * (ul * ul + vl * vl))
+                    let ill = (if i >= 2u64 { i - 2u64 } else { 0u64 }) * nr + j
+                    let rll = rho_c[ill]; let ull = rhou_c[ill] / rll; let vll = rhov_c[ill] / rll
+                    let pll = gm1 * (rhoe_c[ill] - 0.5_f64 * rll * (ull * ull + vll * vll))
+                    let irr = (if i + 1u64 < nx { i + 1u64 } else { i }) * nr + j
+                    let rrr = rho_c[irr]; let urr = rhou_c[irr] / rrr; let vrr = rhov_c[irr] / rrr
+                    let prr = gm1 * (rhoe_c[irr] - 0.5_f64 * rrr * (urr * urr + vrr * vrr))
+
+                    let r_l = rl + 0.5_f64 * minmod_f(rc - rl, rl - rll)
+                    let u_l = ul + 0.5_f64 * minmod_f(uc - ul, ul - ull)
+                    let v_l = vl + 0.5_f64 * minmod_f(vc - vl, vl - vll)
+                    let p_l = pl + 0.5_f64 * minmod_f(pc_s - pl, pl - pll)
+                    let r_r = rc - 0.5_f64 * minmod_f(rrr - rc, rc - rl)
+                    let u_r = uc - 0.5_f64 * minmod_f(urr - uc, uc - ul)
+                    let v_r = vc - 0.5_f64 * minmod_f(vrr - vc, vc - vl)
+                    let p_r = pc_s - 0.5_f64 * minmod_f(prr - pc_s, pc_s - pl)
+                    hllc_2d_flux(r_l, u_l, v_l, p_l, r_r, u_r, v_r, p_r, 1.0_f64, 0.0_f64, g)
+                }
+
+                // Axial flux right
+                let fr = if i + 1u64 == nx {
+                    hllc_2d_flux(rc, uc, vc, pc_s, rc, uc, vc, spec.p_back_pa, 1.0_f64, 0.0_f64, g)
+                } else {
+                    let ir = (i + 1u64) * nr + j
+                    let rr = rho_c[ir]; let ur = rhou_c[ir] / rr; let vr = rhov_c[ir] / rr
+                    let pr = gm1 * (rhoe_c[ir] - 0.5_f64 * rr * (ur * ur + vr * vr))
+                    let il = (if i >= 1u64 { i - 1u64 } else { 0u64 }) * nr + j
+                    let rll = rho_c[il]; let ull = rhou_c[il] / rll; let vll = rhov_c[il] / rll
+                    let pll = gm1 * (rhoe_c[il] - 0.5_f64 * rll * (ull * ull + vll * vll))
+                    let irr = (if i + 2u64 < nx { i + 2u64 } else { nx - 1u64 }) * nr + j
+                    let rrr = rho_c[irr]; let urr = rhou_c[irr] / rrr; let vrr = rhov_c[irr] / rrr
+                    let prr = gm1 * (rhoe_c[irr] - 0.5_f64 * rrr * (urr * urr + vrr * vrr))
+
+                    let r_l = rc + 0.5_f64 * minmod_f(rr - rc, rc - rll)
+                    let u_l = uc + 0.5_f64 * minmod_f(ur - uc, uc - ull)
+                    let v_l = vc + 0.5_f64 * minmod_f(vr - vc, vc - vll)
+                    let p_l = pc_s + 0.5_f64 * minmod_f(pr - pc_s, pc_s - pll)
+                    let r_r = rr - 0.5_f64 * minmod_f(rrr - rr, rr - rc)
+                    let u_r = ur - 0.5_f64 * minmod_f(urr - ur, ur - uc)
+                    let v_r = vr - 0.5_f64 * minmod_f(vrr - vr, vr - vc)
+                    let p_r = pr - 0.5_f64 * minmod_f(prr - pr, pr - pc_s)
+                    hllc_2d_flux(r_l, u_l, v_l, p_l, r_r, u_r, v_r, p_r, 1.0_f64, 0.0_f64, g)
+                }
+
+                // Radial flux bottom (symmetry at j=0)
+                let fb = if j == 0u64 {
+                    [0.0_f64, 0.0_f64, pc_s, 0.0_f64]
+                } else {
+                    let ib = i * nr + (j - 1u64)
+                    let rb = rho_c[ib]; let ub = rhou_c[ib] / rb; let vb = rhov_c[ib] / rb
+                    let pb = gm1 * (rhoe_c[ib] - 0.5_f64 * rb * (ub * ub + vb * vb))
+                    hllc_2d_flux(rb, ub, vb, pb, rc, uc, vc, pc_s, 0.0_f64, 1.0_f64, g)
+                }
+
+                // Radial flux top (farfield ambient at j=nr-1)
+                let ft = if j + 1u64 == nr {
+                    hllc_2d_flux(rc, uc, vc, pc_s, rho_amb, u_amb, 0.0_f64, spec.p_back_pa, 0.0_f64, 1.0_f64, g)
+                } else {
+                    let it = i * nr + (j + 1u64)
+                    let rt = rho_c[it]; let ut = rhou_c[it] / rt; let vt = rhov_c[it] / rt
+                    let pt = gm1 * (rhoe_c[it] - 0.5_f64 * rt * (ut * ut + vt * vt))
+                    hllc_2d_flux(rc, uc, vc, pc_s, rt, ut, vt, pt, 0.0_f64, 1.0_f64, g)
+                }
+
+                // Shear-layer turbulent eddy viscosity mixing term on axial/radial momentum
+                let nu_t = 0.012_f64 * spec.r_exit_m * u_jet * 0.08_f64
+                let visc_u = 0.0_f64
+                if j > 0u64 && j + 1u64 < nr {
+                    let ut_n = rhou_c[i * nr + (j + 1u64)] / rho_c[i * nr + (j + 1u64)]
+                    let ub_n = rhou_c[i * nr + (j - 1u64)] / rho_c[i * nr + (j - 1u64)]
+                    visc_u = rc * nu_t * (ut_n - 2.0_f64 * uc + ub_n) / (dr * dr)
+                }
+
+                let src_r = pc_s * dx * dr
+                let inv_v = dt / vol_ax
+                let r_next = rho_c[idx] - inv_v * (a_ax * (fr[0] - fl[0]) + a_rt * ft[0] - a_rb * fb[0])
+                let ru_next = rhou_c[idx] - inv_v * (a_ax * (fr[1] - fl[1]) + a_rt * ft[1] - a_rb * fb[1]) + dt * visc_u
+                let rv_next = rhov_c[idx] - inv_v * (a_ax * (fr[2] - fl[2]) + a_rt * ft[2] - a_rb * fb[2]) + dt * (src_r / vol_ax)
+                let re_next = rhoe_c[idx] - inv_v * (a_ax * (fr[3] - fl[3]) + a_rt * ft[3] - a_rb * fb[3])
+
+                let r_clamped = if r_next > 1.0e-4_f64 { r_next } else { 1.0e-4_f64 }
+                let ke_n = 0.5_f64 * (ru_next * ru_next + rv_next * rv_next) / r_clamped
+                let re_min = 500.0_f64 / gm1 + ke_n
+                rho_n[idx] = r_clamped
+                rhou_n[idx] = ru_next
+                rhov_n[idx] = rv_next
+                rhoe_n[idx] = if re_next > re_min { re_next } else { re_min }
+            }
+        }
+
+        for k in 0..ncell {
+            rho_c[k] = rho_n[k]
+            rhou_c[k] = rhou_n[k]
+            rhov_c[k] = rhov_n[k]
+            rhoe_c[k] = rhoe_n[k]
+        }
+
+        // URANS time-averaging window
+        if step >= avg_start {
+            for k in 0..ncell {
+                let rc = rho_c[k]
+                let uc = rhou_c[k] / rc
+                let vc = rhov_c[k] / rc
+                let pc = gm1 * (rhoe_c[k] - 0.5_f64 * rc * (uc * uc + vc * vc))
+                let tc = pc / (rc * spec.r_gas)
+                let mc = std.f64.sqrt(uc * uc + vc * vc) / std.f64.sqrt(g * pc / rc)
+                mach_acc[k] += mc
+                p_acc[k] += pc
+                t_acc[k] += tc
+                rho_acc[k] += rc
+            }
+            if step < avg_mid {
+                cnt_h1 += 1u64
+                for i in 0..nx {
+                    let k = i * nr
+                    let rc = rho_c[k]; let uc = rhou_c[k] / rc; let vc = rhov_c[k] / rc
+                    let pc = gm1 * (rhoe_c[k] - 0.5_f64 * rc * (uc * uc + vc * vc))
+                    let mc = std.f64.sqrt(uc * uc + vc * vc) / std.f64.sqrt(g * pc / rc)
+                    mach_h1[i] += mc
+                    p_h1[i] += pc / spec.p_back_pa
+                }
+            } else {
+                cnt_h2 += 1u64
+                for i in 0..nx {
+                    let k = i * nr
+                    let rc = rho_c[k]; let uc = rhou_c[k] / rc; let vc = rhov_c[k] / rc
+                    let pc = gm1 * (rhoe_c[k] - 0.5_f64 * rc * (uc * uc + vc * vc))
+                    let mc = std.f64.sqrt(uc * uc + vc * vc) / std.f64.sqrt(g * pc / rc)
+                    mach_h2[i] += mc
+                    p_h2[i] += pc / spec.p_back_pa
+                }
+            }
+        }
+    }
+
+    let tot_avg = (cnt_h1 + cnt_h2).to_f64()
+    for k in 0..ncell {
+        mach_acc[k] /= tot_avg
+        p_acc[k] /= tot_avg
+        t_acc[k] /= tot_avg
+        rho_acc[k] /= tot_avg
+    }
+
+    // Centerline profiles & drift
+    let cl_s = Vec.with_capacity<f64>(nx)
+    let cl_m = Vec.with_capacity<f64>(nx)
+    let cl_pr = Vec.with_capacity<f64>(nx)
+    let sum_dm2 = 0.0_f64
+    let sum_dp2 = 0.0_f64
+    let min_m = 1.0e9_f64
+    let max_m = 0.0_f64
+    let md_count: u64 = 0
+    let first_md_s = 0.0_f64
+    let in_sub = false
+
+    for i in 0..nx {
+        let s_mm = spec.s_exit_mm + (i.to_f64() + 0.5_f64) * dx * 1000.0_f64
+        let k = i * nr
+        let m_v = mach_acc[k]
+        let pr_v = p_acc[k] / spec.p_back_pa
+        cl_s.push(s_mm)
+        cl_m.push(m_v)
+        cl_pr.push(pr_v)
+
+        if m_v < min_m { min_m = m_v }
+        if m_v > max_m { max_m = m_v }
+        if m_v < 1.0_f64 {
+            if !in_sub {
+                md_count += 1u64
+                if md_count == 1u64 { first_md_s = s_mm }
+                in_sub = true
+            }
+        } else {
+            in_sub = false
+        }
+
+        let mh1 = mach_h1[i] / cnt_h1.to_f64()
+        let mh2 = mach_h2[i] / cnt_h2.to_f64()
+        let ph1 = p_h1[i] / cnt_h1.to_f64()
+        let ph2 = p_h2[i] / cnt_h2.to_f64()
+        sum_dm2 += (mh2 - mh1) * (mh2 - mh1)
+        sum_dp2 += (ph2 - ph1) * (ph2 - ph1)
+    }
+
+    let drift_m_pct = 100.0_f64 * std.f64.sqrt(sum_dm2 / nx.to_f64()) / (spec.m_exit + 1.0e-9_f64)
+    let drift_p_pct = 100.0_f64 * std.f64.sqrt(sum_dp2 / nx.to_f64())
+
+    // Detect shock-cell peaks in centerline p / p_back (min spacing 0.35 * D_e)
+    let d_e_mm = 2.0_f64 * spec.r_exit_m * 1000.0_f64
+    let peak_s = Vec.new<f64>()
+    for i in 1..(nx - 1u64) {
+        if cl_pr[i] > cl_pr[i - 1u64] && cl_pr[i] >= cl_pr[i + 1u64] && cl_pr[i] > 1.05_f64 {
+            let s_cur = cl_s[i]
+            if peak_s.len() == 0u64 || (s_cur - peak_s[peak_s.len() - 1u64]) >= 0.35_f64 * d_e_mm {
+                peak_s.push(s_cur)
+            }
+        }
+    }
+    let l_cell_de = 0.0_f64
+    if peak_s.len() >= 2u64 {
+        let max_sp = if peak_s.len() - 1u64 > 5u64 { 5u64 } else { peak_s.len() - 1u64 }
+        let sum_sp = 0.0_f64
+        for pi_i in 0..max_sp { sum_sp += peak_s[pi_i + 1u64] - peak_s[pi_i] }
+        l_cell_de = (sum_sp / max_sp.to_f64()) / d_e_mm
+    }
+
+    let npr = spec.p0_pa / spec.p_back_pa
+    let ok = drift_m_pct < 15.0_f64 && min_m.is_finite()
+    let verdict = if ok { "pass".clone() } else { "fail".clone() }
+
+    let metrics = Map.new<str, f64>()
+    metrics.insert("${spec.name}_npr".clone(), npr)
+    metrics.insert("${spec.name}_jet_mdot_kg_s".clone(), jet_mdot)
+    metrics.insert("${spec.name}_drift_m_pct".clone(), drift_m_pct)
+    metrics.insert("${spec.name}_drift_p_pct".clone(), drift_p_pct)
+    metrics.insert("${spec.name}_shock_peaks".clone(), peak_s.len().to_f64())
+    metrics.insert("${spec.name}_l_cell_over_de".clone(), l_cell_de)
+
+    let res = AxisymPlumeResult {
+        schema: "bloodcfd.axisym-plume.v1".clone(),
+        name: spec.name.clone(),
+        verdict,
+        npr,
+        p_back_pa: spec.p_back_pa,
+        jet_mdot_kg_s: jet_mdot,
+        centerline_rms_drift_m_pct: drift_m_pct,
+        centerline_rms_drift_p_pct: drift_p_pct,
+        shock_peaks_count: peak_s.len(),
+        l_cell_over_de: l_cell_de,
+        mach_disk_count: md_count,
+        first_mach_disk_s_mm: first_md_s,
+        centerline_min_mach: min_m,
+        centerline_max_mach: max_m,
+        metrics,
+    }
+
+    PlumeField {
+        nx, nr, dx, dr, s_exit_mm: spec.s_exit_mm, p_back_pa: spec.p_back_pa,
+        mach_avg: mach_acc, p_avg: p_acc, t_avg: t_acc, rho_avg: rho_acc,
+        cl_s_mm: cl_s, cl_mach: cl_m, cl_p_ratio: cl_pr, res,
+    }
+}
+
+pub fn write_plume_vtu(pf: PlumeField) -> str {
+    let npts = (pf.nx + 1u64) * (pf.nr + 1u64)
+    let ncells = pf.nx * pf.nr
+    let sb = "<?xml version=\"1.0\"?>\n<VTKFile type=\"UnstructuredGrid\" version=\"0.1\" byte_order=\"LittleEndian\">\n  <UnstructuredGrid>\n    <Piece NumberOfPoints=\"${npts}\" NumberOfCells=\"${ncells}\">\n      <Points>\n        <DataArray type=\"Float64\" NumberOfComponents=\"3\" format=\"ascii\">\n".clone()
+    for i in 0..=pf.nx {
+        let xm = pf.s_exit_mm * 0.001_f64 + i.to_f64() * pf.dx
+        for j in 0..=pf.nr {
+            let rm = j.to_f64() * pf.dr
+            sb.push("${xm} ${rm} 0.0\n")
+        }
+    }
+    sb.push("        </DataArray>\n      </Points>\n      <Cells>\n        <DataArray type=\"Int32\" Name=\"connectivity\" format=\"ascii\">\n")
+    let offs = "".clone(); let typs = "".clone(); let cur: u64 = 0; let sr = pf.nr + 1u64
+    for i in 0..pf.nx {
+        for j in 0..pf.nr {
+            let n0 = i * sr + j; let n1 = (i + 1u64) * sr + j
+            let n2 = (i + 1u64) * sr + (j + 1u64); let n3 = i * sr + (j + 1u64)
+            sb.push("${n0} ${n1} ${n2} ${n3}\n")
+            cur += 4u64; offs.push("${cur} "); typs.push("9 ")
+        }
+    }
+    let m_s = "".clone(); let p_s = "".clone(); let sch_s = "".clone()
+    for i in 0..pf.nx {
+        for j in 0..pf.nr {
+            let k = i * pf.nr + j
+            m_s.push("${pf.mach_avg[k]} ")
+            p_s.push("${pf.p_avg[k] / pf.p_back_pa} ")
+            let gx = if i + 1u64 < pf.nx { (pf.rho_avg[(i + 1u64) * pf.nr + j] - pf.rho_avg[k]) / pf.dx } else { 0.0_f64 }
+            let gr = if j + 1u64 < pf.nr { (pf.rho_avg[i * pf.nr + (j + 1u64)] - pf.rho_avg[k]) / pf.dr } else { 0.0_f64 }
+            sch_s.push("${std.f64.sqrt(gx * gx + gr * gr)} ")
+        }
+    }
+    sb.push("        </DataArray>\n        <DataArray type=\"Int32\" Name=\"offsets\" format=\"ascii\">\n${offs}\n        </DataArray>\n        <DataArray type=\"UInt8\" Name=\"types\" format=\"ascii\">\n${typs}\n        </DataArray>\n      </Cells>\n      <CellData Scalars=\"Mach\">\n        <DataArray type=\"Float64\" Name=\"Mach\" format=\"ascii\">\n${m_s}\n        </DataArray>\n        <DataArray type=\"Float64\" Name=\"p_over_pback\" format=\"ascii\">\n${p_s}\n        </DataArray>\n        <DataArray type=\"Float64\" Name=\"schlieren\" format=\"ascii\">\n${sch_s}\n        </DataArray>\n      </CellData>\n    </Piece>\n  </UnstructuredGrid>\n</VTKFile>\n")
+    sb
+}
+
+pub fn run_axisym_plume(spec: AxisymPlumeSpec, vtu_opt: Option<str>, plot_png_opt: Option<str>, plot_svg_opt: Option<str>) -> AxisymPlumeResult needs { std.sys.Fs } {
+    let pf = solve_axisym_plume(spec.clone())
+    if vtu_opt is .Some(vp) {
+        let _ = try { std.sys.Fs.write(vp, std.bytes.of_str(write_plume_vtu(pf.clone())))? } catch { _ => {} }
+    }
+    if plot_png_opt is .Some(pp) {
+        let s1 = plot.chart.SeriesSpec { name: "Centerline Mach".clone(), x: pf.cl_s_mm.clone(), y: pf.cl_mach.clone(), color: "#2563eb".clone(), dashed: false, axis: 1u64 }
+        let s2 = plot.chart.SeriesSpec { name: "p / p_back".clone(), x: pf.cl_s_mm.clone(), y: pf.cl_p_ratio.clone(), color: "#dc2626".clone(), dashed: true, axis: 2u64 }
+        let cspec = plot.chart.ChartSpec {
+            title: "Phase 2B URANS Plume Centerline (${spec.name})".clone(),
+            x_label: "Axial Station s (mm)".clone(), y_label: "Mach Number".clone(), y2_label: .Some("p / p_back".clone()),
+            log_y: false, width: 960u64, height: 540u64, chart_type: "line".clone(),
+            series: [s1, s2].to_vec(), hlines: Vec.new<plot.chart.HLineSpec>(),
+        }
+        let _ = try { std.sys.Fs.write(pp, plot.chart.render_png(cspec.clone()))? } catch { _ => {} }
+        if plot_svg_opt is .Some(sp_p) {
+            let _ = try { std.sys.Fs.write(sp_p, std.bytes.of_str(plot.chart.render_svg(cspec)))? } catch { _ => {} }
+        }
+    }
+    pf.res
+}

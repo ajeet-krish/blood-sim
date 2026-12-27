@@ -41,6 +41,7 @@ build/anvil step-audit part.step [--out audit.json]
 build/anvil step-sections channel.step [--n-channels 60] [--t-wall 1.0] --out geom.json [--csv geom.csv]
 build/anvil sector-mesh spec.json --out mesh.msh [--vtu mesh.vtu] [--report report.json]
 build/bloodcfd axisym-nozzle spec.json --out res.json [--bc-csv wall_bc.csv] [--vtu field.vtu] [--plot-png plot.png] [--plot-svg plot.svg]
+build/bloodcfd axisym-plume spec.json --out res.json [--vtu field.vtu] [--plot-png plot.png] [--plot-svg plot.svg]
 ```
 
 - `packages/thermo`: Pure-Blood Setzmann–Wagner (1991) supercritical $\text{CH}_4$ Helmholtz EOS (`state_pt`, `state_ph`, `pseudocritical_t_k`, viscosity, conductivity) and 1D isentropic nozzle + Rao contour evaluator.
