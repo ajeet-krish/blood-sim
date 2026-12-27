@@ -1,0 +1,66 @@
+namespace kinema
+
+@derive(Copy, Show)
+pub struct ActuatorSpec {
+    pub tau_peak: f64,
+    pub tau_cont: f64,
+    pub omega_no_load: f64,
+    pub gear_eff: f64,
+    pub tendon_stiffness: f64,
+    pub tendon_damping: f64,
+    pub backlash_rad: f64,
+}
+
+// Clamp commanded torque to physical motor torque-speed envelope
+pub fn motor_torque_speed_limit(spec: ActuatorSpec, tau_cmd: f64, qd: f64) -> f64 {
+    let clamped = if tau_cmd > spec.tau_peak {
+        spec.tau_peak
+    } else if tau_cmd < -spec.tau_peak {
+        -spec.tau_peak
+    } else {
+        tau_cmd
+    }
+
+    if spec.omega_no_load <= 1.0e-12_f64 {
+        return clamped
+    }
+
+    let speed_ratio = qd.abs() / spec.omega_no_load
+    let derate = if speed_ratio >= 1.0_f64 { 0.0_f64 } else { 1.0_f64 - speed_ratio }
+    let max_motoring = spec.tau_peak * derate
+
+    // Apply linear speed derating when motoring in the same direction as velocity
+    if clamped * qd > 0.0_f64 {
+        if clamped > 0.0_f64 && clamped > max_motoring {
+            return max_motoring
+        }
+        if clamped < 0.0_f64 && clamped < -max_motoring {
+            return -max_motoring
+        }
+    }
+    clamped
+}
+
+// Elastic tendon transmission with backlash deadzone and damping
+pub fn tendon_transmitted_torque(
+    spec: ActuatorSpec,
+    theta_capstan: f64,
+    q_joint: f64,
+    thetad: f64,
+    qd: f64,
+) -> f64 {
+    let diff = theta_capstan - q_joint
+    let half_bl = 0.5_f64 * spec.backlash_rad
+    let eff_def = if diff > half_bl {
+        diff - half_bl
+    } else if diff < -half_bl {
+        diff + half_bl
+    } else {
+        0.0_f64
+    }
+    if eff_def == 0.0_f64 {
+        return 0.0_f64
+    }
+    let raw = spec.tendon_stiffness * eff_def + spec.tendon_damping * (thetad - qd)
+    raw * spec.gear_eff
+}

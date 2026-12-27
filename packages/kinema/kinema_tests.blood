@@ -233,3 +233,217 @@ test "test_parallel_wrist_and_tendon_decoupling" {
     assert ((theta_raw[0] + comp[0]) - 0.5_f64).abs() < 1.0e-12_f64
     assert ((theta_raw[1] + comp[1]) - 0.5_f64).abs() < 1.0e-12_f64
 }
+
+test "test_contact_resting_sphere_and_coulomb_cone" {
+    let plane = PlaneCollider { normal: vec3(0.0_f64, 0.0_f64, 1.0_f64), offset: 0.0_f64 }
+    let mat = ContactMaterial {
+        stiffness: 6000.0_f64,
+        damping: 80.0_f64,
+        mu_friction: 0.6_f64,
+        v_slip_eps: 1.0e-3_f64,
+    }
+    let obj = FreeSphere {
+        mass: 0.25_f64,
+        radius: 0.03_f64,
+        pos: vec3(0.0_f64, 0.0_f64, 0.08_f64),
+        vel: vec3(0.2_f64, 0.0_f64, 0.0_f64),
+    }
+    let g = vec3(0.0_f64, 0.0_f64, -9.81_f64)
+    let max_cone_violation = 0.0_f64
+
+    for step in 0..1000 {
+        let f_ext = vec3_zero()
+        let cp_opt = detect_sphere_plane(obj.pos, obj.radius, 0, plane)
+        if cp_opt is .Some(cp) {
+            f_ext = contact_force_world(cp, obj.vel, mat)
+            let f_n = vec3_dot(f_ext, cp.normal)
+            let f_t = vec3_norm(vec3_sub(f_ext, vec3_scale(cp.normal, f_n)))
+            let viol = f_t - mat.mu_friction * f_n
+            if viol > max_cone_violation {
+                max_cone_violation = viol
+            }
+        }
+        obj = step_free_sphere(obj, f_ext, g, 0.001_f64)
+    }
+    assert max_cone_violation < 1.0e-12_f64
+    assert (obj.pos.z - 0.03_f64).abs() < 0.002_f64
+    assert vec3_norm(obj.vel) < 0.02_f64
+}
+
+test "test_actuator_torque_speed_and_tendon_compliance" {
+    let spec = ActuatorSpec {
+        tau_peak: 1.85_f64,
+        tau_cont: 0.85_f64,
+        omega_no_load: 20.0_f64,
+        gear_eff: 0.90_f64,
+        tendon_stiffness: 120.0_f64,
+        tendon_damping: 2.0_f64,
+        backlash_rad: 0.02_f64,
+    }
+    // At 50% no-load speed, max motoring torque is 50% of tau_peak
+    let t_derated = motor_torque_speed_limit(spec, 5.0_f64, 10.0_f64)
+    assert (t_derated - 0.925_f64).abs() < 1.0e-12_f64
+
+    // Inside backlash deadzone -> zero transmitted torque
+    let t_dead = tendon_transmitted_torque(spec, 0.005_f64, 0.0_f64, 0.0_f64, 0.0_f64)
+    assert t_dead.abs() < 1.0e-12_f64
+
+    // Outside deadzone (diff = 0.06, eff_def = 0.05) -> 120 * 0.05 * 0.90 = 5.4
+    let t_spring = tendon_transmitted_torque(spec, 0.06_f64, 0.0_f64, 0.0_f64, 0.0_f64)
+    assert (t_spring - 5.4_f64).abs() < 1.0e-12_f64
+}
+
+test "test_pd_gravity_comp_and_cartesian_impedance" {
+    // 2-DOF double pendulum PD + gravity compensation
+    let dp = make_double_pendulum()
+    let q = Vec.filled(2u64, 0.0_f64)
+    let qd = Vec.filled(2u64, 0.0_f64)
+    let q_des = Vec.with_capacity<f64>(2u64)
+    q_des.push(0.4_f64); q_des.push(-0.5_f64)
+    let qd_des = Vec.filled(2u64, 0.0_f64)
+    let kp = Vec.with_capacity<f64>(2u64)
+    kp.push(45.0_f64); kp.push(30.0_f64)
+    let kd = Vec.with_capacity<f64>(2u64)
+    kd.push(8.0_f64); kd.push(5.0_f64)
+    let gains = PdGains { kp, kd }
+
+    for step in 0..1000 {
+        let tau = pd_gravity_comp_control(dp.clone(), q.clone(), qd.clone(), q_des.clone(), qd_des.clone(), gains.clone())
+        let st = step_rk4(dp.clone(), q, qd, tau, 0.002_f64)
+        q = st.q
+        qd = st.qd
+    }
+    assert (q[0] - 0.4_f64).abs() < 0.01_f64
+    assert (q[1] - (-0.5_f64)).abs() < 0.01_f64
+
+    // 3-DOF spatial arm Cartesian impedance control
+    let arm = make_spatial_3dof()
+    let qa = Vec.with_capacity<f64>(3u64)
+    qa.push(0.2_f64); qa.push(0.2_f64); qa.push(-0.3_f64)
+    let qda = Vec.filled(3u64, 0.0_f64)
+    let tip = vec3(0.20_f64, 0.0_f64, 0.0_f64)
+    let x_des = vec3(0.25_f64, 0.12_f64, 0.16_f64)
+    let v_des = vec3_zero()
+
+    for step in 0..1000 {
+        let tau = cartesian_impedance_control(arm.clone(), qa.clone(), qda.clone(), 2u64, tip, x_des, v_des, 120.0_f64, 18.0_f64, 0.5_f64)
+        let st = step_rk4(arm.clone(), qa, qda, tau, 0.002_f64)
+        qa = st.q
+        qda = st.qd
+    }
+    let x_end = body_point_pos(forward_kinematics(arm, qa), 2u64, tip)
+    assert vec3_norm(vec3_sub(x_end, x_des)) < 0.005_f64
+}
+
+test "test_wrist_decoupled_capstan_sweep" {
+    let r_mat = Vec.filled(4u64, 0.0_f64)
+    r_mat[0] = 1.0_f64; r_mat[3] = 1.0_f64
+    let r_wrist = Vec.filled(4u64, 0.0_f64)
+    r_wrist[0] = 0.09_f64; r_wrist[1] = -0.04_f64
+    r_wrist[2] = 0.09_f64; r_wrist[3] = 0.04_f64
+    let routing = TendonRouting { n_tendon: 2u64, n_joint: 2u64, r_mat, r_wrist }
+
+    let q_f_des = Vec.with_capacity<f64>(2u64)
+    q_f_des.push(0.75_f64); q_f_des.push(1.10_f64)
+
+    for ip in 0u64..3u64 {
+        let p = -0.6_f64 + ip.to_f64() * 0.6_f64
+        for iy in 0u64..3u64 {
+            let y = -0.4_f64 + iy.to_f64() * 0.4_f64
+            let qw = Vec2 { x: p, y: y }
+            let theta_cmd = wrist_decoupled_capstan_cmd(routing.clone(), q_f_des.clone(), qw)
+            // Physical joint angles resulting from theta_cmd under wrist pose qw: R^-1 (theta_cmd - R_w * qw)
+            let comp = wrist_coupling_compensation(routing.clone(), qw)
+            let q_actual_0 = theta_cmd[0] + comp[0]
+            let q_actual_1 = theta_cmd[1] + comp[1]
+            assert (q_actual_0 - q_f_des[0]).abs() < 1.0e-12_f64
+            assert (q_actual_1 - q_f_des[1]).abs() < 1.0e-12_f64
+        }
+    }
+}
+
+test "test_two_finger_grasp_hold_against_gravity" {
+    // Opposing 1-DOF prismatic gripper pads along X squeezing a 0.15 kg sphere against -Z gravity
+    let bodies = Vec.with_capacity<BodySpec>(2u64)
+    let pad_inrt = inertia_from_box(0.08_f64, 0.02_f64, 0.02_f64, 0.02_f64, vec3_zero())
+    bodies.push(BodySpec {
+        name: "left_pad",
+        parent: -1,
+        joint: JointKind.PrismaticX,
+        x_tree: Transform { r: mat3_identity(), p: vec3(-0.04_f64, 0.0_f64, 0.0_f64) },
+        inertia: pad_inrt,
+        q_min: -0.05_f64,
+        q_max: 0.05_f64,
+        damping: 2.0_f64,
+    })
+    bodies.push(BodySpec {
+        name: "right_pad",
+        parent: -1,
+        joint: JointKind.PrismaticX,
+        x_tree: Transform { r: mat3_identity(), p: vec3(0.04_f64, 0.0_f64, 0.0_f64) },
+        inertia: pad_inrt,
+        q_min: -0.05_f64,
+        q_max: 0.05_f64,
+        damping: 2.0_f64,
+    })
+    let gripper = RobotModel { name: "two_finger_gripper", bodies, gravity: vec3(0.0_f64, 0.0_f64, -9.81_f64) }
+
+    let q = Vec.filled(2u64, 0.0_f64)
+    let qd = Vec.filled(2u64, 0.0_f64)
+    let q_des = Vec.with_capacity<f64>(2u64)
+    q_des.push(0.008_f64); q_des.push(-0.008_f64)
+    let qd_des = Vec.filled(2u64, 0.0_f64)
+    let kp = Vec.filled(2u64, 1800.0_f64)
+    let kd = Vec.filled(2u64, 30.0_f64)
+    let gains = PdGains { kp, kd }
+
+    let obj = FreeSphere {
+        mass: 0.15_f64,
+        radius: 0.025_f64,
+        pos: vec3(0.0_f64, 0.0_f64, 0.0_f64),
+        vel: vec3_zero(),
+    }
+    let mat = ContactMaterial {
+        stiffness: 8000.0_f64,
+        damping: 60.0_f64,
+        mu_friction: 0.8_f64,
+        v_slip_eps: 5.0e-4_f64,
+    }
+    let r_pad = 0.01_f64
+
+    for step in 0..500 {
+        let fk = forward_kinematics(gripper.clone(), q.clone())
+        let c_left = fk[0].p
+        let c_right = fk[1].p
+        let v_left = vec3(qd[0], 0.0_f64, 0.0_f64)
+        let v_right = vec3(qd[1], 0.0_f64, 0.0_f64)
+
+        let f_obj = vec3_zero()
+        let tau_ctrl = pd_gravity_comp_control(gripper.clone(), q.clone(), qd.clone(), q_des.clone(), qd_des.clone(), gains.clone())
+
+        let cp_l = detect_sphere_sphere(obj.pos, obj.radius, 99, c_left, r_pad, 0)
+        if cp_l is .Some(cp) {
+            let f_on_obj = contact_force_world(cp, vec3_sub(obj.vel, v_left), mat)
+            f_obj = vec3_add(f_obj, f_on_obj)
+            let tau_l = contact_joint_torques(gripper.clone(), q.clone(), 0u64, vec3_zero(), vec3_scale(f_on_obj, -1.0_f64))
+            tau_ctrl[0] += tau_l[0]
+        }
+
+        let cp_r = detect_sphere_sphere(obj.pos, obj.radius, 99, c_right, r_pad, 1)
+        if cp_r is .Some(cp) {
+            let f_on_obj = contact_force_world(cp, vec3_sub(obj.vel, v_right), mat)
+            f_obj = vec3_add(f_obj, f_on_obj)
+            let tau_r = contact_joint_torques(gripper.clone(), q.clone(), 1u64, vec3_zero(), vec3_scale(f_on_obj, -1.0_f64))
+            tau_ctrl[1] += tau_r[1]
+        }
+
+        let st = step_rk4(gripper.clone(), q, qd, tau_ctrl, 0.001_f64)
+        q = st.q
+        qd = st.qd
+        obj = step_free_sphere(obj, f_obj, gripper.gravity, 0.001_f64)
+    }
+
+    // Without grasp, free-fall over 0.5 s drops 1.226 m; grasped object drops < 0.015 m
+    assert obj.pos.z > -0.015_f64
+    assert obj.pos.z < 0.015_f64
+}

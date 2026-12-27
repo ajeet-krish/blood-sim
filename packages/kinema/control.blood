@@ -1,0 +1,83 @@
+namespace kinema
+
+pub struct PdGains {
+    pub kp: Vec<f64>,
+    pub kd: Vec<f64>,
+}
+
+// Joint-space PD + exact RNEA gravity compensation
+pub fn pd_gravity_comp_control(
+    model: RobotModel,
+    q: Vec<f64>,
+    qd: Vec<f64>,
+    q_des: Vec<f64>,
+    qd_des: Vec<f64>,
+    gains: PdGains,
+) -> Vec<f64> {
+    let n = model.bodies.len()
+    let zero_v = Vec.filled(n, 0.0_f64)
+    let g_comp = rnea(model, q.clone(), zero_v.clone(), zero_v)
+    let tau = Vec.filled(n, 0.0_f64)
+    for i in 0..n {
+        let e = q_des[i] - q[i]
+        let ed = qd_des[i] - qd[i]
+        tau[i] = gains.kp[i] * e + gains.kd[i] * ed + g_comp[i]
+    }
+    tau
+}
+
+// Operational-space Cartesian impedance control: tau = J^T (K_x e + D_x ed) + g(q) - D_null * qd
+pub fn cartesian_impedance_control(
+    model: RobotModel,
+    q: Vec<f64>,
+    qd: Vec<f64>,
+    body_idx: u64,
+    local_pt: Vec3,
+    x_des: Vec3,
+    v_des: Vec3,
+    k_pos: f64,
+    d_pos: f64,
+    null_damp: f64,
+) -> Vec<f64> {
+    let n = model.bodies.len()
+    let fk = forward_kinematics(model.clone(), q.clone())
+    let x_cur = body_point_pos(fk, body_idx, local_pt)
+    let jac = body_position_jacobian(model.clone(), q.clone(), body_idx, local_pt)
+
+    let v_cur = vec3_zero()
+    for i in 0..n {
+        v_cur = vec3_add(v_cur, vec3_scale(jac[i], qd[i]))
+    }
+
+    let f_cart = vec3_add(
+        vec3_scale(vec3_sub(x_des, x_cur), k_pos),
+        vec3_scale(vec3_sub(v_des, v_cur), d_pos),
+    )
+
+    let zero_v = Vec.filled(n, 0.0_f64)
+    let g_comp = rnea(model, q, zero_v.clone(), zero_v)
+
+    let tau = Vec.filled(n, 0.0_f64)
+    for i in 0..n {
+        tau[i] = vec3_dot(jac[i], f_cart) + g_comp[i] - null_damp * qd[i]
+    }
+    tau
+}
+
+// Feedforward wrist-decoupled capstan command: theta_cmd = R * q_finger_des - R_w * q_wrist_meas
+// Wait: since capstan_angles_from_joints(R, q_f, q_w) = R*q_f + R_w*q_w,
+// commanding theta_cmd cancels the wrist-induced path change so R*q_f == theta_cmd - R_w*q_w.
+pub fn wrist_decoupled_capstan_cmd(
+    routing: TendonRouting,
+    q_finger_des: Vec<f64>,
+    q_wrist_meas: Vec2,
+) -> Vec<f64> {
+    let theta_base = capstan_angles_from_joints(routing.clone(), q_finger_des, Vec2 { x: 0.0_f64, y: 0.0_f64 })
+    let comp = wrist_coupling_compensation(routing, q_wrist_meas)
+    let out = Vec.filled(theta_base.len(), 0.0_f64)
+    for t in 0..theta_base.len() {
+        // To hold q_finger_des when wrist moves by q_wrist_meas, capstan must move to R*q_f + R_w*q_w
+        out[t] = theta_base[t] - comp[t]
+    }
+    out
+}

@@ -1,0 +1,150 @@
+namespace kinema
+
+@derive(Copy, Show)
+pub struct SphereCollider {
+    pub body_idx: i64,
+    pub local_center: Vec3,
+    pub radius: f64,
+}
+
+// Plane defined by dot(normal, x) + offset = 0 (e.g. z = 0 -> normal = (0,0,1), offset = 0)
+@derive(Copy, Show)
+pub struct PlaneCollider {
+    pub normal: Vec3,
+    pub offset: f64,
+}
+
+// Contact point with normal pointing from body_b toward body_a
+@derive(Copy, Show)
+pub struct ContactPoint {
+    pub pos: Vec3,
+    pub normal: Vec3,
+    pub penetration: f64,
+    pub body_a: i64,
+    pub body_b: i64,
+}
+
+@derive(Copy, Show)
+pub struct ContactMaterial {
+    pub stiffness: f64,
+    pub damping: f64,
+    pub mu_friction: f64,
+    pub v_slip_eps: f64,
+}
+
+@derive(Copy, Show)
+pub struct FreeSphere {
+    pub mass: f64,
+    pub radius: f64,
+    pub pos: Vec3,
+    pub vel: Vec3,
+}
+
+pub fn detect_sphere_plane(
+    center_w: Vec3,
+    radius: f64,
+    body_idx: i64,
+    plane: PlaneCollider,
+) -> Option<ContactPoint> {
+    let n_norm = vec3_norm(plane.normal)
+    if n_norm < 1.0e-15_f64 {
+        return .None
+    }
+    let n = vec3_scale(plane.normal, 1.0_f64 / n_norm)
+    let dist = vec3_dot(n, center_w) + plane.offset
+    let pen = radius - dist
+    if pen <= 0.0_f64 {
+        return .None
+    }
+    let pos = vec3_sub(center_w, vec3_scale(n, dist))
+    .Some(ContactPoint {
+        pos,
+        normal: n,
+        penetration: pen,
+        body_a: body_idx,
+        body_b: -1,
+    })
+}
+
+pub fn detect_sphere_sphere(
+    c_a: Vec3,
+    r_a: f64,
+    id_a: i64,
+    c_b: Vec3,
+    r_b: f64,
+    id_b: i64,
+) -> Option<ContactPoint> {
+    let diff = vec3_sub(c_a, c_b)
+    let dist = vec3_norm(diff)
+    let sum_r = r_a + r_b
+    let pen = sum_r - dist
+    if pen <= 0.0_f64 {
+        return .None
+    }
+    let n = if dist > 1.0e-12_f64 {
+        vec3_scale(diff, 1.0_f64 / dist)
+    } else {
+        vec3(0.0_f64, 0.0_f64, 1.0_f64)
+    }
+    let pos = vec3_add(c_b, vec3_scale(n, r_b - 0.5_f64 * pen))
+    .Some(ContactPoint {
+        pos,
+        normal: n,
+        penetration: pen,
+        body_a: id_a,
+        body_b: id_b,
+    })
+}
+
+// Hunt-Crossley / Kelvin-Voigt normal force + smooth regularized Coulomb friction on body_a
+pub fn contact_force_world(
+    cp: ContactPoint,
+    v_rel_a_minus_b: Vec3,
+    mat: ContactMaterial,
+) -> Vec3 {
+    let v_n = vec3_dot(v_rel_a_minus_b, cp.normal)
+    let fn_raw = mat.stiffness * cp.penetration - mat.damping * v_n
+    let f_n = if fn_raw > 0.0_f64 { fn_raw } else { 0.0_f64 }
+    if f_n <= 0.0_f64 {
+        return vec3_zero()
+    }
+    let v_t = vec3_sub(v_rel_a_minus_b, vec3_scale(cp.normal, v_n))
+    let vt2 = vec3_dot(v_t, v_t)
+    let denom = (vt2 + mat.v_slip_eps * mat.v_slip_eps).sqrt()
+    let f_t = vec3_scale(v_t, -mat.mu_friction * f_n / denom)
+    vec3_add(vec3_scale(cp.normal, f_n), f_t)
+}
+
+// tau_ext = J_pos^T * force_world
+pub fn contact_joint_torques(
+    model: RobotModel,
+    q: Vec<f64>,
+    body_idx: u64,
+    local_pt: Vec3,
+    force_world: Vec3,
+) -> Vec<f64> {
+    let jac = body_position_jacobian(model, q, body_idx, local_pt)
+    let n = model.bodies.len()
+    let tau = Vec.filled(n, 0.0_f64)
+    for i in 0..n {
+        tau[i] = vec3_dot(jac[i], force_world)
+    }
+    tau
+}
+
+pub fn step_free_sphere(
+    obj: FreeSphere,
+    ext_force: Vec3,
+    gravity: Vec3,
+    dt: f64,
+) -> FreeSphere {
+    let acc = vec3_add(gravity, vec3_scale(ext_force, 1.0_f64 / obj.mass))
+    let v_next = vec3_add(obj.vel, vec3_scale(acc, dt))
+    let p_next = vec3_add(obj.pos, vec3_scale(v_next, dt))
+    FreeSphere {
+        mass: obj.mass,
+        radius: obj.radius,
+        pos: p_next,
+        vel: v_next,
+    }
+}
