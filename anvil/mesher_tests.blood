@@ -60,3 +60,59 @@ test "test_prism6_bl_stack_growth_and_volume" {
     let total_h = 0.001_f64 * (1.0_f64 + 1.25_f64 + 1.5625_f64 + 1.953125_f64)
     assert (rep.summary.total_measure - (0.2_f64 * 0.1_f64 * total_h)).abs() < 1.0e-10_f64
 }
+
+test "test_revolved_mesher_sector_and_360" {
+    let sp30 = anvil.revolved_mesher.SectorMeshSpec {
+        name: "test_30".clone(),
+        sector_deg: 30.0_f64,
+        n_channels_total: 60u64,
+        channelized: true,
+        ns: 12u64,
+        ntheta: 10u64,
+        nr_hw: 1u64,
+        nr_ch: 1u64,
+        nr_co: 1u64,
+        nr_jk: 1u64,
+        order: 2u64,
+        t_hw_mm: 1.0_f64,
+        t_co_mm: 1.0_f64,
+        t_jk_mm: 4.0_f64,
+        s_chan_min_mm: 10.0_f64,
+        s_chan_max_mm: 470.0_f64,
+        flange_s_max_mm: 12.0_f64,
+        flange_r_out_mm: 93.0_f64,
+        channel_geom_json: .None,
+    }
+    let (m30, r30) = anvil.revolved_mesher.generate_sector_mesh(sp30)
+    assert r30.verdict == "pass"
+    assert r30.min_det_j > 0.0_f64
+    assert r30.interface_parity == 1.0_f64
+    assert m30.sets[2].elems.len() > 0u64
+    assert m30.sets[3].elems.len() > 0u64
+
+    let sp360 = anvil.revolved_mesher.SectorMeshSpec {
+        name: "test_360".clone(),
+        sector_deg: 360.0_f64,
+        n_channels_total: 60u64,
+        channelized: false,
+        ns: 10u64,
+        ntheta: 12u64,
+        nr_hw: 1u64,
+        nr_ch: 1u64,
+        nr_co: 1u64,
+        nr_jk: 1u64,
+        order: 1u64,
+        t_hw_mm: 1.0_f64,
+        t_co_mm: 1.0_f64,
+        t_jk_mm: 4.0_f64,
+        s_chan_min_mm: 10.0_f64,
+        s_chan_max_mm: 470.0_f64,
+        flange_s_max_mm: 12.0_f64,
+        flange_r_out_mm: 93.0_f64,
+        channel_geom_json: .None,
+    }
+    let (m360, r360) = anvil.revolved_mesher.generate_sector_mesh(sp360)
+    assert r360.verdict == "pass"
+    assert r360.min_det_j > 0.0_f64
+    assert m360.sets[4].elems.len() == 0u64
+}

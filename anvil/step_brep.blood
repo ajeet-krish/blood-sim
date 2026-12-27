@@ -589,6 +589,321 @@ pub fn mesh_step_pure_blood(text: str, nx: u64, ny: u64, nz: u64, order: u64, do
     m
 }
 
+// --- Phase 1 Pure-Blood STEP Audit & Lofted Channel Section Extractor ---
+
+@derive(std.Json)
+pub struct StepAuditReport {
+    pub schema: str
+    pub source_path: str
+    pub solid_count: u64
+    pub closed_shell_count: u64
+    pub vertex_count: u64
+    pub plane_count: u64
+    pub cyl_count: u64
+    pub cone_count: u64
+    pub bspline_count: u64
+    pub bbox_min_mm: Vec<f64>
+    pub bbox_max_mm: Vec<f64>
+    pub metrics: Map<str, f64>
+}
+
+@derive(std.Json)
+pub struct ChannelStation {
+    pub s_mm: f64
+    pub r_inner_mm: f64
+    pub r_floor_mm: f64
+    pub r_apex_mm: f64
+    pub h_total_mm: f64
+    pub w_spring_mm: f64
+    pub a_flow_mm2: f64
+    pub p_wet_mm: f64
+    pub d_h_mm: f64
+    pub pitch_floor_mm: f64
+    pub w_rib_approx_mm: f64
+}
+
+@derive(std.Json)
+pub struct ChannelGeometryReport {
+    pub schema: str
+    pub source_step: str
+    pub sections_from_step: u64
+    pub n_channels: u64
+    pub t_hot_wall_mm: f64
+    pub integrated_volume_mm3: f64
+    pub throat_s_mm: f64
+    pub throat_a_flow_mm2: f64
+    pub throat_d_h_mm: f64
+    pub throat_r_floor_mm: f64
+    pub throat_r_apex_mm: f64
+    pub stations: Vec<ChannelStation>
+    pub metrics: Map<str, f64>
+}
+
+fn pseudo_angle(dx: f64, dy: f64) -> f64 {
+    let p = dx / (dx.abs() + dy.abs() + 1.0e-30_f64)
+    if dy < 0.0_f64 { p - 1.0_f64 } else { 1.0_f64 - p }
+}
+
+pub fn audit_step_text(source_path: str, text: str) -> StepAuditReport {
+    let units_mm = if text.contains("SI_UNIT") && text.contains("MILLI") && text.contains("METRE") { 1.0_f64 } else { 1000.0_f64 }
+    let data_pos = try { text.find("DATA;")? } catch { _ => 0u64 }
+    let body = text[data_pos..].clone()
+    let stmts = body.split(";")
+
+    let solid_count: u64 = 0
+    let closed_shell_count: u64 = 0
+    let vertex_count: u64 = 0
+    let plane_count: u64 = 0
+    let cyl_count: u64 = 0
+    let cone_count: u64 = 0
+    let bspline_count: u64 = 0
+    let points = Map.new<u64, [f64; 3]>()
+    let v_cp_ids = Vec.new<u64>()
+
+    for si in 0..stmts.len() {
+        let st = stmts[si].trim()
+        if !st.starts_with("#") { continue }
+        let eq_pos = try { st.find("=")? } catch { _ => continue }
+        let id = parse_u64_or(st[1..eq_pos], 0u64)
+        if id == 0u64 { continue }
+        let rhs = st[eq_pos + 1u64..].trim()
+        if rhs.starts_with("MANIFOLD_SOLID_BREP") { solid_count += 1u64 }
+        else if rhs.starts_with("CLOSED_SHELL") { closed_shell_count += 1u64 }
+        else if rhs.starts_with("PLANE") { plane_count += 1u64 }
+        else if rhs.starts_with("CYLINDRICAL_SURFACE") { cyl_count += 1u64 }
+        else if rhs.starts_with("CONICAL_SURFACE") { cone_count += 1u64 }
+        else if rhs.starts_with("B_SPLINE_SURFACE_WITH_KNOTS") { bspline_count += 1u64 }
+        else if rhs.starts_with("CARTESIAN_POINT") {
+            if extract_inner_parens_coords(rhs.clone()) is .Some(raw_p) {
+                points.insert(id, [raw_p[0] * units_mm, raw_p[1] * units_mm, raw_p[2] * units_mm])
+            }
+        } else if rhs.starts_with("VERTEX_POINT") {
+            vertex_count += 1u64
+            let refs = collect_refs(rhs.clone())
+            if refs.len() >= 1u64 { v_cp_ids.push(refs[0]) }
+        }
+    }
+
+    let lo = [1.0e30_f64, 1.0e30_f64, 1.0e30_f64]
+    let hi = [-1.0e30_f64, -1.0e30_f64, -1.0e30_f64]
+    for vi in 0..v_cp_ids.len() {
+        if points.lookup(v_cp_ids[vi]) is .Some(p) {
+            for d in 0..3u64 {
+                if p[d] < lo[d] { lo[d] = p[d] }
+                if p[d] > hi[d] { hi[d] = p[d] }
+            }
+        }
+    }
+    if v_cp_ids.len() == 0u64 {
+        lo = [0.0_f64, 0.0_f64, 0.0_f64]
+        hi = [0.0_f64, 0.0_f64, 0.0_f64]
+    }
+
+    let m = Map.new<str, f64>()
+    m.insert("solid_count".clone(), solid_count.to_f64())
+    m.insert("closed_shell_count".clone(), closed_shell_count.to_f64())
+    m.insert("vertex_count".clone(), vertex_count.to_f64())
+    m.insert("z_min_mm".clone(), lo[2])
+    m.insert("z_max_mm".clone(), hi[2])
+
+    StepAuditReport {
+        schema: "anvil.step-audit.v1".clone(),
+        source_path: source_path.clone(),
+        solid_count,
+        closed_shell_count,
+        vertex_count,
+        plane_count,
+        cyl_count,
+        cone_count,
+        bspline_count,
+        bbox_min_mm: lo.to_vec(),
+        bbox_max_mm: hi.to_vec(),
+        metrics: m,
+    }
+}
+
+pub fn extract_channel_sections(source_step: str, text: str, n_channels: u64, t_hot_wall_mm: f64) -> Result<ChannelGeometryReport, str> {
+    let units_mm = if text.contains("SI_UNIT") && text.contains("MILLI") && text.contains("METRE") { 1.0_f64 } else { 1000.0_f64 }
+    let data_pos = try { text.find("DATA;")? } catch { _ => 0u64 }
+    let body = text[data_pos..].clone()
+    let stmts = body.split(";")
+
+    let points = Map.new<u64, [f64; 3]>()
+    let v_cp_ids = Vec.new<u64>()
+    for si in 0..stmts.len() {
+        let st = stmts[si].trim()
+        if !st.starts_with("#") { continue }
+        let eq_pos = try { st.find("=")? } catch { _ => continue }
+        let id = parse_u64_or(st[1..eq_pos], 0u64)
+        if id == 0u64 { continue }
+        let rhs = st[eq_pos + 1u64..].trim()
+        if rhs.starts_with("CARTESIAN_POINT") {
+            if extract_inner_parens_coords(rhs.clone()) is .Some(raw_p) {
+                points.insert(id, [raw_p[0] * units_mm, raw_p[1] * units_mm, raw_p[2] * units_mm])
+            }
+        } else if rhs.starts_with("VERTEX_POINT") {
+            let refs = collect_refs(rhs.clone())
+            if refs.len() >= 1u64 { v_cp_ids.push(refs[0]) }
+        }
+    }
+
+    // Group vertex points by s_mm = -z_mm (quantized to 1e-3 mm)
+    let s_keys = Vec.new<i64>()
+    let groups = Map.new<i64, Vec<[f64; 2]>>()
+    for vi in 0..v_cp_ids.len() {
+        if points.lookup(v_cp_ids[vi]) is .Some(p) {
+            let s_mm = -p[2]
+            let sk = (s_mm * 1000.0_f64).round().to_i64()
+            let pt2 = [p[0], p[1]]
+            match groups.lookup(sk) {
+                .Some(arr) => {
+                    let dup = false
+                    for k in 0..arr.len() {
+                        if (arr[k][0] - pt2[0]).abs() < 1.0e-4_f64 && (arr[k][1] - pt2[1]).abs() < 1.0e-4_f64 {
+                            dup = true
+                            break
+                        }
+                    }
+                    if !dup {
+                        let next_arr = arr.clone()
+                        next_arr.push(pt2)
+                        groups.insert(sk, next_arr)
+                    }
+                },
+                .None => {
+                    s_keys.push(sk)
+                    let nv = Vec.new<[f64; 2]>()
+                    nv.push(pt2)
+                    groups.insert(sk, nv)
+                },
+            }
+        }
+    }
+
+    if s_keys.len() == 0u64 {
+        return .Err("no VERTEX_POINT sections found in STEP".clone())
+    }
+    s_keys.sort()
+
+    let pi = 3.14159265358979323846_f64
+    let stations = Vec.new<ChannelStation>()
+    for si in 0..s_keys.len() {
+        let sk = s_keys[si]
+        let s_mm = sk.to_f64() / 1000.0_f64
+        let arr = groups.lookup(sk) ?? Vec.new<[f64; 2]>()
+        if arr.len() < 3u64 { continue }
+
+        let cx = 0.0_f64; let cy = 0.0_f64
+        for k in 0..arr.len() { cx += arr[k][0]; cy += arr[k][1] }
+        cx /= arr.len().to_f64()
+        cy /= arr.len().to_f64()
+
+        // Sort polygon vertices angularly around centroid
+        let sorted = arr.clone()
+        for a in 0..sorted.len() {
+            for b in (a + 1u64)..sorted.len() {
+                let ang_a = pseudo_angle(sorted[a][0] - cx, sorted[a][1] - cy)
+                let ang_b = pseudo_angle(sorted[b][0] - cx, sorted[b][1] - cy)
+                if ang_b < ang_a {
+                    let tmp = sorted[a]
+                    sorted[a] = sorted[b]
+                    sorted[b] = tmp
+                }
+            }
+        }
+
+        let r_floor = sorted[0][0]; let r_apex = sorted[0][0]
+        let y_min = sorted[0][1]; let y_max = sorted[0][1]
+        let area2 = 0.0_f64
+        let perim = 0.0_f64
+        let n = sorted.len()
+        for k in 0..n {
+            let p0 = sorted[k]
+            let p1 = sorted[(k + 1u64) % n]
+            if p0[0] < r_floor { r_floor = p0[0] }
+            if p0[0] > r_apex { r_apex = p0[0] }
+            if p0[1] < y_min { y_min = p0[1] }
+            if p0[1] > y_max { y_max = p0[1] }
+            area2 += p0[0] * p1[1] - p1[0] * p0[1]
+            let dx = p1[0] - p0[0]; let dy = p1[1] - p0[1]
+            perim += std.f64.sqrt(dx * dx + dy * dy)
+        }
+        let area = 0.5_f64 * area2.abs()
+        let dh = if perim > 1.0e-12_f64 { 4.0_f64 * area / perim } else { 0.0_f64 }
+        let pitch = 2.0_f64 * pi * r_floor / n_channels.to_f64()
+        let w_spring = y_max - y_min
+        let w_rib = pitch - w_spring
+
+        stations.push(ChannelStation {
+            s_mm,
+            r_inner_mm: r_floor - t_hot_wall_mm,
+            r_floor_mm: r_floor,
+            r_apex_mm: r_apex,
+            h_total_mm: r_apex - r_floor,
+            w_spring_mm: w_spring,
+            a_flow_mm2: area,
+            p_wet_mm: perim,
+            d_h_mm: dh,
+            pitch_floor_mm: pitch,
+            w_rib_approx_mm: w_rib,
+        })
+    }
+
+    if stations.len() == 0u64 {
+        return .Err("no valid polygonal stations extracted".clone())
+    }
+
+    // Exact prismoidal/frustum volume integration across stations
+    let vol_mm3 = 0.0_f64
+    let throat_idx: u64 = 0
+    for i in 0..stations.len() {
+        if stations[i].a_flow_mm2 < stations[throat_idx].a_flow_mm2 {
+            throat_idx = i
+        }
+        if i + 1u64 < stations.len() {
+            let ds = stations[i + 1u64].s_mm - stations[i].s_mm
+            let a0 = stations[i].a_flow_mm2
+            let a1 = stations[i + 1u64].a_flow_mm2
+            vol_mm3 += ds * (a0 + a1 + std.f64.sqrt(a0 * a1)) / 3.0_f64
+        }
+    }
+
+    let th = stations[throat_idx]
+    let m = Map.new<str, f64>()
+    m.insert("sections_from_step".clone(), stations.len().to_f64())
+    m.insert("channel_volume_mm3".clone(), vol_mm3)
+    m.insert("throat_s_mm".clone(), th.s_mm)
+    m.insert("throat_a_flow_mm2".clone(), th.a_flow_mm2)
+    m.insert("throat_d_h_mm".clone(), th.d_h_mm)
+    m.insert("throat_r_floor_mm".clone(), th.r_floor_mm)
+    m.insert("throat_r_apex_mm".clone(), th.r_apex_mm)
+
+    .Ok(ChannelGeometryReport {
+        schema: "anvil.channel-geometry.v1".clone(),
+        source_step: source_step.clone(),
+        sections_from_step: stations.len(),
+        n_channels,
+        t_hot_wall_mm,
+        integrated_volume_mm3: vol_mm3,
+        throat_s_mm: th.s_mm,
+        throat_a_flow_mm2: th.a_flow_mm2,
+        throat_d_h_mm: th.d_h_mm,
+        throat_r_floor_mm: th.r_floor_mm,
+        throat_r_apex_mm: th.r_apex_mm,
+        stations,
+        metrics: m,
+    })
+}
+
+pub fn channel_csv_text(rep: ChannelGeometryReport) -> str {
+    let sb = "s_mm,r_inner_mm,r_floor_mm,r_apex_mm,h_total_mm,w_spring_mm,a_flow_mm2,p_wet_mm,d_h_mm,pitch_floor_mm,w_rib_approx_mm\n".clone()
+    for i in 0..rep.stations.len() {
+        let st = rep.stations[i]
+        sb.push("${st.s_mm},${st.r_inner_mm},${st.r_floor_mm},${st.r_apex_mm},${st.h_total_mm},${st.w_spring_mm},${st.a_flow_mm2},${st.p_wet_mm},${st.d_h_mm},${st.pitch_floor_mm},${st.w_rib_approx_mm}\n")
+    }
+    sb
+}
+
 fn brep_get_node(mut m: mesh.Mesh, mut grid_map: Vec<i64>, lo: [f64; 3], dx: f64, dy: f64, dz: f64, stride_j: u64, stride_k: u64, gi: u64, gj: u64, gk: u64) -> u64 {
     let flat = gk * stride_k + gj * stride_j + gi
     if grid_map[flat] >= 0 {

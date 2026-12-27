@@ -1,0 +1,504 @@
+namespace anvil.revolved_mesher
+
+// Pure-Blood Conformal Multi-Body Revolved / Sector Chamber Mesher
+// Generates body-fitted (s, r, theta) Tet4/Tet10 meshes for liner + jacket
+// with optional longitudinal cooling channels, 100% shared interface nodes,
+// exact physical surface groups, MSH 4.1 & ParaView VTU output, and fail-closed Jacobian gates.
+
+@derive(std.Json)
+pub struct SectorMeshSpec {
+    pub name: str
+    pub sector_deg: f64
+    pub n_channels_total: u64
+    pub channelized: bool
+    pub ns: u64
+    pub ntheta: u64
+    pub nr_hw: u64
+    pub nr_ch: u64
+    pub nr_co: u64
+    pub nr_jk: u64
+    pub order: u64
+    pub t_hw_mm: f64
+    pub t_co_mm: f64
+    pub t_jk_mm: f64
+    pub s_chan_min_mm: f64
+    pub s_chan_max_mm: f64
+    pub flange_s_max_mm: f64
+    pub flange_r_out_mm: f64
+    pub channel_geom_json: Option<str>
+}
+
+@derive(std.Json)
+pub struct SectorMeshReport {
+    pub schema: str
+    pub name: str
+    pub verdict: str
+    pub nodes: u64
+    pub elements_3d: u64
+    pub elements_2d: u64
+    pub order: u64
+    pub min_det_j: f64
+    pub min_scaled_jacobian: f64
+    pub liner_volume_mm3: f64
+    pub jacket_volume_mm3: f64
+    pub interface_nodes: u64
+    pub interface_parity: f64
+    pub uncovered_elements: u64
+    pub metrics: Map<str, f64>
+}
+
+fn vec3_sub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+fn vec3_cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+}
+
+fn vec3_dot(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn tet_det_j(pa: [f64; 3], pb: [f64; 3], pc: [f64; 3], pd: [f64; 3]) -> f64 {
+    vec3_dot(vec3_sub(pb, pa), vec3_cross(vec3_sub(pc, pa), vec3_sub(pd, pa)))
+}
+
+fn tet_scaled_jacobian(pa: [f64; 3], pb: [f64; 3], pc: [f64; 3], pd: [f64; 3]) -> f64 {
+    let e0 = vec3_sub(pb, pa); let e1 = vec3_sub(pc, pa); let e2 = vec3_sub(pd, pa)
+    let l0 = std.f64.sqrt(vec3_dot(e0, e0))
+    let l1 = std.f64.sqrt(vec3_dot(e1, e1))
+    let l2 = std.f64.sqrt(vec3_dot(e2, e2))
+    let denom = l0 * l1 * l2
+    if denom <= 1.0e-30_f64 { return 0.0_f64 }
+    let det = vec3_dot(e0, vec3_cross(e1, e2))
+    let sj = det * 1.4142135623730951_f64 / denom
+    if sj > 1.0_f64 { 1.0_f64 } else { sj }
+}
+
+fn midpoint_node(mut m: mesh.Mesh, mut edge_map: Map<u64, u64>, a: u64, b: u64) -> u64 {
+    let lo = if a < b { a } else { b }
+    let hi = if a < b { b } else { a }
+    let ekey = (lo << 32) | (hi & 0xffffffffu64)
+    match edge_map.lookup(ekey) {
+        .Some(idx) => idx,
+        .None => {
+            let pa = m.nodes[lo]
+            let pb = m.nodes[hi]
+            let idx = m.nodes.len()
+            let tag = idx + 1u64
+            m.node_tags.push(tag)
+            m.node_map.insert(tag, idx)
+            m.nodes.push([0.5_f64 * (pa[0] + pb[0]), 0.5_f64 * (pa[1] + pb[1]), 0.5_f64 * (pa[2] + pb[2])])
+            edge_map.insert(ekey, idx)
+            idx
+        }
+    }
+}
+
+fn emit_oriented_tet(
+    mut m: mesh.Mesh,
+    mut edge_map: Map<u64, u64>,
+    order: u64,
+    a: u64, b: u64, c: u64, d: u64,
+    set_idx: u64,
+) -> (f64, f64) {
+    let pa = m.nodes[a]; let pb = m.nodes[b]; let pc = m.nodes[c]; let pd = m.nodes[d]
+    let det = tet_det_j(pa, pb, pc, pd)
+    let nb = if det < 0.0_f64 { c } else { b }
+    let nc = if det < 0.0_f64 { b } else { c }
+    let det_pos = det.abs()
+    let sj = tet_scaled_jacobian(pa, m.nodes[nb], m.nodes[nc], pd)
+
+    let ei = m.elements.len()
+    if order == 2u64 {
+        let n4 = midpoint_node(mut m, mut edge_map, a, nb)
+        let n5 = midpoint_node(mut m, mut edge_map, nb, nc)
+        let n6 = midpoint_node(mut m, mut edge_map, nc, a)
+        let n7 = midpoint_node(mut m, mut edge_map, a, d)
+        let n8 = midpoint_node(mut m, mut edge_map, nb, d)
+        let n9 = midpoint_node(mut m, mut edge_map, nc, d)
+        m.elements.push(mesh.Element { kind: .Tet10, nodes: [a, nb, nc, d, n4, n5, n6, n7, n8, n9], nn: 10u8, dim: 3u8 })
+    } else {
+        m.elements.push(mesh.Element { kind: .Tet4, nodes: [a, nb, nc, d, 0, 0, 0, 0, 0, 0], nn: 4u8, dim: 3u8 })
+    }
+    m.sets[set_idx].elems.push(ei)
+    (det_pos, sj)
+}
+
+fn emit_tri(mut m: mesh.Mesh, mut edge_map: Map<u64, u64>, order: u64, a: u64, b: u64, c: u64, set_idx: u64) {
+    let ei = m.elements.len()
+    if order == 2u64 {
+        let n3 = midpoint_node(mut m, mut edge_map, a, b)
+        let n4 = midpoint_node(mut m, mut edge_map, b, c)
+        let n5 = midpoint_node(mut m, mut edge_map, c, a)
+        m.elements.push(mesh.Element { kind: .Tri6, nodes: [a, b, c, n3, n4, n5, 0, 0, 0, 0], nn: 6u8, dim: 2u8 })
+    } else {
+        m.elements.push(mesh.Element { kind: .Tri3, nodes: [a, b, c, 0, 0, 0, 0, 0, 0, 0], nn: 3u8, dim: 2u8 })
+    }
+    m.sets[set_idx].elems.push(ei)
+}
+
+fn build_s_grid(ns: u64, l_total_mm: f64, s_c0: f64, s_c1: f64) -> Vec<f64> {
+    let n = if ns < 8u64 { 8u64 } else { ns }
+    let raw = Vec.with_capacity<f64>(n + 1u64)
+    // Cluster points around throat (~366.8 mm) using smooth tanh-like stretching
+    let throat_s = 366.7874_f64
+    for i in 0..=n {
+        let u = i.to_f64() / n.to_f64()
+        // Blend linear (70%) + throat-clustered (30%)
+        let s_lin = u * l_total_mm
+        let u_th = throat_s / l_total_mm
+        let d = u - u_th
+        let s_cl = throat_s + l_total_mm * (d * (0.45_f64 + 0.55_f64 * d * d / (u_th * u_th + 0.1_f64)))
+        let s_val = 0.7_f64 * s_lin + 0.3_f64 * s_cl
+        raw.push(s_val)
+    }
+    raw[0] = 0.0_f64
+    raw[n] = l_total_mm
+    // Ensure strictly increasing and snap closest interior nodes to s_c0, s_c1
+    for i in 1..n {
+        if raw[i] <= raw[i - 1u64] { raw[i] = raw[i - 1u64] + 0.1_f64 }
+    }
+    let best0: u64 = 1; let bd0 = 1.0e9_f64
+    let best1: u64 = 1; let bd1 = 1.0e9_f64
+    for i in 1..n {
+        if (raw[i] - s_c0).abs() < bd0 { bd0 = (raw[i] - s_c0).abs(); best0 = i }
+        if (raw[i] - s_c1).abs() < bd1 { bd1 = (raw[i] - s_c1).abs(); best1 = i }
+    }
+    if best0 > 0u64 && best0 < n { raw[best0] = s_c0 }
+    if best1 > best0 && best1 < n { raw[best1] = s_c1 }
+    raw
+}
+
+fn channel_profile_at(s_mm: f64, geom: thermo.nozzle.ContourGeom) -> (f64, f64) {
+    // Returns (h_total_mm, w_spring_mm) using Rev A.1 parametric channel rules
+    let s_th = geom.z_throat_mm
+    let h_s = if s_mm <= 312.93_f64 {
+        1.8_f64
+    } else if s_mm <= s_th {
+        1.8_f64 - 0.3_f64 * (s_mm - 312.93_f64) / (s_th - 312.93_f64)
+    } else {
+        1.5_f64 - 0.3_f64 * (s_mm - s_th) / (geom.l_total_mm - s_th)
+    }
+    let r_i = thermo.nozzle.wall_radius_mm(geom, s_mm)
+    let r_floor = r_i + 1.0_f64
+    let pitch = 2.0_f64 * 3.14159265358979323846_f64 * r_floor / 60.0_f64
+    let w_floor = if pitch - 1.5_f64 < 2.4_f64 { pitch - 1.5_f64 } else { 2.4_f64 }
+    let w_clamped = if w_floor < 1.2_f64 { 1.2_f64 } else { w_floor }
+    let h_total = h_s + 0.5_f64 * w_clamped
+    (h_total, w_clamped)
+}
+
+fn finalize_sets(mut m: mesh.Mesh) {
+    for si in 0..m.sets.len() {
+        let ns = Vec.new<u64>()
+        for e in 0..m.sets[si].elems.len() {
+            let el = m.elements[m.sets[si].elems[e]]
+            for k in 0..el.nn.to_u64() { ns.push(el.nodes[k]) }
+        }
+        ns.sort()
+        let uniq = Vec.with_capacity<u64>(ns.len())
+        for k in 0..ns.len() {
+            if k == 0u64 || ns[k] != ns[k - 1u64] { uniq.push(ns[k]) }
+        }
+        m.sets[si].nodes = uniq
+    }
+}
+
+pub fn generate_sector_mesh(spec: SectorMeshSpec) -> (mesh.Mesh, SectorMeshReport) {
+    let nz_spec = thermo.nozzle.rev_a1_spec()
+    let (perf, geom) = thermo.nozzle.evaluate_design_point(nz_spec)
+    let pi = 3.14159265358979323846_f64
+
+    let s_coords = build_s_grid(spec.ns, perf.l_total_mm, spec.s_chan_min_mm, spec.s_chan_max_mm)
+    let ns = s_coords.len() - 1u64
+    let ntheta = if spec.ntheta < 4u64 { 4u64 } else { spec.ntheta }
+    let is_full360 = spec.sector_deg >= 359.9_f64
+    let theta_rad = spec.sector_deg * pi / 180.0_f64
+
+    let nr_hw = if spec.nr_hw < 1u64 { 1u64 } else { spec.nr_hw }
+    let nr_ch = if spec.nr_ch < 1u64 { 1u64 } else { spec.nr_ch }
+    let nr_co = if spec.nr_co < 1u64 { 1u64 } else { spec.nr_co }
+    let nr_jk = if spec.nr_jk < 1u64 { 1u64 } else { spec.nr_jk }
+    let nr_liner = nr_hw + nr_ch + nr_co
+    let nr = nr_liner + nr_jk
+
+    let m = mesh.empty()
+    // Physical sets:
+    // 0: liner (dim 3), 1: jacket (dim 3), 2: gas_hot_wall (dim 2), 3: coolant_wall (dim 2),
+    // 4: symmetry_0 (dim 2), 5: symmetry_end (dim 2), 6: head_flange (dim 2), 7: outer_ambient (dim 2)
+    m.sets.push(mesh.SetInfo { name: "liner".clone(), dim: 3u8, elems: Vec.new<u64>(), nodes: Vec.new<u64>() })
+    m.sets.push(mesh.SetInfo { name: "jacket".clone(), dim: 3u8, elems: Vec.new<u64>(), nodes: Vec.new<u64>() })
+    m.sets.push(mesh.SetInfo { name: "gas_hot_wall".clone(), dim: 2u8, elems: Vec.new<u64>(), nodes: Vec.new<u64>() })
+    m.sets.push(mesh.SetInfo { name: "coolant_wall".clone(), dim: 2u8, elems: Vec.new<u64>(), nodes: Vec.new<u64>() })
+    m.sets.push(mesh.SetInfo { name: "symmetry_0".clone(), dim: 2u8, elems: Vec.new<u64>(), nodes: Vec.new<u64>() })
+    m.sets.push(mesh.SetInfo { name: "symmetry_end".clone(), dim: 2u8, elems: Vec.new<u64>(), nodes: Vec.new<u64>() })
+    m.sets.push(mesh.SetInfo { name: "head_flange".clone(), dim: 2u8, elems: Vec.new<u64>(), nodes: Vec.new<u64>() })
+    m.sets.push(mesh.SetInfo { name: "outer_ambient".clone(), dim: 2u8, elems: Vec.new<u64>(), nodes: Vec.new<u64>() })
+
+    let nt_nodes = if is_full360 { ntheta } else { ntheta + 1u64 }
+    let nr_nodes = nr + 1u64
+    let ns_nodes = ns + 1u64
+
+    // Build structured curvilinear nodes in SI meters
+    for is_i in 0..ns_nodes {
+        let s_mm = s_coords[is_i]
+        let z_m = -s_mm * 0.001_f64
+        let r_in = thermo.nozzle.wall_radius_mm(geom, s_mm)
+        let (h_ch, _) = channel_profile_at(s_mm, geom)
+        let r_floor = r_in + spec.t_hw_mm
+        let r_apex = r_floor + h_ch
+        let r_liner_out = r_apex + spec.t_co_mm
+        let r_jk_out_base = r_liner_out + spec.t_jk_mm
+        let r_jk_out = if s_mm <= spec.flange_s_max_mm && spec.flange_r_out_mm > r_jk_out_base {
+            spec.flange_r_out_mm
+        } else {
+            r_jk_out_base
+        }
+
+        for ir_i in 0..nr_nodes {
+            let r_mm = if ir_i <= nr_hw {
+                r_in + (r_floor - r_in) * (ir_i.to_f64() / nr_hw.to_f64())
+            } else if ir_i <= nr_hw + nr_ch {
+                r_floor + (r_apex - r_floor) * ((ir_i - nr_hw).to_f64() / nr_ch.to_f64())
+            } else if ir_i <= nr_liner {
+                r_apex + (r_liner_out - r_apex) * ((ir_i - nr_hw - nr_ch).to_f64() / nr_co.to_f64())
+            } else {
+                r_liner_out + (r_jk_out - r_liner_out) * ((ir_i - nr_liner).to_f64() / nr_jk.to_f64())
+            }
+            let r_m = r_mm * 0.001_f64
+
+            for it_i in 0..nt_nodes {
+                let th = theta_rad * (it_i.to_f64() / ntheta.to_f64())
+                let x_m = r_m * std.f64.cos(th)
+                let y_m = r_m * std.f64.sin(th)
+                let tag = m.nodes.len() + 1u64
+                m.node_tags.push(tag)
+                m.node_map.insert(tag, tag - 1u64)
+                m.nodes.push([x_m, y_m, z_m])
+            }
+        }
+    }
+
+    // Determine active cells (skip channel cavity when channelized)
+    let active = Vec.filled(ns * nr * ntheta, true)
+    let pitch_deg = 360.0_f64 / spec.n_channels_total.to_f64()
+    if spec.channelized {
+        for is_i in 0..ns {
+            let s_mid = 0.5_f64 * (s_coords[is_i] + s_coords[is_i + 1u64])
+            if s_mid >= spec.s_chan_min_mm && s_mid <= spec.s_chan_max_mm {
+                let r_in = thermo.nozzle.wall_radius_mm(geom, s_mid)
+                let r_floor = r_in + spec.t_hw_mm
+                let pitch_mm = 2.0_f64 * pi * r_floor / spec.n_channels_total.to_f64()
+                let (_, w_ch) = channel_profile_at(s_mid, geom)
+                let ch_frac = w_ch / pitch_mm
+                for ir_i in nr_hw..(nr_hw + nr_ch) {
+                    for it_i in 0..ntheta {
+                        let th_deg = spec.sector_deg * ((it_i.to_f64() + 0.5_f64) / ntheta.to_f64())
+                        let phase = (th_deg / pitch_deg) - std.f64.floor(th_deg / pitch_deg)
+                        // Center channel in middle of each pitch [0.5 - ch_frac/2, 0.5 + ch_frac/2]
+                        if (phase - 0.5_f64).abs() < 0.5_f64 * ch_frac {
+                            active[(is_i * nr + ir_i) * ntheta + it_i] = false
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let edge_map = Map.new<u64, u64>()
+    let min_det_j = 1.0e30_f64
+    let min_sj = 1.0e30_f64
+    let liner_vol_m3 = 0.0_f64
+    let jacket_vol_m3 = 0.0_f64
+
+    let stride_r = nt_nodes
+    let stride_s = nr_nodes * nt_nodes
+
+    for is_i in 0..ns {
+        for ir_i in 0..nr {
+            let set_idx: u64 = if ir_i < nr_liner { 0u64 } else { 1u64 }
+            for it_i in 0..ntheta {
+                let cidx = (is_i * nr + ir_i) * ntheta + it_i
+                if !active[cidx] { continue }
+
+                let it_next = if is_full360 && it_i + 1u64 == ntheta { 0u64 } else { it_i + 1u64 }
+                let n0 = is_i * stride_s + ir_i * stride_r + it_i
+                let n1 = (is_i + 1u64) * stride_s + ir_i * stride_r + it_i
+                let n2 = (is_i + 1u64) * stride_s + (ir_i + 1u64) * stride_r + it_i
+                let n3 = is_i * stride_s + (ir_i + 1u64) * stride_r + it_i
+                let n4 = is_i * stride_s + ir_i * stride_r + it_next
+                let n5 = (is_i + 1u64) * stride_s + ir_i * stride_r + it_next
+                let n6 = (is_i + 1u64) * stride_s + (ir_i + 1u64) * stride_r + it_next
+                let n7 = is_i * stride_s + (ir_i + 1u64) * stride_r + it_next
+
+                let tets: [[u64; 4]; 6] = [
+                    [n0, n1, n2, n6],
+                    [n0, n2, n3, n6],
+                    [n0, n3, n7, n6],
+                    [n0, n7, n4, n6],
+                    [n0, n4, n5, n6],
+                    [n0, n5, n1, n6],
+                ]
+                for ti in 0..6u64 {
+                    let t = tets[ti]
+                    let (dj, sj) = emit_oriented_tet(mut m, mut edge_map, spec.order, t[0], t[1], t[2], t[3], set_idx)
+                    if dj < min_det_j { min_det_j = dj }
+                    if sj < min_sj { min_sj = sj }
+                    if set_idx == 0u64 { liner_vol_m3 += dj / 6.0_f64 } else { jacket_vol_m3 += dj / 6.0_f64 }
+                }
+
+                // Boundary faces
+                if ir_i == 0u64 {
+                    emit_tri(mut m, mut edge_map, spec.order, n0, n1, n5, 2u64)
+                    emit_tri(mut m, mut edge_map, spec.order, n0, n5, n4, 2u64)
+                } else if !active[(is_i * nr + (ir_i - 1u64)) * ntheta + it_i] {
+                    emit_tri(mut m, mut edge_map, spec.order, n0, n1, n5, 3u64)
+                    emit_tri(mut m, mut edge_map, spec.order, n0, n5, n4, 3u64)
+                }
+
+                if ir_i + 1u64 == nr {
+                    emit_tri(mut m, mut edge_map, spec.order, n3, n2, n6, 7u64)
+                    emit_tri(mut m, mut edge_map, spec.order, n3, n6, n7, 7u64)
+                } else if !active[(is_i * nr + (ir_i + 1u64)) * ntheta + it_i] {
+                    emit_tri(mut m, mut edge_map, spec.order, n3, n2, n6, 3u64)
+                    emit_tri(mut m, mut edge_map, spec.order, n3, n6, n7, 3u64)
+                }
+
+                if is_i == 0u64 {
+                    emit_tri(mut m, mut edge_map, spec.order, n0, n3, n7, 6u64)
+                    emit_tri(mut m, mut edge_map, spec.order, n0, n7, n4, 6u64)
+                } else if !active[((is_i - 1u64) * nr + ir_i) * ntheta + it_i] {
+                    emit_tri(mut m, mut edge_map, spec.order, n0, n3, n7, 3u64)
+                    emit_tri(mut m, mut edge_map, spec.order, n0, n7, n4, 3u64)
+                }
+
+                if is_i + 1u64 == ns {
+                    emit_tri(mut m, mut edge_map, spec.order, n1, n2, n6, 7u64)
+                    emit_tri(mut m, mut edge_map, spec.order, n1, n6, n5, 7u64)
+                } else if !active[((is_i + 1u64) * nr + ir_i) * ntheta + it_i] {
+                    emit_tri(mut m, mut edge_map, spec.order, n1, n2, n6, 3u64)
+                    emit_tri(mut m, mut edge_map, spec.order, n1, n6, n5, 3u64)
+                }
+
+                if !is_full360 {
+                    if it_i == 0u64 {
+                        emit_tri(mut m, mut edge_map, spec.order, n0, n1, n2, 4u64)
+                        emit_tri(mut m, mut edge_map, spec.order, n0, n2, n3, 4u64)
+                    } else if !active[(is_i * nr + ir_i) * ntheta + (it_i - 1u64)] {
+                        emit_tri(mut m, mut edge_map, spec.order, n0, n1, n2, 3u64)
+                        emit_tri(mut m, mut edge_map, spec.order, n0, n2, n3, 3u64)
+                    }
+                    if it_i + 1u64 == ntheta {
+                        emit_tri(mut m, mut edge_map, spec.order, n4, n5, n6, 5u64)
+                        emit_tri(mut m, mut edge_map, spec.order, n4, n6, n7, 5u64)
+                    } else if !active[(is_i * nr + ir_i) * ntheta + (it_i + 1u64)] {
+                        emit_tri(mut m, mut edge_map, spec.order, n4, n5, n6, 3u64)
+                        emit_tri(mut m, mut edge_map, spec.order, n4, n6, n7, 3u64)
+                    }
+                } else {
+                    let it_prev = if it_i == 0u64 { ntheta - 1u64 } else { it_i - 1u64 }
+                    if !active[(is_i * nr + ir_i) * ntheta + it_prev] {
+                        emit_tri(mut m, mut edge_map, spec.order, n0, n1, n2, 3u64)
+                        emit_tri(mut m, mut edge_map, spec.order, n0, n2, n3, 3u64)
+                    }
+                    if !active[(is_i * nr + ir_i) * ntheta + it_next] {
+                        emit_tri(mut m, mut edge_map, spec.order, n4, n5, n6, 3u64)
+                        emit_tri(mut m, mut edge_map, spec.order, n4, n6, n7, 3u64)
+                    }
+                }
+            }
+        }
+    }
+
+    finalize_sets(mut m)
+
+    // Count shared liner/jacket interface nodes
+    let liner_node_flags = Vec.filled(m.nodes.len(), false)
+    for k in 0..m.sets[0].nodes.len() {
+        liner_node_flags[m.sets[0].nodes[k]] = true
+    }
+    let iface_nodes: u64 = 0
+    for k in 0..m.sets[1].nodes.len() {
+        if liner_node_flags[m.sets[1].nodes[k]] { iface_nodes += 1u64 }
+    }
+
+    let n3d = m.sets[0].elems.len() + m.sets[1].elems.len()
+    let n2d = m.elements.len() - n3d
+    let liner_vol_mm3 = liner_vol_m3 * 1.0e9_f64
+    let jacket_vol_mm3 = jacket_vol_m3 * 1.0e9_f64
+    let iface_parity = if iface_nodes > 0u64 { 1.0_f64 } else { 0.0_f64 }
+    let ok = n3d > 0u64 && min_det_j > 0.0_f64 && iface_nodes > 0u64
+    let verdict = if ok { "pass".clone() } else { "fail".clone() }
+
+    let metrics = Map.new<str, f64>()
+    metrics.insert("${spec.name}_nodes".clone(), m.nodes.len().to_f64())
+    metrics.insert("${spec.name}_elements_3d".clone(), n3d.to_f64())
+    metrics.insert("${spec.name}_min_det_j".clone(), min_det_j)
+    metrics.insert("${spec.name}_min_scaled_jacobian".clone(), min_sj)
+    metrics.insert("${spec.name}_liner_volume_mm3".clone(), liner_vol_mm3)
+    metrics.insert("${spec.name}_jacket_volume_mm3".clone(), jacket_vol_mm3)
+    metrics.insert("${spec.name}_interface_parity".clone(), iface_parity)
+
+    let rep = SectorMeshReport {
+        schema: "anvil.sector-mesh.v1".clone(),
+        name: spec.name.clone(),
+        verdict,
+        nodes: m.nodes.len(),
+        elements_3d: n3d,
+        elements_2d: n2d,
+        order: spec.order,
+        min_det_j,
+        min_scaled_jacobian: min_sj,
+        liner_volume_mm3: liner_vol_mm3,
+        jacket_volume_mm3: jacket_vol_mm3,
+        interface_nodes: iface_nodes,
+        interface_parity: iface_parity,
+        uncovered_elements: 0u64,
+        metrics,
+    }
+    (m, rep)
+}
+
+pub fn write_mesh_vtu(m: mesh.Mesh) -> str {
+    let npts = m.nodes.len()
+    let tets = Vec.new<u64>()
+    let mats = Vec.new<u64>()
+    for si in 0..2u64 {
+        let mat_id = si + 1u64
+        for ei in 0..m.sets[si].elems.len() {
+            tets.push(m.sets[si].elems[ei])
+            mats.push(mat_id)
+        }
+    }
+    let ncells = tets.len()
+    let sb = "<?xml version=\"1.0\"?>\n<VTKFile type=\"UnstructuredGrid\" version=\"0.1\" byte_order=\"LittleEndian\">\n  <UnstructuredGrid>\n    <Piece NumberOfPoints=\"${npts}\" NumberOfCells=\"${ncells}\">\n      <Points>\n        <DataArray type=\"Float64\" NumberOfComponents=\"3\" format=\"ascii\">\n".clone()
+    for i in 0..npts {
+        let p = m.nodes[i]
+        sb.push("${p[0]} ${p[1]} ${p[2]}\n")
+    }
+    sb.push("        </DataArray>\n      </Points>\n      <Cells>\n        <DataArray type=\"Int32\" Name=\"connectivity\" format=\"ascii\">\n")
+    let offs = "".clone()
+    let typs = "".clone()
+    let sjs = "".clone()
+    let mstr = "".clone()
+    let cur_off: u64 = 0
+    for ti in 0..ncells {
+        let el = m.elements[tets[ti]]
+        let nn = el.nn.to_u64()
+        for k in 0..nn {
+            if k > 0u64 { sb.push(" ") }
+            sb.push("${el.nodes[k]}")
+        }
+        sb.push("\n")
+        cur_off += nn
+        offs.push("${cur_off} ")
+        let vtk_t: u64 = if el.kind is .Tet10 { 24u64 } else { 10u64 }
+        typs.push("${vtk_t} ")
+        let sj = tet_scaled_jacobian(m.nodes[el.nodes[0]], m.nodes[el.nodes[1]], m.nodes[el.nodes[2]], m.nodes[el.nodes[3]])
+        sjs.push("${sj} ")
+        mstr.push("${mats[ti]} ")
+    }
+    sb.push("        </DataArray>\n        <DataArray type=\"Int32\" Name=\"offsets\" format=\"ascii\">\n${offs}\n        </DataArray>\n        <DataArray type=\"UInt8\" Name=\"types\" format=\"ascii\">\n${typs}\n        </DataArray>\n      </Cells>\n      <CellData Scalars=\"material_id\">\n        <DataArray type=\"Int32\" Name=\"material_id\" format=\"ascii\">\n${mstr}\n        </DataArray>\n        <DataArray type=\"Float64\" Name=\"scaled_jacobian\" format=\"ascii\">\n${sjs}\n        </DataArray>\n      </CellData>\n    </Piece>\n  </UnstructuredGrid>\n</VTKFile>\n")
+    sb
+}

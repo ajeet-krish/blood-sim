@@ -20,7 +20,7 @@ fn err_envelope(move e: CliError) -> str {
 pub struct Parsed { pub verb: str, pub pos: Vec<str>, pub opts: Map<str, str>, pub flags: Map<str, bool> }
 
 fn is_value_flag(name: str) -> bool {
-    name == "out" || name == "profile" || name == "lease-file" || name == "nx" || name == "ny" || name == "nz" || name == "format" || name == "kind" || name == "size" || name == "min-size" || name == "order"
+    name == "out" || name == "profile" || name == "lease-file" || name == "nx" || name == "ny" || name == "nz" || name == "format" || name == "kind" || name == "size" || name == "min-size" || name == "order" || name == "n-channels" || name == "t-wall" || name == "csv" || name == "vtu" || name == "report"
 }
 
 fn parse_args(args: Vec<str>) -> Parsed {
@@ -104,9 +104,12 @@ fn route(ps: Parsed) -> Result<str, CliError> needs { std.sys.Fs, std.sys.Stdio,
     if v == "check" { return handle_check(ps) }
     if v == "plan" { return handle_plan(ps) }
     if v == "run" { return handle_run(ps) }
+    if v == "step-audit" { return handle_step_audit(ps) }
+    if v == "step-sections" { return handle_step_sections(ps) }
+    if v == "sector-mesh" { return handle_sector_mesh(ps) }
     if v == "mcp" { return serve_mcp() }
     if v == "help" || v == "--help" || v == "-h" || v.len() == 0 {
-        return .Ok("{\"schema\":\"anvil.help.v2\",\"product\":\"anvil\",\"verbs\":[\"version\",\"capabilities\",\"doctor\",\"inspect\",\"check\",\"plan\",\"run\",\"mcp\",\"help\"]}".clone())
+        return .Ok("{\"schema\":\"anvil.help.v2\",\"product\":\"anvil\",\"verbs\":[\"version\",\"capabilities\",\"doctor\",\"inspect\",\"check\",\"plan\",\"run\",\"step-audit\",\"step-sections\",\"sector-mesh\",\"mcp\",\"help\"]}".clone())
     }
     .Err(bad_err("usage_error".clone(), "unknown command '${v}'".clone(), .Some("argv[0]".clone()), .Some("run anvil help".clone()), 2))
 }
@@ -304,6 +307,60 @@ fn handle_run(ps: Parsed) -> Result<str, CliError> needs { std.sys.Fs, std.sys.P
         min_scaled_jacobian: qsum.min_scaled_jacobian, max_aspect_ratio: qsum.max_aspect_ratio,
         bodies: bodies_count, detected_contacts: contacts_count, out_path,
     }))
+}
+
+fn handle_step_audit(ps: Parsed) -> Result<str, CliError> needs { std.sys.Fs } {
+    if ps.pos.len() == 0u64 {
+        return .Err(bad_err("usage_error".clone(), "usage: anvil step-audit <file.step> [--out <report.json>]".clone(), .Some("argv[1]".clone()), .None, 2))
+    }
+    let path = ps.pos[0].clone()
+    let raw = fs_read_text(path.clone())?
+    let rep = anvil.step_brep.audit_step_text(path, raw)
+    let j = std.json.encode(rep)
+    if get_opt(ps, "out") is .Some(op) { fs_write_text(op, j.clone())? }
+    .Ok(j)
+}
+
+fn handle_step_sections(ps: Parsed) -> Result<str, CliError> needs { std.sys.Fs } {
+    if ps.pos.len() == 0u64 {
+        return .Err(bad_err("usage_error".clone(), "usage: anvil step-sections <file.step> [--n-channels 60] [--t-wall 1.0] [--out <geom.json>] [--csv <geom.csv>]".clone(), .Some("argv[1]".clone()), .None, 2))
+    }
+    let path = ps.pos[0].clone()
+    let n_ch = parse_u64_opt(ps, "n-channels", 60u64)
+    let t_hw = match get_opt(ps, "t-wall") {
+        .Some(s) => try { std.num.parse_f64(s)? } catch { _ => 1.0_f64 },
+        .None => 1.0_f64,
+    }
+    let raw = fs_read_text(path.clone())?
+    let rep = match anvil.step_brep.extract_channel_sections(path, raw, n_ch, t_hw) {
+        .Ok(r) => r,
+        .Err(e) => return .Err(bad_err("step_sections_error".clone(), e, .Some("geometry".clone()), .None, 2)),
+    }
+    let j = std.json.encode(rep.clone())
+    if get_opt(ps, "out") is .Some(op) { fs_write_text(op, j.clone())? }
+    if get_opt(ps, "csv") is .Some(cp) { fs_write_text(cp, anvil.step_brep.channel_csv_text(rep))? }
+    .Ok(j)
+}
+
+fn handle_sector_mesh(ps: Parsed) -> Result<str, CliError> needs { std.sys.Fs } {
+    if ps.pos.len() == 0u64 {
+        return .Err(bad_err("usage_error".clone(), "usage: anvil sector-mesh <spec.json> --out <out.msh> [--vtu <out.vtu>] [--report <report.json>]".clone(), .Some("argv[1]".clone()), .None, 2))
+    }
+    let spec_raw = fs_read_text(ps.pos[0].clone())?
+    let spec = try { std.json.decode<anvil.revolved_mesher.SectorMeshSpec>(spec_raw)? } catch { _ => return .Err(bad_err("schema_error".clone(), "invalid SectorMeshSpec JSON".clone(), .Some("spec".clone()), .None, 2)) }
+    let (m, rep) = anvil.revolved_mesher.generate_sector_mesh(spec)
+    if rep.verdict != "pass" {
+        return .Err(bad_err("verification_failed".clone(), "sector-mesh quality gate failed (min_det_j=${rep.min_det_j})".clone(), .Some("quality_gates".clone()), .None, 8))
+    }
+    if get_opt(ps, "out") is .Some(op) {
+        fs_write_text(op, anvil.mesher.write_msh41(m.clone()))?
+    }
+    if get_opt(ps, "vtu") is .Some(vp) {
+        fs_write_text(vp, anvil.revolved_mesher.write_mesh_vtu(m))?
+    }
+    let j = std.json.encode(rep)
+    if get_opt(ps, "report") is .Some(rp) { fs_write_text(rp, j.clone())? }
+    .Ok(j)
 }
 
 fn serve_mcp() -> Result<str, CliError> needs { std.sys.Stdio, std.sys.Process } {

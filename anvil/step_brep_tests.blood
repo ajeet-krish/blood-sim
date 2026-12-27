@@ -120,3 +120,19 @@ test "test_split_connected_bodies_and_contact_detection" {
     assert pairs[0].min_gap < 1.0e-9_f64
     assert pairs[0].pair_nodes == 4u64
 }
+
+test "test_step_audit_and_channel_sections" {
+    let text = synthetic_step_box()
+    let aud = anvil.step_brep.audit_step_text("box.step".clone(), text.clone())
+    assert aud.vertex_count == 8u64
+    assert aud.plane_count == 1u64
+
+    let sec_res = anvil.step_brep.extract_channel_sections("box.step".clone(), text, 60u64, 1.0_f64)
+    match sec_res {
+        .Ok(rep) => {
+            assert rep.sections_from_step == 2u64
+            assert (rep.integrated_volume_mm3 - 2000.0_f64).abs() < 1.0e-6_f64
+        },
+        .Err(_) => { assert false },
+    }
+}

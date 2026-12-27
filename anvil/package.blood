@@ -6,5 +6,6 @@ Package {
         Dep { name: "contract" },
         Dep { name: "mesh" },
         Dep { name: "guard" },
+        Dep { name: "thermo" },
     ]
 }
