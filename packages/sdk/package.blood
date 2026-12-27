@@ -8,6 +8,8 @@ Package {
         Dep { name: "mesh" },
         Dep { name: "exchange" },
         Dep { name: "guard" },
+        Dep { name: "thermo" },
+        Dep { name: "plot" },
         Dep { name: "anvil" },
         Dep { name: "bloodcfd" },
         Dep { name: "crucible" },

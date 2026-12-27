@@ -53,7 +53,7 @@ fn first_pos(args: Vec<str>) -> Option<str> {
     let i: u64 = 1
     while i < args.len() {
         let a = args[i]
-        if a == "--physics" || a == "--material" || a == "--out" {
+        if a == "--physics" || a == "--material" || a == "--out" || a == "--p-bar" || a == "--t-k" || a == "--t-min" || a == "--t-max" || a == "--n" || a == "--svg" || a == "--spec" || a == "--plot-png" || a == "--plot-svg" {
             i += 2u64
             continue
         }
@@ -120,13 +120,149 @@ pub fn dispatch(args: Vec<str>) -> (str, u8) needs { std.sys.Fs, std.sys.Process
             .Err(e) => ("{\"error\":{\"code\":\"plot_error\",\"message\":\"${e}\"}}".clone(), 2u8),
         }
     }
+    if verb == "plot2d" {
+        let spec_p = match first_pos(args.clone()) {
+            .Some(p) => p,
+            .None => return ("{\"error\":{\"code\":\"usage_error\",\"message\":\"usage: blood-sim plot2d <spec.json> --out plot.png [--svg plot.svg]\"}}".clone(), 2u8),
+        }
+        let out_png = opt_after(args.clone(), "--out".clone()) ?? "chart.png".clone()
+        let out_svg = opt_after(args, "--svg".clone())
+        let raw = try { std.sys.Fs.read_text(spec_p.clone())? } catch { _ => return ("{\"error\":{\"code\":\"io_error\",\"message\":\"cannot read ${spec_p}\"}}".clone(), 2u8) }
+        let sp = try { std.json.decode<plot.chart.ChartSpec>(raw)? } catch { _ => return ("{\"error\":{\"code\":\"schema_error\",\"message\":\"invalid ChartSpec JSON\"}}".clone(), 2u8) }
+        let png_bytes = plot.chart.render_png(sp.clone())
+        let _ = try { std.sys.Fs.write(out_png.clone(), png_bytes)? } catch { _ => return ("{\"error\":{\"code\":\"io_error\",\"message\":\"cannot write ${out_png}\"}}".clone(), 2u8) }
+        if out_svg is .Some(svg_p) {
+            let svg_str = plot.chart.render_svg(sp)
+            let _ = try { std.sys.Fs.write(svg_p, std.bytes.of_str(svg_str))? } catch { _ => {} }
+        }
+        return ("{\"schema\":\"blood-sim.plot2d.v1\",\"verdict\":\"ok\",\"out_png\":\"${out_png}\"}".clone(), 0u8)
+    }
+    if verb == "parity" {
+        let paths = Vec.new<str>()
+        let i: u64 = 1
+        while i < args.len() {
+            let a = args[i]
+            if a == "--spec" || a == "--out" { i += 2u64; continue }
+            if !a.starts_with("-") { paths.push(a.clone()) }
+            i += 1u64
+        }
+        if paths.len() == 0u64 {
+            return ("{\"error\":{\"code\":\"usage_error\",\"message\":\"usage: blood-sim parity <actual1.json> [<actual2.json> ...] --spec <gates.json> --out <dir>\"}}".clone(), 2u8)
+        }
+        let sp_p = opt_after(args.clone(), "--spec".clone()) ?? "parity_gates.json".clone()
+        let out_d = opt_after(args, "--out".clone()) ?? "parity_out".clone()
+        return sdk.parity.run_parity(paths, sp_p, out_d)
+    }
+    if verb == "thermo-ch4" {
+        let p_bar = match opt_after(args.clone(), "--p-bar".clone()) { .Some(s) => try { std.num.parse_f64(s)? } catch { _ => 80.0_f64 }, .None => 80.0_f64 }
+        let t_k = match opt_after(args, "--t-k".clone()) { .Some(s) => try { std.num.parse_f64(s)? } catch { _ => 120.0_f64 }, .None => 120.0_f64 }
+        return match thermo.methane.state_pt(p_bar * 1.0e5_f64, t_k) {
+            .Ok(st) => (std.json.encode(st), 0u8),
+            .Err(e) => ("{\"error\":{\"code\":\"thermo_error\",\"message\":\"${e}\"}}".clone(), 2u8),
+        }
+    }
+    if verb == "thermo-sweep" {
+        let p_bar = match opt_after(args.clone(), "--p-bar".clone()) { .Some(s) => try { std.num.parse_f64(s)? } catch { _ => 80.0_f64 }, .None => 80.0_f64 }
+        let t_min = match opt_after(args.clone(), "--t-min".clone()) { .Some(s) => try { std.num.parse_f64(s)? } catch { _ => 115.0_f64 }, .None => 115.0_f64 }
+        let t_max = match opt_after(args.clone(), "--t-max".clone()) { .Some(s) => try { std.num.parse_f64(s)? } catch { _ => 700.0_f64 }, .None => 700.0_f64 }
+        let n_pts = match opt_after(args.clone(), "--n".clone()) { .Some(s) => try { std.num.parse_u64(s)? } catch { _ => 100u64 }, .None => 100u64 }
+        let out_j = opt_after(args.clone(), "--out".clone()) ?? "ch4_sweep.json".clone()
+        let plot_png = opt_after(args.clone(), "--plot-png".clone())
+        let plot_svg = opt_after(args, "--plot-svg".clone())
+
+        let p_pa = p_bar * 1.0e5_f64
+        let xs = Vec.new<f64>()
+        let rhos = Vec.new<f64>()
+        let cps = Vec.new<f64>()
+        let states = Vec.new<thermo.methane.MethaneState>()
+        let denom = if n_pts > 1u64 { (n_pts - 1u64).to_f64() } else { 1.0_f64 }
+        for i in 0..n_pts {
+            let t = t_min + (t_max - t_min) * (i.to_f64() / denom)
+            if thermo.methane.state_pt(p_pa, t) is .Ok(st) {
+                xs.push(t)
+                rhos.push(st.rho_kg_m3)
+                cps.push(st.cp_j_kgk)
+                states.push(st)
+            }
+        }
+        let t_pc = thermo.methane.pseudocritical_t_k(p_pa)
+        let st_pc = match thermo.methane.state_pt(p_pa, t_pc) { .Ok(s) => s, .Err(_) => states[0] }
+        let st_120 = match thermo.methane.state_pt(p_pa, 120.0_f64) { .Ok(s) => s, .Err(_) => states[0] }
+        let j_out = "{\"schema\":\"blood-sim.ch4-sweep.v1\",\"p_bar\":${p_bar},\"t_pc_k\":${t_pc},\"rho_pc_kg_m3\":${st_pc.rho_kg_m3},\"cp_pc_j_kgk\":${st_pc.cp_j_kgk},\"metrics\":{\"ch4_120k_rho_kg_m3\":${st_120.rho_kg_m3},\"ch4_120k_cp_j_kgk\":${st_120.cp_j_kgk},\"ch4_pc_t_k\":${t_pc},\"ch4_pc_cp_j_kgk\":${st_pc.cp_j_kgk},\"ch4_pc_rho_kg_m3\":${st_pc.rho_kg_m3}},\"states\":${std.json.encode(states)}}".clone()
+        let _ = try { std.sys.Fs.write(out_j.clone(), std.bytes.of_str(j_out))? } catch { _ => {} }
+
+        if plot_png is .Some(pp) {
+            let s1 = plot.chart.SeriesSpec { name: "Density (kg/m3)".clone(), x: xs.clone(), y: rhos, color: "#2563eb".clone(), dashed: false, axis: 1u64 }
+            let s2 = plot.chart.SeriesSpec { name: "Cp (J/kgK)".clone(), x: xs, y: cps, color: "#059669".clone(), dashed: false, axis: 2u64 }
+            let cspec = plot.chart.ChartSpec {
+                title: "Supercritical CH4 at ${p_bar} bar".clone(),
+                x_label: "Temperature (K)".clone(),
+                y_label: "Density (kg/m3)".clone(),
+                y2_label: .Some("Cp (J/kgK)".clone()),
+                log_y: false, width: 960u64, height: 540u64, chart_type: "line".clone(),
+                series: [s1, s2].to_vec(), hlines: Vec.new<plot.chart.HLineSpec>(),
+            }
+            let _ = try { std.sys.Fs.write(pp, plot.chart.render_png(cspec.clone()))? } catch { _ => {} }
+            if plot_svg is .Some(sp_p) {
+                let _ = try { std.sys.Fs.write(sp_p, std.bytes.of_str(plot.chart.render_svg(cspec)))? } catch { _ => {} }
+            }
+        }
+        return ("{\"schema\":\"blood-sim.ch4-sweep.v1\",\"verdict\":\"ok\",\"points\":${states.len()},\"t_pc_k\":${t_pc},\"cp_pc_j_kgk\":${st_pc.cp_j_kgk},\"out\":\"${out_j}\"}".clone(), 0u8)
+    }
+    if verb == "nozzle-basis" {
+        let sp = match first_pos(args.clone()) {
+            .Some(p) => {
+                let raw = try { std.sys.Fs.read_text(p.clone())? } catch { _ => return ("{\"error\":{\"code\":\"io_error\",\"message\":\"cannot read ${p}\"}}".clone(), 2u8) }
+                try { std.json.decode<thermo.nozzle.NozzleSpec>(raw)? } catch { _ => return ("{\"error\":{\"code\":\"schema_error\",\"message\":\"invalid NozzleSpec JSON\"}}".clone(), 2u8) }
+            },
+            .None => thermo.nozzle.rev_a1_spec(),
+        }
+        let out_j = opt_after(args.clone(), "--out".clone()) ?? "nozzle_basis.json".clone()
+        let plot_png = opt_after(args.clone(), "--plot-png".clone())
+        let plot_svg = opt_after(args, "--plot-svg".clone())
+
+        let (perf, geom) = thermo.nozzle.evaluate_design_point(sp.clone())
+        let n_st: u64 = 160
+        let ss = Vec.new<f64>()
+        let rs = Vec.new<f64>()
+        let ms = Vec.new<f64>()
+        for i in 0..n_st {
+            let s_mm = perf.l_total_mm * (i.to_f64() / (n_st - 1u64).to_f64())
+            let r_mm = thermo.nozzle.wall_radius_mm(geom, s_mm)
+            let eps_loc = (r_mm * r_mm) / (geom.r_t_mm * geom.r_t_mm)
+            let m_loc = thermo.nozzle.mach_from_area_ratio(eps_loc, sp.gamma, s_mm > geom.z_throat_mm)
+            ss.push(s_mm)
+            rs.push(r_mm)
+            ms.push(m_loc)
+        }
+        let out_json = "{\"schema\":\"blood-sim.nozzle-basis.v1\",\"performance\":${std.json.encode(perf.clone())},\"metrics\":${std.json.encode(perf.clone())}}".clone()
+        let _ = try { std.sys.Fs.write(out_j.clone(), std.bytes.of_str(out_json.clone()))? } catch { _ => {} }
+
+        if plot_png is .Some(pp) {
+            let s1 = plot.chart.SeriesSpec { name: "Wall Radius r (mm)".clone(), x: ss.clone(), y: rs, color: "#0f172a".clone(), dashed: false, axis: 1u64 }
+            let s2 = plot.chart.SeriesSpec { name: "Isentropic Mach".clone(), x: ss, y: ms, color: "#dc2626".clone(), dashed: true, axis: 2u64 }
+            let cspec = plot.chart.ChartSpec {
+                title: "TCA Rev A.1 Nozzle Contour & 1D Mach".clone(),
+                x_label: "Axial Station s (mm)".clone(),
+                y_label: "Wall Radius r (mm)".clone(),
+                y2_label: .Some("Mach Number".clone()),
+                log_y: false, width: 960u64, height: 540u64, chart_type: "line".clone(),
+                series: [s1, s2].to_vec(), hlines: Vec.new<plot.chart.HLineSpec>(),
+            }
+            let _ = try { std.sys.Fs.write(pp, plot.chart.render_png(cspec.clone()))? } catch { _ => {} }
+            if plot_svg is .Some(sp_p) {
+                let _ = try { std.sys.Fs.write(sp_p, std.bytes.of_str(plot.chart.render_svg(cspec)))? } catch { _ => {} }
+            }
+        }
+        return (out_json, 0u8)
+    }
     let tail = Vec.with_capacity<str>(args.len())
     for i in 1..args.len() { tail.push(args[i].clone()) }
     if verb == "fea" { return delegate_bin("./build/crucible".clone(), "crucible".clone(), tail) }
     if verb == "cfd" { return delegate_bin("./build/bloodcfd".clone(), "bloodcfd".clone(), tail) }
     if verb == "mesh" { return delegate_bin("./build/anvil".clone(), "anvil".clone(), tail) }
     if verb == "help" || verb == "--help" || verb == "-h" {
-        return ("{\"schema\":\"blood-sim.help.v2\",\"product\":\"blood-sim\",\"verbs\":[\"version\",\"doctor\",\"guard\",\"init\",\"plot\",\"fea\",\"cfd\",\"mesh\",\"help\"]}".clone(), 0u8)
+        return ("{\"schema\":\"blood-sim.help.v2\",\"product\":\"blood-sim\",\"verbs\":[\"version\",\"doctor\",\"guard\",\"init\",\"plot\",\"plot2d\",\"parity\",\"thermo-ch4\",\"thermo-sweep\",\"nozzle-basis\",\"fea\",\"cfd\",\"mesh\",\"help\"]}".clone(), 0u8)
     }
     ("{\"error\":{\"code\":\"usage_error\",\"message\":\"unknown subcommand '${verb}'\"}}".clone(), 2u8)
 }

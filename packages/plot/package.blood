@@ -1,0 +1,5 @@
+Package {
+    name: "plot"
+    version: "0.2.0"
+    deps: [Dep { name: "contract" }]
+}

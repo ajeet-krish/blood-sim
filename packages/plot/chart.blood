@@ -1,0 +1,535 @@
+namespace plot.chart
+
+// Pure-Blood 2D Publication Chart Renderer (SVG + PNG)
+
+@derive(std.Json)
+pub struct HLineSpec {
+    pub value: f64
+    pub label: str
+    pub color: str
+}
+
+@derive(std.Json)
+pub struct SeriesSpec {
+    pub name: str
+    pub x: Vec<f64>
+    pub y: Vec<f64>
+    pub color: str
+    pub dashed: bool
+    pub axis: u64
+}
+
+@derive(std.Json)
+pub struct ChartSpec {
+    pub title: str
+    pub x_label: str
+    pub y_label: str
+    pub y2_label: Option<str>
+    pub log_y: bool
+    pub width: u64
+    pub height: u64
+    pub chart_type: str
+    pub series: Vec<SeriesSpec>
+    pub hlines: Vec<HLineSpec>
+}
+
+fn esc_xml(s: str) -> str {
+    let out = "".clone()
+    for i in 0..s.len() {
+        let ch = s[i..i + 1u64]
+        if ch == "&" { out.push("&amp;") }
+        else if ch == "<" { out.push("&lt;") }
+        else if ch == ">" { out.push("&gt;") }
+        else if ch == "\"" { out.push("&quot;") }
+        else { out.push(ch) }
+    }
+    out
+}
+
+fn fmt_num(v: f64) -> str {
+    if v.abs() < 1.0e-12_f64 { return "0".clone() }
+    let av = v.abs()
+    if av >= 10000.0_f64 || av < 0.01_f64 {
+        // Scientific or compact
+        let exp = std.f64.floor(std.f64.log10(av)).to_i64()
+        let mant = v / std.f64.pow(10.0_f64, exp.to_f64())
+        let m10 = (mant * 100.0_f64).round() / 100.0_f64
+        return "${m10}e${exp}".clone()
+    }
+    if av >= 100.0_f64 {
+        let r = v.round()
+        return "${r.to_i64()}".clone()
+    }
+    let r2 = (v * 100.0_f64).round() / 100.0_f64
+    "${r2}".clone()
+}
+
+fn bounds_for_axis(spec: ChartSpec, target_axis: u64, is_x: bool) -> (f64, f64) {
+    let lo = 1.0e30_f64
+    let hi = -1.0e30_f64
+    let found = false
+    for si in 0..spec.series.len() {
+        let s = spec.series[si]
+        if !is_x && s.axis != target_axis { continue }
+        let n = if s.x.len() < s.y.len() { s.x.len() } else { s.y.len() }
+        for i in 0..n {
+            let v = if is_x { s.x[i] } else { s.y[i] }
+            let vv = if !is_x && spec.log_y {
+                if v > 1.0e-30_f64 { std.f64.log10(v) } else { -30.0_f64 }
+            } else { v }
+            if !found || vv < lo { lo = vv }
+            if !found || vv > hi { hi = vv }
+            found = true
+        }
+    }
+    if !is_x && target_axis == 1u64 {
+        for hi_i in 0..spec.hlines.len() {
+            let v = spec.hlines[hi_i].value
+            let vv = if spec.log_y {
+                if v > 1.0e-30_f64 { std.f64.log10(v) } else { -30.0_f64 }
+            } else { v }
+            if !found || vv < lo { lo = vv }
+            if !found || vv > hi { hi = vv }
+            found = true
+        }
+    }
+    if !found { return (0.0_f64, 1.0_f64) }
+    if (hi - lo).abs() < 1.0e-12_f64 {
+        return (lo - 0.5_f64, hi + 0.5_f64)
+    }
+    let pad = 0.06_f64 * (hi - lo)
+    (lo - pad, hi + pad)
+}
+
+pub fn render_svg(spec: ChartSpec) -> str {
+    let w = if spec.width < 320u64 { 320u64 } else { spec.width }
+    let h = if spec.height < 240u64 { 240u64 } else { spec.height }
+    let has_y2 = spec.y2_label is .Some(_)
+
+    let ml: f64 = 78.0_f64
+    let mr: f64 = if has_y2 { 78.0_f64 } else { 28.0_f64 }
+    let mt: f64 = 52.0_f64
+    let mb: f64 = 56.0_f64
+    let pw = w.to_f64() - ml - mr
+    let ph = h.to_f64() - mt - mb
+
+    let (x0, x1) = bounds_for_axis(spec.clone(), 1u64, true)
+    let (y0, y1) = bounds_for_axis(spec.clone(), 1u64, false)
+    let (y20, y21) = bounds_for_axis(spec.clone(), 2u64, false)
+
+    let sb = "".clone()
+    sb.push("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"${w}\" height=\"${h}\" viewBox=\"0 0 ${w} ${h}\">\n")
+    sb.push("<rect width=\"100%\" height=\"100%\" fill=\"#ffffff\"/>\n")
+    sb.push("<style>text{font-family:Inter,system-ui,-apple-system,sans-serif;fill:#1f2937;}</style>\n")
+
+    // Title
+    let tx = (ml + 0.5_f64 * pw).to_i64()
+    sb.push("<text x=\"${tx}\" y=\"28\" text-anchor=\"middle\" font-size=\"15\" font-weight=\"700\">${esc_xml(spec.title.clone())}</text>\n")
+
+    // Gridlines & ticks (5 intervals)
+    for ti in 0..=5u64 {
+        let frac = ti.to_f64() / 5.0_f64
+        let gx = ml + frac * pw
+        let gy = mt + ph - frac * ph
+        sb.push("<line x1=\"${gx.to_i64()}\" y1=\"${mt.to_i64()}\" x2=\"${gx.to_i64()}\" y2=\"${(mt+ph).to_i64()}\" stroke=\"#e5e7eb\" stroke-width=\"1\"/>\n")
+        sb.push("<line x1=\"${ml.to_i64()}\" y1=\"${gy.to_i64()}\" x2=\"${(ml+pw).to_i64()}\" y2=\"${gy.to_i64()}\" stroke=\"#e5e7eb\" stroke-width=\"1\"/>\n")
+
+        let xv = x0 + frac * (x1 - x0)
+        let yv = y0 + frac * (y1 - y0)
+        let yv_disp = if spec.log_y { std.f64.pow(10.0_f64, yv) } else { yv }
+        sb.push("<text x=\"${gx.to_i64()}\" y=\"${(mt+ph+18.0_f64).to_i64()}\" text-anchor=\"middle\" font-size=\"11\">${fmt_num(xv)}</text>\n")
+        sb.push("<text x=\"${(ml-8.0_f64).to_i64()}\" y=\"${(gy+4.0_f64).to_i64()}\" text-anchor=\"end\" font-size=\"11\">${fmt_num(yv_disp)}</text>\n")
+        if has_y2 {
+            let y2v = y20 + frac * (y21 - y20)
+            sb.push("<text x=\"${(ml+pw+8.0_f64).to_i64()}\" y=\"${(gy+4.0_f64).to_i64()}\" text-anchor=\"start\" font-size=\"11\">${fmt_num(y2v)}</text>\n")
+        }
+    }
+
+    // Plot border
+    sb.push("<rect x=\"${ml.to_i64()}\" y=\"${mt.to_i64()}\" width=\"${pw.to_i64()}\" height=\"${ph.to_i64()}\" fill=\"none\" stroke=\"#374151\" stroke-width=\"1.2\"/>\n")
+
+    // Axis labels
+    sb.push("<text x=\"${tx}\" y=\"${(h-12u64)}\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"600\">${esc_xml(spec.x_label.clone())}</text>\n")
+    let ym = (mt + 0.5_f64 * ph).to_i64()
+    sb.push("<text x=\"18\" y=\"${ym}\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"600\" transform=\"rotate(-90 18 ${ym})\">${esc_xml(spec.y_label.clone())}</text>\n")
+    if spec.y2_label is .Some(y2l) {
+        let rx = (w - 16u64).to_i64()
+        sb.push("<text x=\"${rx}\" y=\"${ym}\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"600\" transform=\"rotate(90 ${rx} ${ym})\">${esc_xml(y2l)}</text>\n")
+    }
+
+    // Horizontal limit lines
+    for hi_i in 0..spec.hlines.len() {
+        let hl = spec.hlines[hi_i]
+        let vv = if spec.log_y { if hl.value > 1.0e-30_f64 { std.f64.log10(hl.value) } else { -30.0_f64 } } else { hl.value }
+        let py = mt + ph - ((vv - y0) / (y1 - y0)) * ph
+        let col = if hl.color.len() > 0u64 { hl.color.clone() } else { "#dc2626".clone() }
+        sb.push("<line x1=\"${ml.to_i64()}\" y1=\"${py.to_i64()}\" x2=\"${(ml+pw).to_i64()}\" y2=\"${py.to_i64()}\" stroke=\"${col}\" stroke-width=\"1.4\" stroke-dasharray=\"6 4\"/>\n")
+        sb.push("<text x=\"${(ml+6.0_f64).to_i64()}\" y=\"${(py-5.0_f64).to_i64()}\" font-size=\"10\" fill=\"${col}\">${esc_xml(hl.label.clone())}</text>\n")
+    }
+
+    // Series
+    for si in 0..spec.series.len() {
+        let s = spec.series[si]
+        let col = if s.color.len() > 0u64 { s.color.clone() } else { "#2563eb".clone() }
+        let (ya, yb) = if s.axis == 2u64 { (y20, y21) } else { (y0, y1) }
+        let n = if s.x.len() < s.y.len() { s.x.len() } else { s.y.len() }
+        if spec.chart_type == "bar" {
+            let bw = if n > 0u64 { (pw / n.to_f64()) * 0.6_f64 } else { 20.0_f64 }
+            for i in 0..n {
+                let px = ml + ((s.x[i] - x0) / (x1 - x0)) * pw - 0.5_f64 * bw
+                let vv = if spec.log_y && s.axis == 1u64 { if s.y[i] > 1.0e-30_f64 { std.f64.log10(s.y[i]) } else { -30.0_f64 } } else { s.y[i] }
+                let py = mt + ph - ((vv - ya) / (yb - ya)) * ph
+                let py0 = mt + ph - ((0.0_f64 - ya) / (yb - ya)) * ph
+                let top_y = if py < py0 { py } else { py0 }
+                let bh = (py0 - py).abs()
+                sb.push("<rect x=\"${px.to_i64()}\" y=\"${top_y.to_i64()}\" width=\"${bw.to_i64()}\" height=\"${bh.to_i64()}\" fill=\"${col}\" opacity=\"0.85\"/>\n")
+            }
+        } else if n > 0u64 {
+            let pts = "".clone()
+            for i in 0..n {
+                let px = ml + ((s.x[i] - x0) / (x1 - x0)) * pw
+                let vv = if spec.log_y && s.axis == 1u64 { if s.y[i] > 1.0e-30_f64 { std.f64.log10(s.y[i]) } else { -30.0_f64 } } else { s.y[i] }
+                let py = mt + ph - ((vv - ya) / (yb - ya)) * ph
+                if i > 0u64 { pts.push(" ") }
+                pts.push("${px.to_i64()},${py.to_i64()}")
+            }
+            let dash = if s.dashed { " stroke-dasharray=\"6 4\"" } else { "" }
+            sb.push("<polyline fill=\"none\" stroke=\"${col}\" stroke-width=\"2.2\"${dash} points=\"${pts}\"/>\n")
+        }
+    }
+
+    // Legend
+    if spec.series.len() > 0u64 {
+        let lx = (ml + 12.0_f64).to_i64()
+        let ly = (mt + 10.0_f64).to_i64()
+        let lh = 18 * spec.series.len().to_i64() + 10
+        sb.push("<rect x=\"${lx}\" y=\"${ly}\" width=\"210\" height=\"${lh}\" fill=\"#ffffff\" fill-opacity=\"0.9\" stroke=\"#d1d5db\" rx=\"4\"/>\n")
+        for si in 0..spec.series.len() {
+            let s = spec.series[si]
+            let col = if s.color.len() > 0u64 { s.color.clone() } else { "#2563eb".clone() }
+            let iy = ly + 16 + 18 * si.to_i64()
+            let dash = if s.dashed { " stroke-dasharray=\"4 3\"" } else { "" }
+            sb.push("<line x1=\"${lx+8}\" y1=\"${iy-4}\" x2=\"${lx+28}\" y2=\"${iy-4}\" stroke=\"${col}\" stroke-width=\"2.4\"${dash}/>\n")
+            sb.push("<text x=\"${lx+34}\" y=\"${iy}\" font-size=\"11\">${esc_xml(s.name.clone())}</text>\n")
+        }
+    }
+
+    sb.push("</svg>\n")
+    sb
+}
+
+// --- Pure-Blood PNG Rasterizer ---
+
+fn parse_hex_rgb(col: str) -> (u8, u8, u8) {
+    if col == "#dc2626" || col == "red" { return (220u8, 38u8, 38u8) }
+    if col == "#059669" || col == "green" { return (5u8, 150u8, 105u8) }
+    if col == "#d97706" || col == "#f59e0b" || col == "orange" { return (217u8, 119u8, 6u8) }
+    if col == "#7c3aed" || col == "purple" { return (124u8, 58u8, 237u8) }
+    if col == "#0f172a" || col == "black" { return (15u8, 23u8, 42u8) }
+    (37u8, 99u8, 235u8)
+}
+
+fn set_px(mut img: Vec<u8>, w: u64, h: u64, x: i64, y: i64, r: u8, g: u8, b: u8) {
+    if x < 0 || y < 0 { return }
+    let xu = x.to_u64()
+    let yu = y.to_u64()
+    if xu >= w || yu >= h { return }
+    let idx = (yu * w + xu) * 3u64
+    img[idx] = r; img[idx + 1u64] = g; img[idx + 2u64] = b
+}
+
+fn draw_rect(mut img: Vec<u8>, w: u64, h: u64, x0: i64, y0: i64, x1: i64, y1: i64, r: u8, g: u8, b: u8) {
+    let xa = if x0 < x1 { x0 } else { x1 }
+    let xb = if x0 > x1 { x0 } else { x1 }
+    let ya = if y0 < y1 { y0 } else { y1 }
+    let yb = if y0 > y1 { y0 } else { y1 }
+    for y in ya..=yb {
+        for x in xa..=xb { set_px(mut img, w, h, x, y, r, g, b) }
+    }
+}
+
+fn draw_line_thick(mut img: Vec<u8>, w: u64, h: u64, x0: i64, y0: i64, x1: i64, y1: i64, r: u8, g: u8, b: u8, dashed: bool) {
+    let dx = (x1 - x0).abs()
+    let dy = (y1 - y0).abs()
+    let sx: i64 = if x0 < x1 { 1 } else { -1 }
+    let sy: i64 = if y0 < y1 { 1 } else { -1 }
+    let err = dx - dy
+    let x = x0
+    let y = y0
+    let step: i64 = 0
+    while true {
+        if !dashed || (step % 12) < 7 {
+            set_px(mut img, w, h, x, y, r, g, b)
+            set_px(mut img, w, h, x + 1, y, r, g, b)
+            set_px(mut img, w, h, x, y + 1, r, g, b)
+        }
+        if x == x1 && y == y1 { break }
+        let e2 = 2 * err
+        if e2 > -dy { err -= dy; x += sx }
+        if e2 < dx { err += dx; y += sy }
+        step += 1
+        if step > 10000 { break }
+    }
+}
+
+// Compact 3x5 bitmap font for digits, signs, and uppercase labels
+fn glyph_bits(ch: str) -> [u8; 5] {
+    if ch == "0" { return [7u8, 5u8, 5u8, 5u8, 7u8] }
+    if ch == "1" { return [2u8, 6u8, 2u8, 2u8, 7u8] }
+    if ch == "2" { return [7u8, 1u8, 7u8, 4u8, 7u8] }
+    if ch == "3" { return [7u8, 1u8, 7u8, 1u8, 7u8] }
+    if ch == "4" { return [5u8, 5u8, 7u8, 1u8, 1u8] }
+    if ch == "5" { return [7u8, 4u8, 7u8, 1u8, 7u8] }
+    if ch == "6" { return [7u8, 4u8, 7u8, 5u8, 7u8] }
+    if ch == "7" { return [7u8, 1u8, 1u8, 2u8, 2u8] }
+    if ch == "8" { return [7u8, 5u8, 7u8, 5u8, 7u8] }
+    if ch == "9" { return [7u8, 5u8, 7u8, 1u8, 7u8] }
+    if ch == "-" { return [0u8, 0u8, 7u8, 0u8, 0u8] }
+    if ch == "." { return [0u8, 0u8, 0u8, 0u8, 2u8] }
+    if ch == "e" || ch == "E" { return [7u8, 4u8, 6u8, 4u8, 7u8] }
+    if ch == "A" || ch == "a" { return [2u8, 5u8, 7u8, 5u8, 5u8] }
+    if ch == "B" || ch == "b" { return [6u8, 5u8, 6u8, 5u8, 6u8] }
+    if ch == "C" || ch == "c" { return [3u8, 4u8, 4u8, 4u8, 3u8] }
+    if ch == "D" || ch == "d" { return [6u8, 5u8, 5u8, 5u8, 6u8] }
+    if ch == "F" || ch == "f" { return [7u8, 4u8, 6u8, 4u8, 4u8] }
+    if ch == "G" || ch == "g" { return [7u8, 4u8, 5u8, 5u8, 7u8] }
+    if ch == "H" || ch == "h" { return [5u8, 5u8, 7u8, 5u8, 5u8] }
+    if ch == "I" || ch == "i" { return [7u8, 2u8, 2u8, 2u8, 7u8] }
+    if ch == "K" || ch == "k" { return [5u8, 5u8, 6u8, 5u8, 5u8] }
+    if ch == "L" || ch == "l" { return [4u8, 4u8, 4u8, 4u8, 7u8] }
+    if ch == "M" || ch == "m" { return [5u8, 7u8, 7u8, 5u8, 5u8] }
+    if ch == "N" || ch == "n" { return [5u8, 7u8, 7u8, 5u8, 5u8] }
+    if ch == "O" || ch == "o" { return [7u8, 5u8, 5u8, 5u8, 7u8] }
+    if ch == "P" || ch == "p" { return [7u8, 5u8, 7u8, 4u8, 4u8] }
+    if ch == "R" || ch == "r" { return [6u8, 5u8, 6u8, 5u8, 5u8] }
+    if ch == "S" || ch == "s" { return [7u8, 4u8, 7u8, 1u8, 7u8] }
+    if ch == "T" || ch == "t" { return [7u8, 2u8, 2u8, 2u8, 2u8] }
+    if ch == "U" || ch == "u" { return [5u8, 5u8, 5u8, 5u8, 7u8] }
+    if ch == "V" || ch == "v" { return [5u8, 5u8, 5u8, 5u8, 2u8] }
+    if ch == "W" || ch == "w" { return [5u8, 5u8, 7u8, 7u8, 5u8] }
+    if ch == "X" || ch == "x" { return [5u8, 5u8, 2u8, 5u8, 5u8] }
+    if ch == "Y" || ch == "y" { return [5u8, 5u8, 2u8, 2u8, 2u8] }
+    if ch == "Z" || ch == "z" { return [7u8, 1u8, 2u8, 4u8, 7u8] }
+    [0u8, 0u8, 0u8, 0u8, 0u8]
+}
+
+fn draw_text(mut img: Vec<u8>, w: u64, h: u64, x: i64, y: i64, text: str, scale: i64, r: u8, g: u8, b: u8) {
+    let cx = x
+    for i in 0..text.len() {
+        let ch = text[i..i + 1u64]
+        let rows = glyph_bits(ch)
+        for ry in 0..5i64 {
+            let bits = rows[ry.to_u64()]
+            for rx in 0..3i64 {
+                let mask = (1u8 << (2 - rx).to_u8())
+                if (bits & mask) != 0u8 {
+                    draw_rect(mut img, w, h, cx + rx * scale, y + ry * scale, cx + (rx + 1) * scale - 1, y + (ry + 1) * scale - 1, r, g, b)
+                }
+            }
+        }
+        cx += 4 * scale
+    }
+}
+
+fn crc32(data: [u8]) -> u32 {
+    let crc: u32 = 0xffffffffu32
+    for i in 0..data.len() {
+        crc ^= data[i].to_u32()
+        for _ in 0..8u64 {
+            if (crc & 1u32) == 1u32 { crc = (crc >> 1u32) ^ 0xedb88320u32 } else { crc = crc >> 1u32 }
+        }
+    }
+    crc ^ 0xffffffffu32
+}
+
+fn adler32(data: [u8]) -> u32 {
+    let a: u64 = 1
+    let b: u64 = 0
+    for i in 0..data.len() {
+        a = (a + data[i].to_u64()) % 65521u64
+        b = (b + a) % 65521u64
+    }
+    ((b << 16u64) | a).to_u32()
+}
+
+fn put_be32(mut o: std.bytes.Bytes, v: u32) {
+    o.push_byte(((v >> 24u32) & 255u32).to_u8())
+    o.push_byte(((v >> 16u32) & 255u32).to_u8())
+    o.push_byte(((v >> 8u32) & 255u32).to_u8())
+    o.push_byte((v & 255u32).to_u8())
+}
+
+fn chunk(kind: str, data: Vec<u8>) -> Vec<u8> {
+    let o = std.bytes.Bytes.with_capacity(data.len() + 16u64)
+    put_be32(mut o, data.len().to_u32())
+    o.push_str(kind)
+    o.push_bytes(data.view_of())
+    let all = std.bytes.Bytes.with_capacity(data.len() + 4u64)
+    all.push_str(kind)
+    all.push_bytes(data.view_of())
+    put_be32(mut o, crc32(all.view_of()))
+    o.into_vec()
+}
+
+fn zlib_stored(raw: [u8]) -> Vec<u8> {
+    let o = std.bytes.Bytes.with_capacity(raw.len() + 16u64)
+    o.push_byte(0x78u8); o.push_byte(0x01u8)
+    let total = raw.len()
+    let off: u64 = 0
+    while off < total {
+        let rem = total - off
+        let blk = if rem > 65535u64 { 65535u64 } else { rem }
+        let last = off + blk >= total
+        o.push_byte(if last { 0x01u8 } else { 0x00u8 })
+        let len = blk.to_u32()
+        o.push_byte((len & 255u32).to_u8())
+        o.push_byte(((len >> 8u32) & 255u32).to_u8())
+        let nlen = len ^ 0xffffu32
+        o.push_byte((nlen & 255u32).to_u8())
+        o.push_byte(((nlen >> 8u32) & 255u32).to_u8())
+        o.push_bytes(raw[off..off + blk])
+        off += blk
+    }
+    put_be32(mut o, adler32(raw))
+    o.into_vec()
+}
+
+fn encode_rgb_png(img: Vec<u8>, w: u64, h: u64) -> Vec<u8> {
+    let ihdr = std.bytes.Bytes.with_capacity(13u64)
+    put_be32(mut ihdr, w.to_u32())
+    put_be32(mut ihdr, h.to_u32())
+    ihdr.push_byte(8u8); ihdr.push_byte(2u8); ihdr.push_byte(0u8); ihdr.push_byte(0u8); ihdr.push_byte(0u8)
+
+    let scan = std.bytes.Bytes.with_capacity(h * (1u64 + w * 3u64))
+    for y in 0..h {
+        scan.push_byte(0u8)
+        let row_start = y * w * 3u64
+        scan.push_bytes(img.view_of()[row_start..row_start + w * 3u64])
+    }
+
+    let out = std.bytes.Bytes.with_capacity(scan.len() + 128u64)
+    out.push_byte(137u8); out.push_byte(80u8); out.push_byte(78u8); out.push_byte(71u8)
+    out.push_byte(13u8); out.push_byte(10u8); out.push_byte(26u8); out.push_byte(10u8)
+    let c1 = chunk("IHDR", ihdr.into_vec())
+    let c2 = chunk("IDAT", zlib_stored(scan.view_of()))
+    let c3 = chunk("IEND", Vec.new<u8>())
+    out.push_bytes(c1.view_of()); out.push_bytes(c2.view_of()); out.push_bytes(c3.view_of())
+    out.into_vec()
+}
+
+pub fn render_png(spec: ChartSpec) -> Vec<u8> {
+    let w = if spec.width < 320u64 { 320u64 } else { spec.width }
+    let h = if spec.height < 240u64 { 240u64 } else { spec.height }
+    let img = Vec.filled(w * h * 3u64, 255u8)
+    let has_y2 = spec.y2_label is .Some(_)
+
+    let ml: f64 = 78.0_f64
+    let mr: f64 = if has_y2 { 78.0_f64 } else { 28.0_f64 }
+    let mt: f64 = 52.0_f64
+    let mb: f64 = 56.0_f64
+    let pw = w.to_f64() - ml - mr
+    let ph = h.to_f64() - mt - mb
+
+    let (x0, x1) = bounds_for_axis(spec.clone(), 1u64, true)
+    let (y0, y1) = bounds_for_axis(spec.clone(), 1u64, false)
+    let (y20, y21) = bounds_for_axis(spec.clone(), 2u64, false)
+
+    // Title
+    draw_text(mut img, w, h, ml.to_i64(), 16, spec.title.clone(), 2, 31u8, 41u8, 55u8)
+
+    // Grid & ticks
+    for ti in 0..=5u64 {
+        let frac = ti.to_f64() / 5.0_f64
+        let gx = (ml + frac * pw).to_i64()
+        let gy = (mt + ph - frac * ph).to_i64()
+        draw_rect(mut img, w, h, gx, mt.to_i64(), gx, (mt + ph).to_i64(), 229u8, 231u8, 235u8)
+        draw_rect(mut img, w, h, ml.to_i64(), gy, (ml + pw).to_i64(), gy, 229u8, 231u8, 235u8)
+
+        let xv = x0 + frac * (x1 - x0)
+        let yv = y0 + frac * (y1 - y0)
+        let yv_disp = if spec.log_y { std.f64.pow(10.0_f64, yv) } else { yv }
+        draw_text(mut img, w, h, gx - 12, (mt + ph + 10.0_f64).to_i64(), fmt_num(xv), 2, 55u8, 65u8, 81u8)
+        draw_text(mut img, w, h, 10, gy - 4, fmt_num(yv_disp), 2, 55u8, 65u8, 81u8)
+        if has_y2 {
+            let y2v = y20 + frac * (y21 - y20)
+            draw_text(mut img, w, h, (ml + pw + 8.0_f64).to_i64(), gy - 4, fmt_num(y2v), 2, 5u8, 150u8, 105u8)
+        }
+    }
+
+    // Border
+    draw_rect(mut img, w, h, ml.to_i64(), mt.to_i64(), (ml + pw).to_i64(), mt.to_i64(), 55u8, 65u8, 81u8)
+    draw_rect(mut img, w, h, ml.to_i64(), (mt + ph).to_i64(), (ml + pw).to_i64(), (mt + ph).to_i64(), 55u8, 65u8, 81u8)
+    draw_rect(mut img, w, h, ml.to_i64(), mt.to_i64(), ml.to_i64(), (mt + ph).to_i64(), 55u8, 65u8, 81u8)
+    draw_rect(mut img, w, h, (ml + pw).to_i64(), mt.to_i64(), (ml + pw).to_i64(), (mt + ph).to_i64(), 55u8, 65u8, 81u8)
+
+    // X label
+    draw_text(mut img, w, h, (ml + 0.35_f64 * pw).to_i64(), h.to_i64() - 20, spec.x_label.clone(), 2, 31u8, 41u8, 55u8)
+
+    // Hlines
+    for hi_i in 0..spec.hlines.len() {
+        let hl = spec.hlines[hi_i]
+        let (r, g, b) = parse_hex_rgb(hl.color.clone())
+        let vv = if spec.log_y { if hl.value > 1.0e-30_f64 { std.f64.log10(hl.value) } else { -30.0_f64 } } else { hl.value }
+        let py = (mt + ph - ((vv - y0) / (y1 - y0)) * ph).to_i64()
+        draw_line_thick(mut img, w, h, ml.to_i64(), py, (ml + pw).to_i64(), py, r, g, b, true)
+    }
+
+    // Series
+    for si in 0..spec.series.len() {
+        let s = spec.series[si]
+        let (r, g, b) = parse_hex_rgb(s.color.clone())
+        let (ya, yb) = if s.axis == 2u64 { (y20, y21) } else { (y0, y1) }
+        let n = if s.x.len() < s.y.len() { s.x.len() } else { s.y.len() }
+        if spec.chart_type == "bar" {
+            let bw = if n > 0u64 { (pw / n.to_f64()) * 0.5_f64 } else { 16.0_f64 }
+            for i in 0..n {
+                let px = (ml + ((s.x[i] - x0) / (x1 - x0)) * pw - 0.5_f64 * bw).to_i64()
+                let vv = if spec.log_y && s.axis == 1u64 { if s.y[i] > 1.0e-30_f64 { std.f64.log10(s.y[i]) } else { -30.0_f64 } } else { s.y[i] }
+                let py = (mt + ph - ((vv - ya) / (yb - ya)) * ph).to_i64()
+                let py0 = (mt + ph - ((0.0_f64 - ya) / (yb - ya)) * ph).to_i64()
+                draw_rect(mut img, w, h, px, py, px + bw.to_i64(), py0, r, g, b)
+            }
+        } else if n > 1u64 {
+            for i in 0..(n - 1u64) {
+                let px0 = (ml + ((s.x[i] - x0) / (x1 - x0)) * pw).to_i64()
+                let vv0 = if spec.log_y && s.axis == 1u64 { if s.y[i] > 1.0e-30_f64 { std.f64.log10(s.y[i]) } else { -30.0_f64 } } else { s.y[i] }
+                let py0 = (mt + ph - ((vv0 - ya) / (yb - ya)) * ph).to_i64()
+
+                let px1 = (ml + ((s.x[i + 1u64] - x0) / (x1 - x0)) * pw).to_i64()
+                let vv1 = if spec.log_y && s.axis == 1u64 { if s.y[i + 1u64] > 1.0e-30_f64 { std.f64.log10(s.y[i + 1u64]) } else { -30.0_f64 } } else { s.y[i + 1u64] }
+                let py1 = (mt + ph - ((vv1 - ya) / (yb - ya)) * ph).to_i64()
+                draw_line_thick(mut img, w, h, px0, py0, px1, py1, r, g, b, s.dashed)
+            }
+        }
+    }
+
+    encode_rgb_png(img, w, h)
+}
+
+test "test_chart_svg_and_png" {
+    let s1 = SeriesSpec {
+        name: "Cp".clone(),
+        x: [120.0_f64, 210.0, 320.0, 500.0].to_vec(),
+        y: [3445.0_f64, 9201.0, 2756.0, 3014.0].to_vec(),
+        color: "#2563eb".clone(),
+        dashed: false,
+        axis: 1u64,
+    }
+    let sp = ChartSpec {
+        title: "CH4 Cp vs T".clone(),
+        x_label: "T (K)".clone(),
+        y_label: "Cp (J/kgK)".clone(),
+        y2_label: .None,
+        log_y: false,
+        width: 800u64,
+        height: 480u64,
+        chart_type: "line".clone(),
+        series: [s1].to_vec(),
+        hlines: Vec.new<HLineSpec>(),
+    }
+    let svg = render_svg(sp.clone())
+    assert svg.starts_with("<svg")
+    let png = render_png(sp)
+    assert png.len() > 200u64
+    assert png[0] == 137u8 && png[1] == 80u8 && png[2] == 78u8 && png[3] == 71u8
+}

@@ -24,6 +24,25 @@ build/crucible report runs/<name>
 Never guess set names, fields or metrics: `capabilities`, `inspect`, the
 schema and `docs/agent-usage.md` are authoritative.
 
+## `blood-sim` Orchestrator & Thermo / Plot / Parity Verbs
+
+Binary: `build/blood-sim` (build with `BLOOD_TOOLCHAIN=local blood build --release sdk.main -o ./build/blood-sim`).
+
+```sh
+build/blood-sim doctor
+build/blood-sim init part.step --physics static --material al7075 --pure-blood --out sim
+build/blood-sim plot fields.vtu --out multiview.png
+build/blood-sim plot2d spec.json --out chart.png [--svg chart.svg]
+build/blood-sim parity actual1.json [actual2.json ...] --spec gates.json --out parity_dir
+build/blood-sim thermo-ch4 --p-bar 80 --t-k 120
+build/blood-sim thermo-sweep --p-bar 80 --t-min 115 --t-max 700 --n 120 --out sweep.json --plot-png ch4.png --plot-svg ch4.svg
+build/blood-sim nozzle-basis [spec.json] --out basis.json --plot-png nozzle.png --plot-svg nozzle.svg
+```
+
+- `packages/thermo`: Pure-Blood Setzmann–Wagner (1991) supercritical $\text{CH}_4$ Helmholtz EOS (`state_pt`, `state_ph`, `pseudocritical_t_k`, viscosity, conductivity) and 1D isentropic nozzle + Rao contour evaluator.
+- `packages/plot`: Pure-Blood 2D SVG & PNG chart renderer (`ChartSpec`, dual-y-axis, log scale, horizontal limit lines, line & bar charts).
+- `blood-sim parity` exits `8` (fail-closed) whenever any metric exceeds `rel_tol` and `abs_tol`, writing `parity.json`, `report.md`, and `report.html`.
+
 ## Rules
 
 - stdout is one compact JSON object; logs are in `logs/solver.log`.

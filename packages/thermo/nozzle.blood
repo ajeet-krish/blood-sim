@@ -1,0 +1,293 @@
+namespace thermo.nozzle
+
+// Pure-Blood 1D Isentropic Rocket Nozzle & Rao Bell Contour Evaluator
+
+pub const PI: f64 = 3.14159265358979323846_f64
+pub const G0: f64 = 9.80665_f64
+
+@derive(std.Json)
+pub struct NozzleSpec {
+    pub pc_pa: f64
+    pub p_amb_pa: f64
+    pub t0_k: f64
+    pub gamma: f64
+    pub r_gas_j_kgk: f64
+    pub mixture_ratio_of: f64
+    pub d_c_mm: f64
+    pub contraction_ratio: f64
+    pub l_star_m: f64
+    pub theta_n_deg: f64
+    pub theta_e_deg: f64
+    pub bell_length_fraction: f64
+    pub convergent_half_angle_deg: f64
+    pub entrant_arc_factor: f64
+    pub exit_arc_factor: f64
+    pub barrel_fillet_r_mm: f64
+}
+
+@derive(std.Json)
+pub struct NozzlePerformance {
+    pub d_t_mm: f64
+    pub d_e_mm: f64
+    pub a_c_mm2: f64
+    pub a_t_mm2: f64
+    pub a_e_mm2: f64
+    pub epsilon: f64
+    pub me: f64
+    pub pe_over_pc: f64
+    pub mdot_kg_s: f64
+    pub fuel_mdot_kg_s: f64
+    pub ox_mdot_kg_s: f64
+    pub cstar_m_s: f64
+    pub cf: f64
+    pub thrust_sl_n: f64
+    pub thrust_vac_n: f64
+    pub isp_sl_s: f64
+    pub ve_m_s: f64
+    pub te_k: f64
+    pub l_div_mm: f64
+    pub l_barrel_mm: f64
+    pub l_total_mm: f64
+    pub z_throat_mm: f64
+    pub z_exit_mm: f64
+}
+
+pub struct ContourGeom {
+    pub r_c_mm: f64
+    pub r_t_mm: f64
+    pub r_e_mm: f64
+    pub r_u_mm: f64
+    pub r_d_mm: f64
+    pub r_fillet_mm: f64
+    pub alpha_rad: f64
+    pub theta_n_rad: f64
+    pub theta_e_rad: f64
+    pub l_barrel_mm: f64
+    pub z_throat_mm: f64
+    pub l_div_mm: f64
+    pub l_total_mm: f64
+    pub x_fillet_center_mm: f64
+    pub x_fillet_cone_mm: f64
+    pub r_fillet_cone_mm: f64
+    pub x_cone_ent_mm: f64
+    pub r_cone_ent_mm: f64
+    pub x_exit_arc_mm: f64
+    pub r_exit_arc_mm: f64
+    pub bell_p1_x_mm: f64
+    pub bell_p1_r_mm: f64
+}
+
+pub fn rev_a1_spec() -> NozzleSpec {
+    NozzleSpec {
+        pc_pa: 30.0e5_f64,
+        p_amb_pa: 101325.0_f64,
+        t0_k: 3550.0_f64,
+        gamma: 1.14_f64,
+        r_gas_j_kgk: 356.0_f64,
+        mixture_ratio_of: 3.4_f64,
+        d_c_mm: 112.0_f64,
+        contraction_ratio: 3.2_f64,
+        l_star_m: 1.1_f64,
+        theta_n_deg: 24.0_f64,
+        theta_e_deg: 10.0_f64,
+        bell_length_fraction: 0.8_f64,
+        convergent_half_angle_deg: 35.0_f64,
+        entrant_arc_factor: 1.5_f64,
+        exit_arc_factor: 0.382_f64,
+        barrel_fillet_r_mm: 12.0_f64,
+    }
+}
+
+pub fn area_mach_ratio(m: f64, gamma: f64) -> f64 {
+    let gp1 = gamma + 1.0_f64
+    let gm1 = gamma - 1.0_f64
+    let base = (2.0_f64 / gp1) * (1.0_f64 + 0.5_f64 * gm1 * m * m)
+    (1.0_f64 / m) * std.f64.pow(base, gp1 / (2.0_f64 * gm1))
+}
+
+pub fn mach_from_area_ratio(eps: f64, gamma: f64, supersonic: bool) -> f64 {
+    if eps <= 1.0_f64 { return 1.0_f64 }
+    let lo = if supersonic { 1.0001_f64 } else { 1.0e-5_f64 }
+    let hi = if supersonic { 25.0_f64 } else { 0.9999_f64 }
+    for _ in 0..80u64 {
+        let mid = 0.5_f64 * (lo + hi)
+        let f = area_mach_ratio(mid, gamma) - eps
+        if f.abs() < 1.0e-12_f64 { return mid }
+        if supersonic {
+            if f < 0.0_f64 { lo = mid } else { hi = mid }
+        } else {
+            if f > 0.0_f64 { lo = mid } else { hi = mid }
+        }
+    }
+    0.5_f64 * (lo + hi)
+}
+
+pub fn t_over_t0(m: f64, gamma: f64) -> f64 {
+    1.0_f64 / (1.0_f64 + 0.5_f64 * (gamma - 1.0_f64) * m * m)
+}
+
+pub fn p_over_p0(m: f64, gamma: f64) -> f64 {
+    std.f64.pow(t_over_t0(m, gamma), gamma / (gamma - 1.0_f64))
+}
+
+pub fn evaluate_design_point(spec: NozzleSpec) -> (NozzlePerformance, ContourGeom) {
+    let g = spec.gamma
+    let gp1 = g + 1.0_f64
+    let gm1 = g - 1.0_f64
+
+    let r_c = 0.5_f64 * spec.d_c_mm
+    let a_c_mm2 = PI * r_c * r_c
+    let a_t_mm2 = a_c_mm2 / spec.contraction_ratio
+    let r_t = std.f64.sqrt(a_t_mm2 / PI)
+    let d_t = 2.0_f64 * r_t
+
+    // Sea-level matched expansion: pe = p_amb
+    let pe_over_pc = spec.p_amb_pa / spec.pc_pa
+    let me = std.f64.sqrt((2.0_f64 / gm1) * (std.f64.pow(pe_over_pc, -gm1 / g) - 1.0_f64))
+    let eps = area_mach_ratio(me, g)
+    let a_e_mm2 = a_t_mm2 * eps
+    let r_e = std.f64.sqrt(a_e_mm2 / PI)
+    let d_e = 2.0_f64 * r_e
+
+    // 1D ideal propulsion
+    let gamma_cap = std.f64.sqrt(g) * std.f64.pow(2.0_f64 / gp1, gp1 / (2.0_f64 * gm1))
+    let cstar = std.f64.sqrt(spec.r_gas_j_kgk * spec.t0_k) / gamma_cap
+    let a_t_m2 = a_t_mm2 * 1.0e-6_f64
+    let mdot = spec.pc_pa * a_t_m2 / cstar
+    let fuel_mdot = mdot / (1.0_f64 + spec.mixture_ratio_of)
+    let ox_mdot = mdot - fuel_mdot
+
+    let te = spec.t0_k * t_over_t0(me, g)
+    let ve = me * std.f64.sqrt(g * spec.r_gas_j_kgk * te)
+    let cf_ideal = std.f64.sqrt((2.0_f64 * g * g / gm1) * std.f64.pow(2.0_f64 / gp1, gp1 / gm1) * (1.0_f64 - std.f64.pow(pe_over_pc, gm1 / g)))
+    let thrust_sl = spec.pc_pa * a_t_m2 * cf_ideal
+    let a_e_m2 = a_e_mm2 * 1.0e-6_f64
+    let thrust_vac = thrust_sl + spec.p_amb_pa * a_e_m2
+    let isp_sl = thrust_sl / (mdot * G0)
+
+    // Contour geometry (x = 0 at throat, s = 0 at injector face)
+    let alpha = spec.convergent_half_angle_deg * PI / 180.0_f64
+    let th_n = spec.theta_n_deg * PI / 180.0_f64
+    let th_e = spec.theta_e_deg * PI / 180.0_f64
+    let r_u = spec.entrant_arc_factor * r_t
+    let r_d = spec.exit_arc_factor * r_t
+    let r_fil = spec.barrel_fillet_r_mm
+
+    let x_cone_ent = -r_u * std.f64.sin(alpha)
+    let r_cone_ent = r_t + r_u * (1.0_f64 - std.f64.cos(alpha))
+
+    // Tangent line: r(x) = r_cone_ent - tan(alpha) * (x - x_cone_ent)
+    // Fillet circle center (x_fc, r_c - r_fil) tangent to cone
+    let r_fc = r_c - r_fil
+    let x_fil_cone = x_cone_ent - (r_c - r_fil * std.f64.cos(alpha) - r_cone_ent) / std.f64.tan(alpha)
+    let r_fil_cone = r_c - r_fil * (1.0_f64 - std.f64.cos(alpha))
+    let x_fc = x_fil_cone - r_fil * std.f64.sin(alpha)
+
+    // Convergent volume (frustum + fillet + entrant arc) by 2000-step Simpson/trapezoidal
+    let n_vol: u64 = 1000
+    let x_start_conv = x_fc
+    let dx_c = (0.0_f64 - x_start_conv) / n_vol.to_f64()
+    let v_conv_mm3: f64 = 0.0_f64
+    for i in 0..n_vol {
+        let xa = x_start_conv + i.to_f64() * dx_c
+        let xb = xa + dx_c
+        let ra = eval_conv_r(xa, r_c, r_t, r_u, r_fil, alpha, x_fc, x_fil_cone, x_cone_ent)
+        let rb = eval_conv_r(xb, r_c, r_t, r_u, r_fil, alpha, x_fc, x_fil_cone, x_cone_ent)
+        v_conv_mm3 += 0.5_f64 * PI * (ra * ra + rb * rb) * dx_c
+    }
+
+    let v_chamber_req_mm3 = spec.l_star_m * 1000.0_f64 * a_t_mm2
+    let v_barrel_mm3 = v_chamber_req_mm3 - v_conv_mm3
+    let l_barrel = v_barrel_mm3 / a_c_mm2
+    let z_throat = l_barrel + (0.0_f64 - x_fc)
+
+    let l_ideal = (std.f64.sqrt(eps) - 1.0_f64) * r_t / std.f64.tan(15.0_f64 * PI / 180.0_f64)
+    let l_div = spec.bell_length_fraction * l_ideal
+    let l_total = z_throat + l_div
+
+    let x_exit_arc = r_d * std.f64.sin(th_n)
+    let r_exit_arc = r_t + r_d * (1.0_f64 - std.f64.cos(th_n))
+    let cx = (r_e - r_exit_arc - (l_div - x_exit_arc) * std.f64.tan(th_e)) / (std.f64.tan(th_n) - std.f64.tan(th_e))
+    let p1_x = x_exit_arc + cx
+    let p1_r = r_exit_arc + cx * std.f64.tan(th_n)
+
+    let perf = NozzlePerformance {
+        d_t_mm: d_t, d_e_mm: d_e, a_c_mm2, a_t_mm2, a_e_mm2,
+        epsilon: eps, me, pe_over_pc, mdot_kg_s: mdot,
+        fuel_mdot_kg_s: fuel_mdot, ox_mdot_kg_s: ox_mdot,
+        cstar_m_s: cstar, cf: cf_ideal,
+        thrust_sl_n: thrust_sl, thrust_vac_n: thrust_vac,
+        isp_sl_s: isp_sl, ve_m_s: ve, te_k: te,
+        l_div_mm: l_div, l_barrel_mm: l_barrel, l_total_mm: l_total,
+        z_throat_mm: -z_throat, z_exit_mm: -l_total,
+    }
+    let geom = ContourGeom {
+        r_c_mm: r_c, r_t_mm: r_t, r_e_mm: r_e, r_u_mm: r_u, r_d_mm: r_d, r_fillet_mm: r_fil,
+        alpha_rad: alpha, theta_n_rad: th_n, theta_e_rad: th_e,
+        l_barrel_mm: l_barrel, z_throat_mm: z_throat, l_div_mm: l_div, l_total_mm: l_total,
+        x_fillet_center_mm: x_fc, x_fillet_cone_mm: x_fil_cone, r_fillet_cone_mm: r_fil_cone,
+        x_cone_ent_mm: x_cone_ent, r_cone_ent_mm: r_cone_ent,
+        x_exit_arc_mm: x_exit_arc, r_exit_arc_mm: r_exit_arc,
+        bell_p1_x_mm: p1_x, bell_p1_r_mm: p1_r,
+    }
+    (perf, geom)
+}
+
+fn eval_conv_r(x: f64, r_c: f64, r_t: f64, r_u: f64, r_fil: f64, alpha: f64, x_fc: f64, x_fil_cone: f64, x_cone_ent: f64) -> f64 {
+    if x <= x_fc { return r_c }
+    if x <= x_fil_cone {
+        let dx = x - x_fc
+        return (r_c - r_fil) + std.f64.sqrt(if r_fil * r_fil - dx * dx > 0.0_f64 { r_fil * r_fil - dx * dx } else { 0.0_f64 })
+    }
+    if x <= x_cone_ent {
+        let r_ce = r_t + r_u * (1.0_f64 - std.f64.cos(alpha))
+        return r_ce - std.f64.tan(alpha) * (x - x_cone_ent)
+    }
+    r_t + r_u - std.f64.sqrt(if r_u * r_u - x * x > 0.0_f64 { r_u * r_u - x * x } else { 0.0_f64 })
+}
+
+pub fn wall_radius_mm(g: ContourGeom, s_mm: f64) -> f64 {
+    let x = s_mm - g.z_throat_mm
+    if x <= 0.0_f64 {
+        return eval_conv_r(x, g.r_c_mm, g.r_t_mm, g.r_u_mm, g.r_fillet_mm, g.alpha_rad, g.x_fillet_center_mm, g.x_fillet_cone_mm, g.x_cone_ent_mm)
+    }
+    if x <= g.x_exit_arc_mm {
+        let inside = g.r_d_mm * g.r_d_mm - x * x
+        return g.r_t_mm + g.r_d_mm - std.f64.sqrt(if inside > 0.0_f64 { inside } else { 0.0_f64 })
+    }
+    // Solve quadratic Bezier x(t) = x0*(1-t)^2 + 2*t*(1-t)*p1x + t^2*L_div
+    let x0 = g.x_exit_arc_mm
+    let x1 = g.bell_p1_x_mm
+    let x2 = g.l_div_mm
+    let a = x0 - 2.0_f64 * x1 + x2
+    let b = 2.0_f64 * (x1 - x0)
+    let c = x0 - x
+    let t = if a.abs() < 1.0e-12_f64 {
+        if b.abs() > 1.0e-12_f64 { -c / b } else { 0.0_f64 }
+    } else {
+        let disc = b * b - 4.0_f64 * a * c
+        (-b + std.f64.sqrt(if disc > 0.0_f64 { disc } else { 0.0_f64 })) / (2.0_f64 * a)
+    }
+    let tc = if t < 0.0_f64 { 0.0_f64 } else if t > 1.0_f64 { 1.0_f64 } else { t }
+    let omt = 1.0_f64 - tc
+    omt * omt * g.r_exit_arc_mm + 2.0_f64 * tc * omt * g.bell_p1_r_mm + tc * tc * g.r_e_mm
+}
+
+test "test_rev_a1_design_basis_parity" {
+    let sp = rev_a1_spec()
+    let (p, g) = evaluate_design_point(sp)
+    // Exact parity vs design_basis.json
+    assert ((p.d_t_mm - 62.609903_f64) / 62.609903_f64).abs() < 1.0e-5_f64
+    assert ((p.d_e_mm - 143.878205_f64) / 143.878205_f64).abs() < 1.0e-5_f64
+    assert ((p.epsilon - 5.280851_f64) / 5.280851_f64).abs() < 1.0e-5_f64
+    assert ((p.me - 2.715034_f64) / 2.715034_f64).abs() < 1.0e-5_f64
+    assert ((p.mdot_kg_s - 5.230394_f64) / 5.230394_f64).abs() < 1.0e-5_f64
+    assert ((p.cstar_m_s - 1765.8864_f64) / 1765.8864_f64).abs() < 1.0e-5_f64
+    assert ((p.cf - 1.498838_f64) / 1.498838_f64).abs() < 1.0e-5_f64
+    assert ((p.thrust_sl_n - 13843.691_f64) / 13843.691_f64).abs() < 1.0e-5_f64
+    assert ((p.thrust_vac_n - 15491.081_f64) / 15491.081_f64).abs() < 1.0e-5_f64
+    assert ((p.isp_sl_s - 269.8962_f64) / 269.8962_f64).abs() < 1.0e-5_f64
+    assert (wall_radius_mm(g, 0.0_f64) - 56.0_f64).abs() < 1.0e-6_f64
+    assert (wall_radius_mm(g, -p.z_throat_mm) - 31.304952_f64).abs() < 1.0e-4_f64
+    assert (wall_radius_mm(g, p.l_total_mm) - 71.939102_f64).abs() < 1.0e-4_f64
+}

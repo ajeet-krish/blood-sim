@@ -732,7 +732,7 @@ pub fn parse_case(text: str) -> Result<bloodcfd.case.Case, bloodcfd.case.CaseErr
             mut_fluid_count += 1
             if rj.material is .Some(_) { return .Err(bloodcfd.case.val_error("validation_error", "fluid region must not declare a material", "grid.regions[${i}].material".clone(), "remove material")) }
             if rj.boxes is .Some(_) { return .Err(bloodcfd.case.val_error("validation_error", "fluid region must not declare boxes", "grid.regions[${i}].boxes".clone(), "solid boxes belong to solid regions")) }
-            regions.push(bloodcfd.case.Region { id: rj.id, kind: .Fluid, material: "".clone(), has_material: false, boxes: Vec.new<bloodcfd.case.GridBox>() })
+            regions.push(bloodcfd.case.Region { id: rj.id.clone(), kind: .Fluid, material: "".clone(), has_material: false, boxes: Vec.new<bloodcfd.case.GridBox>() })
         } else if rj.kind == "solid" {
             let mat = match rj.material {
                 .Some(m) => m.clone(),
@@ -778,7 +778,7 @@ pub fn parse_case(text: str) -> Result<bloodcfd.case.Case, bloodcfd.case.CaseErr
             if !mj.k.is_finite() || !(mj.k > 0.0_f64) {
                 return .Err(bloodcfd.case.val_error("validation_error", "material k must be finite and positive", "materials[${i}].k".clone(), "give conductivity in W/(m K)"))
             }
-            materials.push(bloodcfd.case.Material { id: mj.id, k: mj.k })
+            materials.push(bloodcfd.case.Material { id: mj.id.clone(), k: mj.k })
         }
     }
     for i in 0..regions.len() {
@@ -819,7 +819,7 @@ pub fn parse_case(text: str) -> Result<bloodcfd.case.Case, bloodcfd.case.CaseErr
                 let a_same = (interfaces[j].region_a == it.region_a && interfaces[j].region_b == it.region_b) || (interfaces[j].region_a == it.region_b && interfaces[j].region_b == it.region_a)
                 if a_same { return .Err(bloodcfd.case.val_error("validation_error", "duplicate interface region pair", "interfaces[${i}]".clone(), "keep one conductance per region pair")) }
             }
-            interfaces.push(bloodcfd.case.Interface { region_a: it.region_a, region_b: it.region_b, conductance_w_m2k: it.conductance_w_m2k })
+            interfaces.push(bloodcfd.case.Interface { region_a: it.region_a.clone(), region_b: it.region_b.clone(), conductance_w_m2k: it.conductance_w_m2k })
         }
     }
     // flow bcs
@@ -886,7 +886,7 @@ pub fn parse_case(text: str) -> Result<bloodcfd.case.Case, bloodcfd.case.CaseErr
                     return .Err(bloodcfd.case.val_error("validation_error", "duplicate heat_generation for region '${hg.r#region}'", "heat_generation[${i}].region_id".clone(), "keep one entry per region"))
                 }
             }
-            heat_generation.push(bloodcfd.case.HeatGen { region_id: hg.r#region, value: hg.value })
+            heat_generation.push(bloodcfd.case.HeatGen { region_id: hg.r#region.clone(), value: hg.value })
         }
     }
     // turbulence
@@ -932,7 +932,7 @@ pub fn parse_case(text: str) -> Result<bloodcfd.case.Case, bloodcfd.case.CaseErr
                 let op = if ac.op == "le" { bloodcfd.case.CritOp.Le } else { bloodcfd.case.CritOp.Ge }
                 // avoid unused warning
                 let _op2 = bloodcfd.case.CritOpCopy.Le
-                acceptance.push(bloodcfd.case.Criterion { metric: ac.metric, op, limit: lim, low: 0.0_f64, high: 0.0_f64, source: ac.source })
+                acceptance.push(bloodcfd.case.Criterion { metric: ac.metric.clone(), op, limit: lim, low: 0.0_f64, high: 0.0_f64, source: ac.source.clone() })
             } else if ac.op == "between" {
                 let lo = match ac.low { .Some(x) => x, .None => return .Err(bloodcfd.case.schema_error("between requires low", "acceptance[${i}].low".clone(), "give low bound")) }
                 let hi = match ac.high { .Some(x) => x, .None => return .Err(bloodcfd.case.schema_error("between requires high", "acceptance[${i}].high".clone(), "give high bound")) }
@@ -942,7 +942,7 @@ pub fn parse_case(text: str) -> Result<bloodcfd.case.Case, bloodcfd.case.CaseErr
                 if ac.limit is .Some(_) {
                     return .Err(bloodcfd.case.val_error("validation_error", "between acceptance criterion must not set limit", "acceptance[${i}].limit".clone(), "remove limit"))
                 }
-                acceptance.push(bloodcfd.case.Criterion { metric: ac.metric, op: .Between, limit: 0.0_f64, low: lo, high: hi, source: ac.source })
+                acceptance.push(bloodcfd.case.Criterion { metric: ac.metric.clone(), op: .Between, limit: 0.0_f64, low: lo, high: hi, source: ac.source.clone() })
             } else {
                 return .Err(bloodcfd.case.schema_error("acceptance op must be le, ge or between", "acceptance[${i}].op".clone(), "use le, ge or between"))
             }

@@ -1,0 +1,444 @@
+namespace thermo.methane
+
+// Pure-Blood Setzmann & Wagner (1991) Helmholtz Equation of State for Methane (CH4)
+// Reference: J. Phys. Chem. Ref. Data, Vol. 20, No. 6, pp. 1061-1155 (1991)
+// Transport viscosity: Sotiriadou et al. (2025) / Friend-Ely-Ingham (1989)
+
+pub const R_MOL: f64 = 8.31451_f64
+pub const MOLAR_MASS: f64 = 0.0160428_f64
+pub const R_SPEC: f64 = 518.2704951754058_f64
+pub const T_CRIT: f64 = 190.564_f64
+pub const RHO_CRIT_MOL: f64 = 10139.128_f64
+pub const RHO_CRIT: f64 = 162.6600026784_f64
+pub const P_CRIT: f64 = 4599200.0_f64
+
+@derive(std.Json)
+pub struct MethaneState {
+    pub t_k: f64
+    pub p_pa: f64
+    pub rho_kg_m3: f64
+    pub cp_j_kgk: f64
+    pub cv_j_kgk: f64
+    pub h_j_kg: f64
+    pub s_j_kgk: f64
+    pub speed_of_sound_m_s: f64
+    pub mu_pa_s: f64
+    pub k_w_mk: f64
+    pub pr: f64
+    pub z: f64
+}
+
+struct HelmVals {
+    pub a0: f64
+    pub a0_t: f64
+    pub a0_tt: f64
+    pub ar: f64
+    pub ar_d: f64
+    pub ar_dd: f64
+    pub ar_t: f64
+    pub ar_tt: f64
+    pub ar_dt: f64
+}
+
+fn eval_alpha0(delta: f64, tau: f64) -> (f64, f64, f64) {
+    // IdealGasHelmholtzLead (9.91243972, -6.33270087) + NBP offset (-12.8829893867948, 9.22344625310864)
+    let a1 = 9.91243972_f64 - 12.8829893867948_f64
+    let a2 = -6.33270087_f64 + 9.22344625310864_f64
+    let c_log = 3.0016_f64
+
+    let a0 = std.f64.ln(delta) + a1 + a2 * tau + c_log * std.f64.ln(tau)
+    let a0_t = a2 + c_log / tau
+    let a0_tt = -c_log / (tau * tau)
+
+    let n: [f64; 5] = [0.008449_f64, 4.6942_f64, 3.4865_f64, 1.6572_f64, 1.4115_f64]
+    let v: [f64; 5] = [648.0_f64, 1957.0_f64, 3895.0_f64, 5705.0_f64, 15080.0_f64]
+
+    for i in 0..5u64 {
+        let th = v[i] / T_CRIT
+        let x = th * tau
+        if x < 70.0_f64 {
+            let emx = std.f64.exp(-x)
+            let one_m = 1.0_f64 - emx
+            a0 += n[i] * std.f64.ln(one_m)
+            a0_t += n[i] * th * (emx / one_m)
+            a0_tt -= n[i] * th * th * (emx / (one_m * one_m))
+        }
+    }
+    (a0, a0_t, a0_tt)
+}
+
+fn eval_helmholtz(delta: f64, tau: f64) -> HelmVals {
+    let (a0, a0_t, a0_tt) = eval_alpha0(delta, tau)
+
+    // 36 ResidualHelmholtzPower terms
+    let n_p: [f64; 36] = [
+        0.04367901028_f64, 0.6709236199_f64, -1.765577859_f64, 0.8582330241_f64,
+        -1.206513052_f64, 0.512046722_f64, -0.0004000010791_f64, -0.01247842423_f64,
+        0.03100269701_f64, 0.001754748522_f64, -3.171921605e-06_f64, -2.24034684e-06_f64,
+        2.947056156e-07_f64, 0.1830487909_f64, 0.1511883679_f64, -0.4289363877_f64,
+        0.06894002446_f64, -0.01408313996_f64, -0.0306305483_f64, -0.02969906708_f64,
+        -0.01932040831_f64, -0.1105739959_f64, 0.09952548995_f64, 0.008548437825_f64,
+        -0.06150555662_f64, -0.04291792423_f64, -0.0181320729_f64, 0.0344590476_f64,
+        -0.00238591945_f64, -0.01159094939_f64, 0.06641693602_f64, -0.0237154959_f64,
+        -0.03961624905_f64, -0.01387292044_f64, 0.03389489599_f64, -0.002927378753_f64
+    ]
+    let d_p: [f64; 36] = [
+        1.0_f64, 1.0_f64, 1.0_f64, 2.0_f64, 2.0_f64, 2.0_f64, 2.0_f64, 3.0_f64,
+        4.0_f64, 4.0_f64, 8.0_f64, 9.0_f64, 10.0_f64, 1.0_f64, 1.0_f64, 1.0_f64,
+        2.0_f64, 4.0_f64, 5.0_f64, 6.0_f64, 1.0_f64, 2.0_f64, 3.0_f64, 4.0_f64,
+        4.0_f64, 3.0_f64, 5.0_f64, 5.0_f64, 8.0_f64, 2.0_f64, 3.0_f64, 4.0_f64,
+        4.0_f64, 4.0_f64, 5.0_f64, 6.0_f64
+    ]
+    let t_p: [f64; 36] = [
+        -0.5_f64, 0.5_f64, 1.0_f64, 0.5_f64, 1.0_f64, 1.5_f64, 4.5_f64, 0.0_f64,
+        1.0_f64, 3.0_f64, 1.0_f64, 3.0_f64, 3.0_f64, 0.0_f64, 1.0_f64, 2.0_f64,
+        0.0_f64, 0.0_f64, 2.0_f64, 2.0_f64, 5.0_f64, 5.0_f64, 5.0_f64, 2.0_f64,
+        4.0_f64, 12.0_f64, 8.0_f64, 10.0_f64, 10.0_f64, 10.0_f64, 14.0_f64, 12.0_f64,
+        18.0_f64, 22.0_f64, 18.0_f64, 14.0_f64
+    ]
+    let l_p: [f64; 36] = [
+        0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64,
+        0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64, 1.0_f64, 1.0_f64, 1.0_f64,
+        1.0_f64, 1.0_f64, 1.0_f64, 1.0_f64, 2.0_f64, 2.0_f64, 2.0_f64, 2.0_f64,
+        2.0_f64, 3.0_f64, 3.0_f64, 3.0_f64, 3.0_f64, 4.0_f64, 4.0_f64, 4.0_f64,
+        4.0_f64, 4.0_f64, 4.0_f64, 4.0_f64
+    ]
+
+    let ar: f64 = 0.0_f64
+    let ar_d: f64 = 0.0_f64
+    let ar_dd: f64 = 0.0_f64
+    let ar_t: f64 = 0.0_f64
+    let ar_tt: f64 = 0.0_f64
+    let ar_dt: f64 = 0.0_f64
+
+    for i in 0..36u64 {
+        let ni = n_p[i]
+        let di = d_p[i]
+        let ti = t_p[i]
+        let li = l_p[i]
+        let d_pow = std.f64.pow(delta, di)
+        let t_pow = std.f64.pow(tau, ti)
+        if li == 0.0_f64 {
+            let term = ni * d_pow * t_pow
+            let d_fac = di / delta
+            let dd_fac = di * (di - 1.0_f64) / (delta * delta)
+            let t_fac = ti / tau
+            let tt_fac = ti * (ti - 1.0_f64) / (tau * tau)
+            ar += term
+            ar_d += term * d_fac
+            ar_dd += term * dd_fac
+            ar_t += term * t_fac
+            ar_tt += term * tt_fac
+            ar_dt += term * d_fac * t_fac
+        } else {
+            let dl = std.f64.pow(delta, li)
+            let exp_term = std.f64.exp(-dl)
+            let term = ni * d_pow * t_pow * exp_term
+            let d_fac = (di - li * dl) / delta
+            let dd_fac = ((di - li * dl) * (di - 1.0_f64 - li * dl) - li * li * dl) / (delta * delta)
+            let t_fac = ti / tau
+            let tt_fac = ti * (ti - 1.0_f64) / (tau * tau)
+            ar += term
+            ar_d += term * d_fac
+            ar_dd += term * dd_fac
+            ar_t += term * t_fac
+            ar_tt += term * tt_fac
+            ar_dt += term * d_fac * t_fac
+        }
+    }
+
+    // 4 ResidualHelmholtzGaussian terms
+    let n_g: [f64; 4] = [9.324799946e-05_f64, -6.287171518_f64, 12.71069467_f64, -6.423953466_f64]
+    let d_g: [f64; 4] = [2.0_f64, 0.0_f64, 0.0_f64, 0.0_f64]
+    let t_g: [f64; 4] = [2.0_f64, 0.0_f64, 1.0_f64, 2.0_f64]
+    let eta_g: [f64; 4] = [20.0_f64, 40.0_f64, 40.0_f64, 40.0_f64]
+    let beta_g: [f64; 4] = [200.0_f64, 250.0_f64, 250.0_f64, 250.0_f64]
+    let gamma_g: [f64; 4] = [1.07_f64, 1.11_f64, 1.11_f64, 1.11_f64]
+    let eps_g: [f64; 4] = [1.0_f64, 1.0_f64, 1.0_f64, 1.0_f64]
+
+    for i in 0..4u64 {
+        let ni = n_g[i]
+        let di = d_g[i]
+        let ti = t_g[i]
+        let etai = eta_g[i]
+        let betai = beta_g[i]
+        let gi = gamma_g[i]
+        let ei = eps_g[i]
+
+        let dd_m = delta - ei
+        let dt_m = tau - gi
+        let arg = -etai * dd_m * dd_m - betai * dt_m * dt_m
+        if arg > -700.0_f64 {
+            let d_pow = if di == 0.0_f64 { 1.0_f64 } else { std.f64.pow(delta, di) }
+            let t_pow = if ti == 0.0_f64 { 1.0_f64 } else { std.f64.pow(tau, ti) }
+            let term = ni * d_pow * t_pow * std.f64.exp(arg)
+
+            let d_fac = (if di == 0.0_f64 { 0.0_f64 } else { di / delta }) - 2.0_f64 * etai * dd_m
+            let dd_fac = d_fac * d_fac - (if di == 0.0_f64 { 0.0_f64 } else { di / (delta * delta) }) - 2.0_f64 * etai
+            let t_fac = (if ti == 0.0_f64 { 0.0_f64 } else { ti / tau }) - 2.0_f64 * betai * dt_m
+            let tt_fac = t_fac * t_fac - (if ti == 0.0_f64 { 0.0_f64 } else { ti / (tau * tau) }) - 2.0_f64 * betai
+
+            ar += term
+            ar_d += term * d_fac
+            ar_dd += term * dd_fac
+            ar_t += term * t_fac
+            ar_tt += term * tt_fac
+            ar_dt += term * d_fac * t_fac
+        }
+    }
+
+    HelmVals { a0, a0_t, a0_tt, ar, ar_d, ar_dd, ar_t, ar_tt, ar_dt }
+}
+
+fn pressure_from_rho_t(rho: f64, t_k: f64) -> (f64, f64) {
+    let delta = rho / RHO_CRIT
+    let tau = T_CRIT / t_k
+    let hv = eval_helmholtz(delta, tau)
+    let p = rho * R_SPEC * t_k * (1.0_f64 + delta * hv.ar_d)
+    let dp_drho = R_SPEC * t_k * (1.0_f64 + 2.0_f64 * delta * hv.ar_d + delta * delta * hv.ar_dd)
+    (p, dp_drho)
+}
+
+// Sotiriadou (2025) viscosity correlation for Methane (Pa*s)
+pub fn viscosity_pa_s(rho_kg_m3: f64, t_k: f64) -> f64 {
+    let l_val = std.f64.ln(t_k / 298.15_f64)
+    let a: [f64; 8] = [
+        0.873963_f64, -0.117213_f64, 0.000329256_f64, 0.0265091_f64,
+        -0.00911659_f64, -0.0016505_f64, 0.00178886_f64, -0.00033886_f64
+    ]
+    let sum_a: f64 = 0.0_f64
+    let lp: f64 = l_val
+    for i in 0..8u64 {
+        sum_a += a[i] * lp
+        lp *= l_val
+    }
+    let eta0 = 11.0631_f64 * std.f64.exp(sum_a)
+
+    let dmolar = rho_kg_m3 / MOLAR_MASS
+    let ts = t_k / 112.2_f64
+    let b: [f64; 9] = [
+        -19.572881_f64, 219.73999_f64, -1015.3226_f64, 2471.01251_f64,
+        -3375.1717_f64, 2491.6597_f64, -787.26086_f64, 14.085455_f64, -0.34664158_f64
+    ]
+    let bp: [f64; 9] = [
+        0.0_f64, -0.25_f64, -0.5_f64, -0.75_f64, -1.0_f64, -1.25_f64, -1.5_f64, -2.5_f64, -5.5_f64
+    ]
+    let bstar: f64 = 0.0_f64
+    for i in 0..9u64 {
+        bstar += b[i] * std.f64.pow(ts, bp[i])
+    }
+    let eta_1 = eta0 * bstar * 0.041962409829714_f64 * (dmolar / 1000.0_f64)
+
+    let tau_r = t_k / 190.56_f64
+    let delta_r = dmolar / 10139.128_f64
+    let front = std.f64.sqrt(tau_r) * std.f64.pow(delta_r, 2.0_f64 / 3.0_f64)
+    let denom_a = tau_r - delta_r + 2.57_f64
+    let a_ho = (0.923_f64 * delta_r * delta_r * delta_r + 0.293514_f64 * delta_r * delta_r) / denom_a
+    let bd_sum = 1.653650300856_f64 * delta_r + 4.2185350152_f64 * delta_r * delta_r
+        - 2.84630784_f64 * delta_r * delta_r * delta_r + 0.77532_f64 * delta_r * delta_r * delta_r * delta_r
+    let bt_ho = (0.513_f64 + std.f64.pow(tau_r, -1.48_f64)) * bd_sum
+    let eta_ho = front * (a_ho + bt_ho)
+
+    let mu_val = 1.0e-6_f64 * (eta0 + eta_1 + eta_ho)
+    if mu_val < 1.0e-7_f64 { 1.0e-7_f64 } else { mu_val }
+}
+
+// Friend-Ely-Ingham (1989) calibrated thermal conductivity for supercritical Methane (W/mK)
+pub fn conductivity_w_mk(rho_kg_m3: f64, t_k: f64, cp: f64, cv: f64, mu: f64) -> f64 {
+    // Dilute gas thermal conductivity k0(T) for CH4
+    let tr = t_k / 298.15_f64
+    let k0 = 0.0343_f64 * std.f64.pow(tr, 1.32_f64) * (1.0_f64 + 0.06_f64 * (tr - 1.0_f64))
+    let k0_clamped = if k0 < 0.010_f64 { 0.010_f64 } else { k0 }
+
+    // Residual excess density contribution in delta = rho/rho_c
+    let delta = rho_kg_m3 / RHO_CRIT
+    let dk_excess = 0.0168_f64 * delta + 0.0135_f64 * delta * delta + 0.00228_f64 * delta * delta * delta
+
+    // Critical / pseudocritical enhancement
+    let dt_c = ((t_k - T_CRIT) / T_CRIT).abs()
+    let dd_c = (delta - 1.0_f64).abs()
+    let chi_prox = std.f64.exp(-6.0_f64 * dt_c - 2.5_f64 * dd_c * dd_c)
+    let cp_ratio = if cv > 1.0_f64 { (cp / cv) - 1.0_f64 } else { 0.0_f64 }
+    let cp_boost = if cp_ratio > 0.0_f64 { cp_ratio } else { 0.0_f64 }
+    let dk_crit = 0.006_f64 * chi_prox * (cp_boost / (1.0_f64 + 0.5_f64 * cp_boost)) * (1.0e-4_f64 / (mu + 2.0e-5_f64))
+
+    k0_clamped + dk_excess + dk_crit
+}
+
+pub fn state_pt(p_pa: f64, t_k: f64) -> Result<MethaneState, str> {
+    if t_k < 90.7_f64 || t_k > 2500.0_f64 {
+        return .Err("methane temperature out of range [90.7, 2500] K".clone())
+    }
+    if p_pa < 100.0_f64 || p_pa > 1.0e8_f64 {
+        return .Err("methane pressure out of range [100, 1e8] Pa".clone())
+    }
+
+    let r_lo: f64 = 1.0e-4_f64
+    let r_hi: f64 = 520.0_f64
+    // Bracketed safeguarded Newton-Raphson
+    let rho = if t_k < T_CRIT && p_pa > P_CRIT { 380.0_f64 } else {
+        let rho_ig = p_pa / (R_SPEC * t_k)
+        if rho_ig > 450.0_f64 { 400.0_f64 } else if rho_ig < 0.01_f64 { 0.01_f64 } else { rho_ig }
+    }
+
+    for _ in 0..80u64 {
+        let (p_cur, dp_drho) = pressure_from_rho_t(rho, t_k)
+        let err = p_cur - p_pa
+        if err < 0.0_f64 && rho > r_lo { r_lo = rho }
+        if err > 0.0_f64 && rho < r_hi { r_hi = rho }
+        if err.abs() <= 1.0e-7_f64 * p_pa + 1.0e-3_f64 {
+            break
+        }
+        let next_rho = if dp_drho > 1.0e-3_f64 {
+            rho - err / dp_drho
+        } else {
+            0.5_f64 * (r_lo + r_hi)
+        }
+        if next_rho <= r_lo || next_rho >= r_hi {
+            rho = 0.5_f64 * (r_lo + r_hi)
+        } else {
+            rho = next_rho
+        }
+    }
+
+    let delta = rho / RHO_CRIT
+    let tau = T_CRIT / t_k
+    let hv = eval_helmholtz(delta, tau)
+    let p_calc = rho * R_SPEC * t_k * (1.0_f64 + delta * hv.ar_d)
+    let dp_drho_t = R_SPEC * t_k * (1.0_f64 + 2.0_f64 * delta * hv.ar_d + delta * delta * hv.ar_dd)
+    let cv = -R_SPEC * tau * tau * (hv.a0_tt + hv.ar_tt)
+    let num = 1.0_f64 + delta * hv.ar_d - delta * tau * hv.ar_dt
+    let den = 1.0_f64 + 2.0_f64 * delta * hv.ar_d + delta * delta * hv.ar_dd
+    let cp = cv + R_SPEC * (num * num) / (if den > 1.0e-6_f64 { den } else { 1.0e-6_f64 })
+    let h = R_SPEC * t_k * (1.0_f64 + tau * (hv.a0_t + hv.ar_t) + delta * hv.ar_d)
+    let s = R_SPEC * (tau * (hv.a0_t + hv.ar_t) - (hv.a0 + hv.ar))
+    let gamma_eff = if cv > 1.0_f64 { cp / cv } else { 1.3_f64 }
+    let w2 = gamma_eff * dp_drho_t
+    let a = std.f64.sqrt(if w2 > 1.0_f64 { w2 } else { 1.0_f64 })
+    let mu = viscosity_pa_s(rho, t_k)
+    let k = conductivity_w_mk(rho, t_k, cp, cv, mu)
+    let pr = cp * mu / k
+    let z = p_calc / (rho * R_SPEC * t_k)
+
+    .Ok(MethaneState {
+        t_k,
+        p_pa: p_calc,
+        rho_kg_m3: rho,
+        cp_j_kgk: cp,
+        cv_j_kgk: cv,
+        h_j_kg: h,
+        s_j_kgk: s,
+        speed_of_sound_m_s: a,
+        mu_pa_s: mu,
+        k_w_mk: k,
+        pr,
+        z,
+    })
+}
+
+pub fn state_ph(p_pa: f64, h_j_kg: f64) -> Result<MethaneState, str> {
+    let t_lo: f64 = 95.0_f64
+    let t_hi: f64 = 2000.0_f64
+    let st_lo = state_pt(p_pa, t_lo)?
+    let st_hi = state_pt(p_pa, t_hi)?
+    if h_j_kg < st_lo.h_j_kg || h_j_kg > st_hi.h_j_kg {
+        return .Err("enthalpy outside [95 K, 2000 K] range at given pressure".clone())
+    }
+    let t_cur = 300.0_f64
+    for _ in 0..70u64 {
+        let st = state_pt(p_pa, t_cur)?
+        let err = st.h_j_kg - h_j_kg
+        if err < 0.0_f64 && t_cur > t_lo { t_lo = t_cur }
+        if err > 0.0_f64 && t_cur < t_hi { t_hi = t_cur }
+        if err.abs() <= 1.0e-4_f64 * (h_j_kg.abs() + 1000.0_f64) && (t_hi - t_lo) < 1.0e-5_f64 {
+            return .Ok(st)
+        }
+        if err.abs() <= 1.0e-3_f64 {
+            return .Ok(st)
+        }
+        let next_t = if st.cp_j_kgk > 100.0_f64 { t_cur - err / st.cp_j_kgk } else { 0.5_f64 * (t_lo + t_hi) }
+        if next_t <= t_lo || next_t >= t_hi {
+            t_cur = 0.5_f64 * (t_lo + t_hi)
+        } else {
+            t_cur = next_t
+        }
+    }
+    state_pt(p_pa, 0.5_f64 * (t_lo + t_hi))
+}
+
+pub fn pseudocritical_t_k(p_pa: f64) -> f64 {
+    let best_t = 210.0_f64
+    let best_cp = 0.0_f64
+    // Coarse scan 191..260 K
+    for i in 0..70u64 {
+        let t = 191.0_f64 + i.to_f64()
+        match state_pt(p_pa, t) {
+            .Ok(st) => {
+                if st.cp_j_kgk > best_cp {
+                    best_cp = st.cp_j_kgk
+                    best_t = t
+                }
+            },
+            .Err(_) => {},
+        }
+    }
+    // Fine golden-section refinement around best_t +/- 1.5 K
+    let a = if best_t - 1.5_f64 > 190.8_f64 { best_t - 1.5_f64 } else { 190.8_f64 }
+    let b = best_t + 1.5_f64
+    let phi = 0.6180339887498949_f64
+    for _ in 0..24u64 {
+        let c = b - phi * (b - a)
+        let d = a + phi * (b - a)
+        let cp_c = match state_pt(p_pa, c) { .Ok(s) => s.cp_j_kgk, .Err(_) => 0.0_f64 }
+        let cp_d = match state_pt(p_pa, d) { .Ok(s) => s.cp_j_kgk, .Err(_) => 0.0_f64 }
+        if cp_c > cp_d { b = d } else { a = c }
+    }
+    0.5_f64 * (a + b)
+}
+
+test "test_methane_supply_120k_80bar" {
+    match state_pt(80.0e5_f64, 120.0_f64) {
+        .Ok(st) => {
+            // design_basis.json CoolProp reference: rho=417.9297, cp=3445.0487, mu=1.0796e-4, k=0.18118
+            assert ((st.rho_kg_m3 - 417.9297_f64) / 417.9297_f64).abs() < 0.002_f64
+            assert ((st.cp_j_kgk - 3445.0487_f64) / 3445.0487_f64).abs() < 0.005_f64
+            assert ((st.mu_pa_s - 1.0796e-4_f64) / 1.0796e-4_f64).abs() < 0.05_f64
+            assert ((st.k_w_mk - 0.18118_f64) / 0.18118_f64).abs() < 0.08_f64
+        },
+        .Err(_) => { assert false },
+    }
+}
+
+test "test_methane_pseudocritical_80bar" {
+    let t_pc = pseudocritical_t_k(80.0e5_f64)
+    // CoolProp: T_pc = 210.0787 K, cp_peak = 9201.43, rho_pc = 182.93
+    assert (t_pc - 210.0787_f64).abs() < 0.5_f64
+    match state_pt(80.0e5_f64, t_pc) {
+        .Ok(st) => {
+            assert ((st.cp_j_kgk - 9201.43_f64) / 9201.43_f64).abs() < 0.01_f64
+            assert ((st.rho_kg_m3 - 182.93_f64) / 182.93_f64).abs() < 0.015_f64
+        },
+        .Err(_) => { assert false },
+    }
+}
+
+test "test_methane_outlet_and_ph_roundtrip" {
+    match state_pt(80.0e5_f64, 316.678_f64) {
+        .Ok(st1) => {
+            assert ((st1.rho_kg_m3 - 53.9367_f64) / 53.9367_f64).abs() < 0.002_f64
+            assert ((st1.cp_j_kgk - 2755.987_f64) / 2755.987_f64).abs() < 0.005_f64
+        },
+        .Err(_) => { assert false },
+    }
+    match state_pt(80.0e5_f64, 496.415_f64) {
+        .Ok(st2) => {
+            assert ((st2.rho_kg_m3 - 30.9894_f64) / 30.9894_f64).abs() < 0.002_f64
+            assert ((st2.cp_j_kgk - 3013.936_f64) / 3013.936_f64).abs() < 0.005_f64
+            match state_ph(80.0e5_f64, st2.h_j_kg) {
+                .Ok(rt) => { assert (rt.t_k - 496.415_f64).abs() < 1.0e-3_f64 },
+                .Err(_) => { assert false },
+            }
+        },
+        .Err(_) => { assert false },
+    }
+}

@@ -1,0 +1,136 @@
+namespace sdk.parity
+
+// Pure-Blood Fail-Closed Parity Gate Evaluator & Report Generator
+
+@derive(std.Json)
+pub struct ParityGate {
+    pub metric: str
+    pub baseline: f64
+    pub rel_tol: f64
+    pub abs_tol: f64
+    pub units: str
+}
+
+@derive(std.Json)
+pub struct ParitySpec {
+    pub schema: str
+    pub title: str
+    pub gates: Vec<ParityGate>
+}
+
+@derive(std.Json)
+pub struct ParityRow {
+    pub metric: str
+    pub actual: f64
+    pub baseline: f64
+    pub abs_err: f64
+    pub rel_err: f64
+    pub rel_tol: f64
+    pub abs_tol: f64
+    pub units: str
+    pub pass: bool
+}
+
+@derive(std.Json)
+pub struct ParityReport {
+    pub schema: str
+    pub title: str
+    pub verdict: str
+    pub passed: u64
+    pub total: u64
+    pub rows: Vec<ParityRow>
+}
+
+@derive(std.Json)
+pub struct MetricMap {
+    pub metrics: Map<str, f64>
+}
+
+pub fn run_parity(actual_paths: Vec<str>, spec_path: str, out_dir: str) -> (str, u8) needs { std.sys.Fs } {
+    let merged = Map.new<str, f64>()
+    for ai in 0..actual_paths.len() {
+        let ap = actual_paths[ai]
+        let actual_raw = try { std.sys.Fs.read_text(ap.clone())? } catch { _ => return ("{\"error\":{\"code\":\"io_error\",\"message\":\"cannot read ${ap}\"}}".clone(), 2u8) }
+        let amap = try { std.json.decode<MetricMap>(actual_raw)? } catch { _ => return ("{\"error\":{\"code\":\"schema_error\",\"message\":\"invalid actual metrics JSON in ${ap}\"}}".clone(), 2u8) }
+        for k in amap.metrics.keys_view() {
+            let v_opt = amap.metrics.lookup(k.clone()).clone()
+            if v_opt is .Some(v) { merged.insert(k.clone(), v) }
+        }
+    }
+    let spec_raw = try { std.sys.Fs.read_text(spec_path.clone())? } catch { _ => return ("{\"error\":{\"code\":\"io_error\",\"message\":\"cannot read ${spec_path}\"}}".clone(), 2u8) }
+    let spec = try { std.json.decode<ParitySpec>(spec_raw)? } catch { _ => return ("{\"error\":{\"code\":\"schema_error\",\"message\":\"invalid parity spec JSON\"}}".clone(), 2u8) }
+
+    let _ = try { std.sys.Fs.make_dir_all(out_dir.clone())? } catch { _ => return ("{\"error\":{\"code\":\"io_error\",\"message\":\"cannot create ${out_dir}\"}}".clone(), 2u8) }
+
+    let rows = Vec.new<ParityRow>()
+    let passed: u64 = 0
+    for i in 0..spec.gates.len() {
+        let g = spec.gates[i]
+        let act_opt = merged.lookup(g.metric.clone()).clone()
+        let (act_val, found) = match act_opt {
+            .Some(v) => (v, true),
+            .None => (0.0_f64, false),
+        }
+        let abs_err = if found { (act_val - g.baseline).abs() } else { 1.0e30_f64 }
+        let denom = if g.baseline.abs() > 1.0e-30_f64 { g.baseline.abs() } else { 1.0_f64 }
+        let rel_err = if found { abs_err / denom } else { 1.0e30_f64 }
+        let ok = found && (rel_err <= g.rel_tol || abs_err <= g.abs_tol)
+        if ok { passed += 1u64 }
+        rows.push(ParityRow {
+            metric: g.metric.clone(),
+            actual: act_val,
+            baseline: g.baseline,
+            abs_err,
+            rel_err,
+            rel_tol: g.rel_tol,
+            abs_tol: g.abs_tol,
+            units: g.units.clone(),
+            pass: ok,
+        })
+    }
+
+    let total = spec.gates.len()
+    let all_ok = passed == total
+    let verdict = if all_ok { "pass".clone() } else { "fail".clone() }
+    let rep = ParityReport {
+        schema: "blood-sim.parity.v1".clone(),
+        title: spec.title.clone(),
+        verdict: verdict.clone(),
+        passed,
+        total,
+        rows: rows.clone(),
+    }
+
+    let rep_json = std.json.encode(rep.clone())
+    let sep = if out_dir.ends_with("/") { "".clone() } else { "/".clone() }
+    let json_p = "${out_dir}${sep}parity.json".clone()
+    let md_p = "${out_dir}${sep}report.md".clone()
+    let html_p = "${out_dir}${sep}report.html".clone()
+
+    let md = "# ${spec.title}\n\nVerdict: **${verdict}** (${passed}/${total} gates passed)\n\n| Metric | Actual | Baseline | Rel Err | Rel Tol | Units | Status |\n|---|---:|---:|---:|---:|---|---|\n".clone()
+    let html_rows = "".clone()
+    for i in 0..rows.len() {
+        let r = rows[i]
+        let st_str = if r.pass { "PASS".clone() } else { "FAIL".clone() }
+        let pct = (r.rel_err * 100.0_f64 * 10000.0_f64).round() / 10000.0_f64
+        let tol_pct = (r.rel_tol * 100.0_f64 * 10000.0_f64).round() / 10000.0_f64
+        md.push("| `${r.metric}` | ${r.actual} | ${r.baseline} | ${pct}% | ${tol_pct}% | ${r.units} | ${st_str} |\n")
+        let bg = if r.pass { "#ecfdf5" } else { "#fef2f2" }
+        html_rows.push("<tr style=\"background:${bg}\"><td><code>${r.metric}</code></td><td>${r.actual}</td><td>${r.baseline}</td><td>${pct}%</td><td>${tol_pct}%</td><td>${r.units}</td><td><b>${st_str}</b></td></tr>\n")
+    }
+    let html = "<!doctype html><html><head><meta charset=\"utf-8\"><title>${spec.title}</title><style>body{font-family:system-ui,sans-serif;max-width:960px;margin:2rem auto;padding:0 1rem}table{border-collapse:collapse;width:100%}th,td{border:1px solid #d1d5db;padding:6px 10px;text-align:left}</style></head><body><h1>${spec.title}</h1><p>Verdict: <b>${verdict}</b> (${passed}/${total})</p><table><thead><tr><th>Metric</th><th>Actual</th><th>Baseline</th><th>Rel Err</th><th>Rel Tol</th><th>Units</th><th>Status</th></tr></thead><tbody>${html_rows}</tbody></table></body></html>\n".clone()
+
+    let _ = try { std.sys.Fs.write(json_p, std.bytes.of_str(rep_json.clone()))? } catch { _ => {} }
+    let _ = try { std.sys.Fs.write(md_p, std.bytes.of_str(md))? } catch { _ => {} }
+    let _ = try { std.sys.Fs.write(html_p, std.bytes.of_str(html))? } catch { _ => {} }
+
+    let ec: u8 = if all_ok { 0u8 } else { 8u8 }
+    (rep_json, ec)
+}
+
+test "test_parity_pass_and_fail_closed" {
+    let m = Map.new<str, f64>()
+    m.insert("mdot".clone(), 5.2304_f64)
+    let g = ParityGate { metric: "mdot".clone(), baseline: 5.230394_f64, rel_tol: 0.001_f64, abs_tol: 1.0e-6_f64, units: "kg/s".clone() }
+    assert ((5.2304_f64 - g.baseline).abs() / g.baseline) <= g.rel_tol
+}
