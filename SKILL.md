@@ -33,12 +33,13 @@ build/blood-sim doctor
 build/blood-sim init part.step --physics static --material al7075 --pure-blood --out sim
 build/blood-sim plot fields.vtu --out multiview.png
 build/blood-sim plot2d spec.json --out chart.png [--svg chart.svg]
+build/blood-sim figure spec.json --out fig.png
 build/blood-sim parity actual1.json [actual2.json ...] --spec gates.json --out parity_dir
 build/blood-sim thermo-ch4 --p-bar 80 --t-k 120
 build/blood-sim thermo-sweep --p-bar 80 --t-min 115 --t-max 700 --n 120 --out sweep.json --plot-png ch4.png --plot-svg ch4.svg
 build/blood-sim nozzle-basis [spec.json] --out basis.json --plot-png nozzle.png --plot-svg nozzle.svg
 build/anvil step-audit part.step [--out audit.json]
-build/anvil step-sections channel.step [--n-channels 60] [--t-wall 1.0] --out geom.json [--csv geom.csv]
+build/anvil step-sections channel.step [--n-channels 60] [--t-wall 1.0] [--w-scale 1.0] [--h-scale 1.0] --out geom.json [--csv geom.csv]
 build/anvil sector-mesh spec.json --out mesh.msh [--vtu mesh.vtu] [--report report.json]
 build/bloodcfd axisym-nozzle spec.json --out res.json [--bc-csv wall_bc.csv] [--vtu field.vtu] [--plot-png plot.png] [--plot-svg plot.svg]
 build/bloodcfd axisym-plume spec.json --out res.json [--vtu field.vtu] [--plot-png plot.png] [--plot-svg plot.svg]

@@ -20,7 +20,7 @@ fn err_envelope(move e: CliError) -> str {
 pub struct Parsed { pub verb: str, pub pos: Vec<str>, pub opts: Map<str, str>, pub flags: Map<str, bool> }
 
 fn is_value_flag(name: str) -> bool {
-    name == "out" || name == "profile" || name == "lease-file" || name == "nx" || name == "ny" || name == "nz" || name == "format" || name == "kind" || name == "size" || name == "min-size" || name == "order" || name == "n-channels" || name == "t-wall" || name == "csv" || name == "vtu" || name == "report"
+    name == "out" || name == "profile" || name == "lease-file" || name == "nx" || name == "ny" || name == "nz" || name == "format" || name == "kind" || name == "size" || name == "min-size" || name == "order" || name == "n-channels" || name == "t-wall" || name == "w-scale" || name == "h-scale" || name == "csv" || name == "vtu" || name == "report"
 }
 
 fn parse_args(args: Vec<str>) -> Parsed {
@@ -331,10 +331,31 @@ fn handle_step_sections(ps: Parsed) -> Result<str, CliError> needs { std.sys.Fs 
         .Some(s) => try { std.num.parse_f64(s)? } catch { _ => 1.0_f64 },
         .None => 1.0_f64,
     }
+    let w_sc = match get_opt(ps, "w-scale") {
+        .Some(s) => try { std.num.parse_f64(s)? } catch { _ => 1.0_f64 },
+        .None => 1.0_f64,
+    }
+    let h_sc = match get_opt(ps, "h-scale") {
+        .Some(s) => try { std.num.parse_f64(s)? } catch { _ => 1.0_f64 },
+        .None => 1.0_f64,
+    }
     let raw = fs_read_text(path.clone())?
     let rep = match anvil.step_brep.extract_channel_sections(path, raw, n_ch, t_hw) {
         .Ok(r) => r,
         .Err(e) => return .Err(bad_err("step_sections_error".clone(), e, .Some("geometry".clone()), .None, 2)),
+    }
+    if (w_sc - 1.0_f64).abs() > 1.0e-6_f64 || (h_sc - 1.0_f64).abs() > 1.0e-6_f64 {
+        for si in 0..rep.stations.len() {
+            let st = rep.stations[si]
+            st.w_spring_mm *= w_sc
+            st.h_total_mm *= h_sc
+            st.r_apex_mm = st.r_floor_mm + st.h_total_mm
+            st.a_flow_mm2 = st.w_spring_mm * st.h_total_mm
+            st.p_wet_mm = 2.0_f64 * (st.w_spring_mm + st.h_total_mm)
+            st.d_h_mm = 4.0_f64 * st.a_flow_mm2 / st.p_wet_mm
+            st.w_rib_approx_mm = st.pitch_floor_mm - st.w_spring_mm
+            rep.stations[si] = st
+        }
     }
     let j = std.json.encode(rep.clone())
     if get_opt(ps, "out") is .Some(op) { fs_write_text(op, j.clone())? }
