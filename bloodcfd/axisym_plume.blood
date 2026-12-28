@@ -313,13 +313,21 @@ pub fn solve_axisym_plume(spec: AxisymPlumeSpec) -> PlumeField {
                     hllc_2d_flux(rc, uc, vc, pc_s, rt, ut, vt, pt, 0.0_f64, 1.0_f64, g)
                 }
 
-                // Shear-layer turbulent eddy viscosity mixing term on axial/radial momentum
-                let nu_t = 0.012_f64 * spec.r_exit_m * u_jet * 0.08_f64
+                // Dynamic mixing-length / shear-layer turbulent eddy viscosity + radial thermal diffusion
                 let visc_u = 0.0_f64
+                let cond_e = 0.0_f64
                 if j > 0u64 && j + 1u64 < nr {
                     let ut_n = rhou_c[i * nr + (j + 1u64)] / rho_c[i * nr + (j + 1u64)]
                     let ub_n = rhou_c[i * nr + (j - 1u64)] / rho_c[i * nr + (j - 1u64)]
-                    visc_u = rc * nu_t * (ut_n - 2.0_f64 * uc + ub_n) / (dr * dr)
+                    let dudr = (ut_n - ub_n) / (2.0_f64 * dr)
+                    let l_m = 0.08_f64 * spec.r_exit_m
+                    let mut_loc = rc * l_m * l_m * dudr.abs() + 0.004_f64 * rc * spec.r_exit_m * u_jet
+                    visc_u = mut_loc * (ut_n - 2.0_f64 * uc + ub_n) / (dr * dr)
+                    let tt_n = gm1 * (rhoe_c[i * nr + (j + 1u64)] - 0.5_f64 * rho_c[i * nr + (j + 1u64)] * (ut_n * ut_n)) / (rho_c[i * nr + (j + 1u64)] * spec.r_gas)
+                    let tb_n = gm1 * (rhoe_c[i * nr + (j - 1u64)] - 0.5_f64 * rho_c[i * nr + (j - 1u64)] * (ub_n * ub_n)) / (rho_c[i * nr + (j - 1u64)] * spec.r_gas)
+                    let tc_n = pc_s / (rc * spec.r_gas)
+                    let k_eff = mut_loc * (g * spec.r_gas / gm1) / 0.85_f64
+                    cond_e = k_eff * (tt_n - 2.0_f64 * tc_n + tb_n) / (dr * dr)
                 }
 
                 let src_r = pc_s * dx * dr
@@ -327,7 +335,7 @@ pub fn solve_axisym_plume(spec: AxisymPlumeSpec) -> PlumeField {
                 let r_next = rho_c[idx] - inv_v * (a_ax * (fr[0] - fl[0]) + a_rt * ft[0] - a_rb * fb[0])
                 let ru_next = rhou_c[idx] - inv_v * (a_ax * (fr[1] - fl[1]) + a_rt * ft[1] - a_rb * fb[1]) + dt * visc_u
                 let rv_next = rhov_c[idx] - inv_v * (a_ax * (fr[2] - fl[2]) + a_rt * ft[2] - a_rb * fb[2]) + dt * (src_r / vol_ax)
-                let re_next = rhoe_c[idx] - inv_v * (a_ax * (fr[3] - fl[3]) + a_rt * ft[3] - a_rb * fb[3])
+                let re_next = rhoe_c[idx] - inv_v * (a_ax * (fr[3] - fl[3]) + a_rt * ft[3] - a_rb * fb[3]) + dt * cond_e
 
                 let r_clamped = if r_next > 1.0e-4_f64 { r_next } else { 1.0e-4_f64 }
                 let ke_n = 0.5_f64 * (ru_next * ru_next + rv_next * rv_next) / r_clamped
@@ -534,18 +542,49 @@ pub fn run_axisym_plume(spec: AxisymPlumeSpec, vtu_opt: Option<str>, plot_png_op
         let _ = try { std.sys.Fs.write(vp, std.bytes.of_str(write_plume_vtu(pf.clone())))? } catch { _ => {} }
     }
     if plot_png_opt is .Some(pp) {
-        let s1 = plot.chart.SeriesSpec { name: "Centerline Mach".clone(), x: pf.cl_s_mm.clone(), y: pf.cl_mach.clone(), color: "#2563eb".clone(), dashed: false, axis: 1u64 }
-        let s2 = plot.chart.SeriesSpec { name: "p / p_back".clone(), x: pf.cl_s_mm.clone(), y: pf.cl_p_ratio.clone(), color: "#dc2626".clone(), dashed: true, axis: 2u64 }
-        let cspec = plot.chart.ChartSpec {
-            title: "Phase 2B URANS Plume Centerline (${spec.name})".clone(),
-            x_label: "Axial Station s (mm)".clone(), y_label: "Mach Number".clone(), y2_label: .Some("p / p_back".clone()),
-            log_y: false, width: 960u64, height: 540u64, chart_type: "line".clone(),
-            series: [s1, s2].to_vec(), hlines: Vec.new<plot.chart.HLineSpec>(),
+        // Transpose (i, j) -> row-major (j, i) for 2D mirrored Mach (top) / Schlieren (bottom)
+        let mach_2d = Vec.with_capacity<f64>(pf.nx * pf.nr)
+        let sch_2d = Vec.with_capacity<f64>(pf.nx * pf.nr)
+        let m_max = 0.1_f64
+        let s_max = 0.1_f64
+        for j in 0..pf.nr {
+            for i in 0..pf.nx {
+                let k = i * pf.nr + j
+                let mv = pf.mach_avg[k]
+                if mv > m_max { m_max = mv }
+                mach_2d.push(mv)
+                let gx = if i + 1u64 < pf.nx { (pf.rho_avg[(i + 1u64) * pf.nr + j] - pf.rho_avg[k]) / pf.dx } else { 0.0_f64 }
+                let gr = if j + 1u64 < pf.nr { (pf.rho_avg[i * pf.nr + (j + 1u64)] - pf.rho_avg[k]) / pf.dr } else { 0.0_f64 }
+                let sv = std.f64.log10(1.0_f64 + std.f64.sqrt(gx * gx + gr * gr))
+                if sv > s_max { s_max = sv }
+                sch_2d.push(sv)
+            }
         }
-        let _ = try { std.sys.Fs.write(pp, plot.chart.render_png(cspec.clone()))? } catch { _ => {} }
-        if plot_svg_opt is .Some(sp_p) {
-            let _ = try { std.sys.Fs.write(sp_p, std.bytes.of_str(plot.chart.render_svg(cspec)))? } catch { _ => {} }
+        let r_max_mm = pf.nr.to_f64() * pf.dr * 1000.0_f64
+        let x_end_mm = pf.s_exit_mm + pf.nx.to_f64() * pf.dx * 1000.0_f64
+        let hm = plot.figure.HeatmapData {
+            nx: pf.nx, ny: pf.nr, x_min: pf.s_exit_mm, x_max: x_end_mm, y_min: -r_max_mm, y_max: r_max_mm,
+            values: mach_2d, colormap: "inferno".clone(), v_min: 0.0_f64, v_max: m_max, colorbar_label: "Mach".clone(),
+            mirrored_bottom: .Some(plot.figure.HeatmapHalf {
+                values: sch_2d, colormap: "greys_r".clone(), v_min: 0.0_f64, v_max: s_max, colorbar_label: "log10(1+|grad rho|)".clone(),
+            }),
         }
+        let p_hm = plot.figure.PanelSpec {
+            row: 0u64, col: 0u64, rowspan: 1u64, colspan: 1u64,
+            title: "${spec.name} (NPR=${((pf.res.npr * 10.0_f64).round() / 10.0_f64)}) | Top: Mach | Bottom: Numerical Schlieren".clone(),
+            x_label: "Axial station s from injector (mm)".clone(), y_label: "r (mm)".clone(), y2_label: .None,
+            x_min: .Some(pf.s_exit_mm), x_max: .Some(x_end_mm), y_min: .Some(-r_max_mm), y_max: .Some(r_max_mm),
+            log_y: false, legend_cols: 1u64, series: Vec.new<plot.figure.SeriesItem>(),
+            vlines: Vec.new<plot.figure.RefLine>(), hlines: Vec.new<plot.figure.RefLine>(),
+            annotations: Vec.new<plot.figure.Annotation>(), heatmap: .Some(hm),
+        }
+        let fspec = plot.figure.FigureSpec {
+            suptitle: "Phase 2B URANS Plume: ${spec.name}".clone(),
+            subtitle: "L_cell/D_e = ${(pf.res.l_cell_over_de * 100.0_f64).round() / 100.0_f64} | Mach disks = ${pf.res.mach_disk_count}".clone(),
+            nrows: 1u64, ncols: 1u64, width: 1400u64, height: 560u64, panels: [p_hm].to_vec(),
+        }
+        let _ = try { std.sys.Fs.write(pp, plot.figure.render_figure_png(fspec))? } catch { _ => {} }
+        let _ = plot_svg_opt
     }
     pf.res
 }

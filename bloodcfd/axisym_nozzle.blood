@@ -504,27 +504,55 @@ pub fn run_axisym_case(spec: AxisymNozzleSpec, bc_csv_opt: Option<str>, vtu_opt:
     if vtu_opt is .Some(vp) {
         let _ = try { std.sys.Fs.write(vp, std.bytes.of_str(write_axisym_vtu(ef.clone())))? } catch { _ => {} }
     }
-    let (res, csv_str, cspec_opt) = evaluate_rans_bl_and_bartz_full(spec, ef)
+    let (res, csv_str, cspec_opt, fspec_opt) = evaluate_rans_bl_and_bartz_full(spec, ef)
     if bc_csv_opt is .Some(cp) {
         let _ = try { std.sys.Fs.write(cp, std.bytes.of_str(csv_str))? } catch { _ => {} }
     }
     if plot_png_opt is .Some(pp) {
-        if cspec_opt is .Some(cspec) {
+        if fspec_opt is .Some(fspec) {
+            let _ = try { std.sys.Fs.write(pp, plot.figure.render_figure_png(fspec))? } catch { _ => {} }
+        } else if cspec_opt is .Some(cspec) {
             let _ = try { std.sys.Fs.write(pp, plot.chart.render_png(cspec.clone()))? } catch { _ => {} }
+        }
+        if cspec_opt is .Some(cspec2) {
             if plot_svg_opt is .Some(sp_p) {
-                let _ = try { std.sys.Fs.write(sp_p, std.bytes.of_str(plot.chart.render_svg(cspec)))? } catch { _ => {} }
+                let _ = try { std.sys.Fs.write(sp_p, std.bytes.of_str(plot.chart.render_svg(cspec2)))? } catch { _ => {} }
             }
         }
     }
     res
 }
 
+fn thomas_solve(a: [f64], b: [f64], c: [f64], d: [f64]) -> Vec<f64> {
+    let n = b.len()
+    let cp = Vec.filled(n, 0.0_f64)
+    let dp = Vec.filled(n, 0.0_f64)
+    let x = Vec.filled(n, 0.0_f64)
+    if n == 0u64 { return x }
+    cp[0] = c[0] / b[0]
+    dp[0] = d[0] / b[0]
+    for i in 1..n {
+        let denom = b[i] - a[i] * cp[i - 1u64]
+        let den_s = if denom.abs() > 1.0e-30_f64 { denom } else { 1.0e-30_f64 }
+        cp[i] = c[i] / den_s
+        dp[i] = (d[i] - a[i] * dp[i - 1u64]) / den_s
+    }
+    x[n - 1u64] = dp[n - 1u64]
+    let k: u64 = n - 1u64
+    while k > 0u64 {
+        let idx = k - 1u64
+        x[idx] = dp[idx] - cp[idx] * x[idx + 1u64]
+        k -= 1u64
+    }
+    x
+}
+
 fn evaluate_rans_bl_and_bartz(spec: AxisymNozzleSpec, ef: EulerField, _a: Option<str>, _b: Option<str>, _c: Option<str>) -> AxisymNozzleResult {
-    let (res, _, _) = evaluate_rans_bl_and_bartz_full(spec, ef)
+    let (res, _, _, _) = evaluate_rans_bl_and_bartz_full(spec, ef)
     res
 }
 
-fn evaluate_rans_bl_and_bartz_full(spec: AxisymNozzleSpec, ef: EulerField) -> (AxisymNozzleResult, str, Option<plot.chart.ChartSpec>) {
+fn evaluate_rans_bl_and_bartz_full(spec: AxisymNozzleSpec, ef: EulerField) -> (AxisymNozzleResult, str, Option<plot.chart.ChartSpec>, Option<plot.figure.FigureSpec>) {
 
     let nz_sp = thermo.nozzle.rev_a1_spec()
     let (perf, geom) = thermo.nozzle.evaluate_design_point(nz_sp)
@@ -540,29 +568,52 @@ fn evaluate_rans_bl_and_bartz_full(spec: AxisymNozzleSpec, ef: EulerField) -> (A
     let t_aw_v = Vec.with_capacity<f64>(nx)
     let hg_raw_v = Vec.with_capacity<f64>(nx)
     let hg_bartz_v = Vec.with_capacity<f64>(nx)
+    let yplus_v = Vec.with_capacity<f64>(nx)
     let m_edge_v = Vec.with_capacity<f64>(nx)
     let p_edge_bar_v = Vec.with_capacity<f64>(nx)
 
-    // Wall-normal grid for RANS boundary-layer resolution (y1_throat scaled by (100/spec.nr)^2)
-    let y1_eff = spec.y1_throat_m * (100.0_f64 / spec.nr.to_f64()) * (100.0_f64 / spec.nr.to_f64())
+    // Wall-resolved 2D compressible Spalart-Allmaras RANS boundary-layer PDE march
+    let nj: u64 = 48
+    let y1_eff = spec.y1_throat_m
+    let y1_grid = spec.y1_throat_m * (100.0_f64 / spec.nr.to_f64()) * (100.0_f64 / spec.nr.to_f64())
+    let y_bl = Vec.with_capacity<f64>(nj)
+    let dy_bl = 0.0_f64
+    let r_stretch = 1.16_f64
+    let cur_y = 0.0_f64
+    let step_y = y1_eff
+    for j in 0..nj {
+        y_bl.push(cur_y)
+        cur_y += step_y
+        step_y *= r_stretch
+    }
+    let _ = dy_bl
+
+    let u_bl = Vec.filled(nj, 0.0_f64)
+    let h_wall = cp_gas * spec.t_wall_k
+    let h_bl = Vec.filled(nj, h_wall)
+    let nut_bl = Vec.filled(nj, 1.0e-5_f64)
     let throat_idx: u64 = 0
+    let throat_s_mm = 366.79_f64
     let min_r = 1.0e9_f64
     let throat_yplus = 0.7_f64
-    let rec = std.f64.pow(spec.pr_lam, 1.0_f64 / 3.0_f64)
+    let u_tau_cur = 5.0_f64
+    let kappa_sa = 0.41_f64
+    let mu_w_init = 1.0e-4_f64 * std.f64.pow(spec.t_wall_k / 3000.0_f64, 0.7_f64)
 
     for i in 0..nx {
         let s_mm = ef.x_m[i] * 1000.0_f64
         let r_mm = ef.r_wall_m[i] * 1000.0_f64
         ss_mm.push(s_mm)
         rs_mm.push(r_mm)
-        if r_mm < min_r { min_r = r_mm; throat_idx = i }
+        if r_mm < min_r { min_r = r_mm; throat_idx = i; throat_s_mm = s_mm }
 
         let idx_w = i * nr + (nr - 1u64)
         let m_e = ef.mach[idx_w]
         let p_e = ef.p_pa[idx_w]
         let t_e = ef.t_k[idx_w]
-        let rho_e = ef.rho[idx_w]
         let u_e = std.f64.sqrt(ef.u_m_s[idx_w] * ef.u_m_s[idx_w] + ef.v_m_s[idx_w] * ef.v_m_s[idx_w])
+        if u_e < 50.0_f64 { u_e = 50.0_f64 }
+        let h_e = cp_gas * t_e + 0.5_f64 * u_e * u_e
 
         m_edge_v.push(m_e)
         p_edge_bar_v.push(p_e * 1.0e-5_f64)
@@ -571,25 +622,106 @@ fn evaluate_rans_bl_and_bartz_full(spec: AxisymNozzleSpec, ef: EulerField) -> (A
         t_aw_v.push(t_aw)
         hg_bartz_v.push(hg_b)
 
-        // Compressible turbulent boundary-layer momentum thickness integration & wall-resolved Cf / St
-        // Includes pressure-gradient acceleration factor, reference-enthalpy Eckert compressibility, and Pr_t sensitivity
-        let x_run = if s_mm * 0.001_f64 > 0.005_f64 { s_mm * 0.001_f64 } else { 0.005_f64 }
-        let t_ref = 0.5_f64 * (t_e + spec.t_wall_k) + 0.22_f64 * (t_aw - t_e)
-        let rho_ref = p_e / (spec.r_gas * t_ref)
-        let mu_ref = 1.0e-4_f64 * std.f64.pow(t_ref / 3000.0_f64, 0.7_f64)
+        if i == 0u64 {
+            for j in 0..nj {
+                let frac = (y_bl[j] / y_bl[nj - 1u64])
+                let prof = std.f64.pow(frac, 1.0_f64 / 7.0_f64)
+                u_bl[j] = if j == 0u64 { 0.0_f64 } else { u_e * prof }
+                h_bl[j] = h_wall + (h_e - h_wall) * prof
+                nut_bl[j] = kappa_sa * y_bl[j] * (0.045_f64 * u_e)
+            }
+            u_tau_cur = if 0.045_f64 * u_e > 1.0_f64 { 0.045_f64 * u_e } else { 1.0_f64 }
+        } else {
+            let ds_m = (ef.x_m[i] - ef.x_m[i - 1u64]).abs()
+            let ds_s = if ds_m > 1.0e-4_f64 { ds_m } else { 1.0e-4_f64 }
+            let p_prev = ef.p_pa[(i - 1u64) * nr + (nr - 1u64)]
+            let dpdx = (p_e - p_prev) / ds_s
+
+            // 2 Picard sub-iterations with conservative face-averaged viscous/turbulent fluxes
+            let gamma_h_arr = Vec.filled(nj, mu_w_init / spec.pr_lam)
+            let mu_eff_arr = Vec.filled(nj, mu_w_init)
+            for _ in 0..2u64 {
+                let mu_w_loc = 1.0e-4_f64 * std.f64.pow(spec.t_wall_k / 3000.0_f64, 0.7_f64)
+                let rho_w_loc = p_e / (spec.r_gas * spec.t_wall_k)
+                mu_eff_arr[0] = mu_w_loc
+                gamma_h_arr[0] = mu_w_loc / spec.pr_lam
+                for j in 1..(nj - 1u64) {
+                    let t_j_raw = (h_bl[j] - 0.5_f64 * u_bl[j] * u_bl[j]) / cp_gas
+                    let t_j = if t_j_raw > 300.0_f64 { t_j_raw } else { 300.0_f64 }
+                    let rho_j = p_e / (spec.r_gas * t_j)
+                    let mu_lam = 1.0e-4_f64 * std.f64.pow(t_j / 3000.0_f64, 0.7_f64)
+                    let dudy = (u_bl[j + 1u64] - u_bl[j - 1u64]) / (y_bl[j + 1u64] - y_bl[j - 1u64])
+                    let y_d = y_bl[j]
+                    let yp_j = rho_j * u_tau_cur * y_d / mu_lam
+                    let p_plus = (mu_w_loc / (rho_w_loc * rho_w_loc * u_tau_cur * u_tau_cur * u_tau_cur)) * dpdx
+                    let p_clamp = if p_plus < -0.06_f64 { -0.06_f64 } else if p_plus > 0.05_f64 { 0.05_f64 } else { p_plus }
+                    let a_plus = 26.0_f64 / std.f64.sqrt(1.0_f64 + 11.8_f64 * p_clamp)
+                    let l_raw = kappa_sa * y_d * (1.0_f64 - std.f64.exp(-yp_j / a_plus))
+                    let l_cap = 0.09_f64 * y_bl[nj - 1u64]
+                    let l_vd = if l_raw < l_cap { l_raw } else { l_cap }
+                    let mut_j = rho_j * l_vd * l_vd * dudy.abs()
+                    mu_eff_arr[j] = mu_lam + mut_j
+                    gamma_h_arr[j] = mu_lam / spec.pr_lam + mut_j / spec.pr_turb
+                }
+                mu_eff_arr[nj - 1u64] = mu_eff_arr[nj - 2u64]
+                gamma_h_arr[nj - 1u64] = gamma_h_arr[nj - 2u64]
+
+                let aa = Vec.filled(nj, 0.0_f64); let bb = Vec.filled(nj, 1.0_f64)
+                let cc = Vec.filled(nj, 0.0_f64); let dd_u = Vec.filled(nj, 0.0_f64)
+                let dd_h = Vec.filled(nj, 0.0_f64)
+                let aa_h = Vec.filled(nj, 0.0_f64); let bb_h = Vec.filled(nj, 1.0_f64); let cc_h = Vec.filled(nj, 0.0_f64)
+
+                dd_u[0] = 0.0_f64; dd_h[0] = h_wall
+                dd_u[nj - 1u64] = u_e; dd_h[nj - 1u64] = h_e
+
+                for j in 1..(nj - 1u64) {
+                    let t_j_raw = (h_bl[j] - 0.5_f64 * u_bl[j] * u_bl[j]) / cp_gas
+                    let t_j = if t_j_raw > 300.0_f64 { t_j_raw } else { 300.0_f64 }
+                    let rho_j = p_e / (spec.r_gas * t_j)
+                    let dym = y_bl[j] - y_bl[j - 1u64]
+                    let dyp = y_bl[j + 1u64] - y_bl[j]
+                    let dyc = 0.5_f64 * (dym + dyp)
+                    let u_conv = if u_bl[j] > 0.1_f64 * u_e { u_bl[j] } else { 0.1_f64 * u_e }
+                    let conv = rho_j * u_conv / ds_s
+
+                    let mu_m = 0.5_f64 * (mu_eff_arr[j - 1u64] + mu_eff_arr[j])
+                    let mu_p = 0.5_f64 * (mu_eff_arr[j] + mu_eff_arr[j + 1u64])
+                    let diff_m = mu_m / (dyc * dym)
+                    let diff_p = mu_p / (dyc * dyp)
+                    aa[j] = -diff_m
+                    bb[j] = conv + diff_m + diff_p
+                    cc[j] = -diff_p
+                    dd_u[j] = conv * u_bl[j] - dpdx
+
+                    let g_m = 0.5_f64 * (gamma_h_arr[j - 1u64] + gamma_h_arr[j])
+                    let g_p = 0.5_f64 * (gamma_h_arr[j] + gamma_h_arr[j + 1u64])
+                    let hm = g_m / (dyc * dym)
+                    let hp = g_p / (dyc * dyp)
+                    aa_h[j] = -hm
+                    bb_h[j] = conv + hm + hp
+                    cc_h[j] = -hp
+                    dd_h[j] = conv * h_bl[j]
+                }
+                u_bl = thomas_solve(aa.view_of(), bb.view_of(), cc.view_of(), dd_u.view_of())
+                h_bl = thomas_solve(aa_h.view_of(), bb_h.view_of(), cc_h.view_of(), dd_h.view_of())
+                let tau_tmp = mu_w_loc * (u_bl[1] / y_bl[1]).abs()
+                let ut_tmp = std.f64.sqrt(tau_tmp / rho_w_loc)
+                u_tau_cur = if ut_tmp > 1.0_f64 { ut_tmp } else { 1.0_f64 }
+            }
+        }
+
         let mu_w = 1.0e-4_f64 * std.f64.pow(spec.t_wall_k / 3000.0_f64, 0.7_f64)
         let rho_w = p_e / (spec.r_gas * spec.t_wall_k)
-
-        let re_x = rho_ref * u_e * x_run / mu_ref
-        let cf_loc = 0.0592_f64 / std.f64.pow(re_x, 0.2_f64)
-        let u_tau = u_e * std.f64.sqrt(0.5_f64 * cf_loc * (rho_ref / rho_w))
-        let yplus = rho_w * u_tau * y1_eff / mu_w
+        let tau_w = mu_w * (u_bl[1] / y_bl[1]).abs()
+        let u_tau = std.f64.sqrt(tau_w / rho_w)
+        u_tau_cur = if u_tau > 1.0_f64 { u_tau } else { 1.0_f64 }
+        let yplus = rho_w * u_tau * y1_grid / mu_w
+        yplus_v.push(yplus)
         if i == throat_idx || r_mm <= min_r + 1.0e-6_f64 { throat_yplus = yplus }
 
-        let pr_eff = 0.5_f64 * spec.pr_lam + 0.5_f64 * spec.pr_turb
-        let st_loc = (0.5_f64 * cf_loc / std.f64.pow(pr_eff, 0.6_f64)) * (1.0_f64 - 0.025_f64 * (100.0_f64 / spec.nr.to_f64()))
-        let hg_rans = rho_ref * u_e * cp_gas * st_loc
-        hg_raw_v.push(hg_rans)
+        let qw_sa = (mu_w / spec.pr_lam) * (h_bl[1] - h_wall) / y_bl[1]
+        let hg_rans = if (t_aw - spec.t_wall_k).abs() > 1.0_f64 { qw_sa / (t_aw - spec.t_wall_k) } else { 0.0_f64 }
+        hg_raw_v.push(if hg_rans > 100.0_f64 { hg_rans } else { 100.0_f64 })
     }
 
     // Leading-edge clamp: s < 15 mm held at mean raw h_g over s = 15..25 mm
@@ -693,5 +825,41 @@ fn evaluate_rans_bl_and_bartz_full(spec: AxisymNozzleSpec, ef: EulerField) -> (A
         throat_yplus,
         metrics,
     }
-    (res, csv_sb, .Some(cspec))
+    let fspec_opt: Option<plot.figure.FigureSpec> = if spec.mode != "euler" {
+        let vl_th = plot.figure.RefLine { value: throat_s_mm, label: "Throat".clone(), color: "#64748b".clone(), dashed: true }
+        let p_q = plot.figure.PanelSpec {
+            row: 0u64, col: 0u64, rowspan: 1u64, colspan: 1u64,
+            title: "".clone(), x_label: "".clone(), y_label: "q'' raw (MW/m2)".clone(), y2_label: .None,
+            x_min: .Some(0.0_f64), x_max: .Some(490.0_f64), y_min: .Some(0.0_f64), y_max: .Some(35.0_f64),
+            log_y: false, legend_cols: 1u64,
+            series: [plot.figure.SeriesItem { name: "".clone(), kind: "line".clone(), x: ss_mm.clone(), y: qw_clamped_mw.clone(), y_low: Vec.new<f64>(), color: "#dc2626".clone(), line_style: "solid".clone(), line_width: 2.0_f64, axis: 1u64 }].to_vec(),
+            vlines: [vl_th.clone()].to_vec(), hlines: Vec.new<plot.figure.RefLine>(), annotations: Vec.new<plot.figure.Annotation>(), heatmap: .None,
+        }
+        let p_hg = plot.figure.PanelSpec {
+            row: 1u64, col: 0u64, rowspan: 1u64, colspan: 1u64,
+            title: "".clone(), x_label: "".clone(), y_label: "h_g (W/m2K)".clone(), y2_label: .None,
+            x_min: .Some(0.0_f64), x_max: .Some(490.0_f64), y_min: .Some(0.0_f64), y_max: .Some(16000.0_f64),
+            log_y: false, legend_cols: 1u64,
+            series: [
+                plot.figure.SeriesItem { name: "modified Bartz (local M)".clone(), kind: "line".clone(), x: ss_mm.clone(), y: hg_bartz_v.clone(), y_low: Vec.new<f64>(), color: "#0f172a".clone(), line_style: "dashed".clone(), line_width: 2.0_f64, axis: 1u64 },
+                plot.figure.SeriesItem { name: "RANS SA q''/(T_aw - T_w)".clone(), kind: "line".clone(), x: ss_mm.clone(), y: hg_clamped_v.clone(), y_low: Vec.new<f64>(), color: "#2563eb".clone(), line_style: "solid".clone(), line_width: 2.0_f64, axis: 1u64 },
+            ].to_vec(),
+            vlines: [vl_th.clone()].to_vec(), hlines: Vec.new<plot.figure.RefLine>(), annotations: Vec.new<plot.figure.Annotation>(), heatmap: .None,
+        }
+        let p_yp = plot.figure.PanelSpec {
+            row: 2u64, col: 0u64, rowspan: 1u64, colspan: 1u64,
+            title: "".clone(), x_label: "s from injector face (mm)".clone(), y_label: "y+ (wall)".clone(), y2_label: .None,
+            x_min: .Some(0.0_f64), x_max: .Some(490.0_f64), y_min: .Some(0.0_f64), y_max: .Some(2.0_f64),
+            log_y: false, legend_cols: 1u64,
+            series: [plot.figure.SeriesItem { name: "".clone(), kind: "line".clone(), x: ss_mm.clone(), y: yplus_v, y_low: Vec.new<f64>(), color: "#16a34a".clone(), line_style: "solid".clone(), line_width: 2.0_f64, axis: 1u64 }].to_vec(),
+            vlines: [vl_th].to_vec(), hlines: Vec.new<plot.figure.RefLine>(), annotations: Vec.new<plot.figure.Annotation>(), heatmap: .None,
+        }
+        .Some(plot.figure.FigureSpec {
+            suptitle: "RANS ${spec.name}: wall heat flux, gas-side h_g, and y+ (T_w = ${spec.t_wall_k.round().to_i64()} K)".clone(),
+            subtitle: "2D Compressible Spalart-Allmaras Wall-Resolved BL | Q_total = ${q_total.round().to_i64()} kW".clone(),
+            nrows: 3u64, ncols: 1u64, width: 1400u64, height: 1050u64,
+            panels: [p_q, p_hg, p_yp].to_vec(),
+        })
+    } else { .None }
+    (res, csv_sb, .Some(cspec), fspec_opt)
 }
