@@ -165,6 +165,7 @@ fn route(ps: Parsed) -> Result<str, CliError> needs { std.sys.Fs, std.sys.Stdio,
     if verb == "gci" { return handle_gci(ps) }
     if verb == "vv" { return crucible.vvbench.handle_vv(ps) }
     if verb == "regen-cht" { return handle_regen_cht(ps) }
+    if verb == "tca-fea" { return handle_tca_fea(ps) }
     if verb == "convert" { return handle_convert(ps) }
     if verb == "case" { return handle_case_new(ps) }
     if verb == "mcp" { return crucible.mcp.serve() }
@@ -197,6 +198,24 @@ fn handle_regen_cht(ps: Parsed) -> Result<str, CliError> needs { std.sys.Fs, std
     if get_opt(ps, "out") is .Some(op) { fs_write_text(op, j.clone())? }
     if res.verdict != "pass" {
         return .Err(bad_err("verification_failed".clone(), "regen-cht energy balance failed (${res.energy_imbalance_pct}%)".clone(), .Some("energy_balance".clone()), .None, 8))
+    }
+    .Ok(j)
+}
+
+fn handle_tca_fea(ps: Parsed) -> Result<str, CliError> needs { std.sys.Fs, std.tasks.Tasks } {
+    if ps.pos.len() == 0u64 {
+        return .Err(bad_err("usage_error".clone(), "usage: crucible tca-fea <spec.json> [--out <res.json>] [--vtu <out.vtu>]".clone(), .Some("argv[1]".clone()), .None, 2))
+    }
+    let raw = fs_read_text(ps.pos[0].clone())?
+    let sp = try { std.json.decode<crucible.tca_fea.TcaFeaSpec>(raw)? } catch { _ => return .Err(bad_err("schema_error".clone(), "invalid TcaFeaSpec JSON".clone(), .Some("spec".clone()), .None, 2)) }
+    let res = match crucible.tca_fea.run_tca_fea(sp, get_opt(ps, "vtu")) {
+        .Ok(r) => r,
+        .Err(e) => return .Err(bad_err("tca_fea_error".clone(), e, .Some("tca_fea".clone()), .None, 2)),
+    }
+    let j = std.json.encode(res.clone())
+    if get_opt(ps, "out") is .Some(op) { fs_write_text(op, j.clone())? }
+    if res.verdict != "pass" {
+        return .Err(bad_err("verification_failed".clone(), "tca-fea verification failed for ${res.name}".clone(), .Some("tca_fea".clone()), .None, 8))
     }
     .Ok(j)
 }
