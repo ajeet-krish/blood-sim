@@ -82,6 +82,7 @@ test "test_revolved_mesher_sector_and_360" {
         flange_s_max_mm: 12.0_f64,
         flange_r_out_mm: 93.0_f64,
         channel_geom_json: .None,
+        flight_features: .None,
     }
     let (m30, r30) = anvil.revolved_mesher.generate_sector_mesh(sp30)
     assert r30.verdict == "pass"
@@ -110,6 +111,7 @@ test "test_revolved_mesher_sector_and_360" {
         flange_s_max_mm: 12.0_f64,
         flange_r_out_mm: 93.0_f64,
         channel_geom_json: .None,
+        flight_features: .None,
     }
     let (m360, r360) = anvil.revolved_mesher.generate_sector_mesh(sp360)
     assert r360.verdict == "pass"

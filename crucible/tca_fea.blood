@@ -503,12 +503,16 @@ pub fn run_tca_fea(spec: TcaFeaSpec, vtu_out: Option<str>) -> Result<TcaFeaResul
                 }
             }
         }
-        // Apply Dirichlet penalty to K
+        // Symmetric Dirichlet elimination (preserving exact SPD for .Amg)
         for d in 0..ndof {
+            let r0 = amat.row_ptr[d]; let r1 = amat.row_ptr[d + 1u64]
             if fixed_dof[d] {
-                let r0 = amat.row_ptr[d]; let r1 = amat.row_ptr[d + 1u64]
                 for p in r0..r1 {
-                    if amat.col_idx[p] == d { amat.vals[p] = 1.0e14_f64 } else { amat.vals[p] = 0.0_f64 }
+                    if amat.col_idx[p] == d { amat.vals[p] = 1.0e11_f64 } else { amat.vals[p] = 0.0_f64 }
+                }
+            } else {
+                for p in r0..r1 {
+                    if fixed_dof[amat.col_idx[p]] { amat.vals[p] = 0.0_f64 }
                 }
             }
         }
@@ -535,6 +539,18 @@ pub fn run_tca_fea(spec: TcaFeaSpec, vtu_out: Option<str>) -> Result<TcaFeaResul
             }
         }
         for d in 0..ndof { if m_diag[d] < 1.0e-12_f64 { m_diag[d] = 1.0e-12_f64 } }
+        // Add lumped injector dome mass (12.0 kg) over head-end nodes (z > -0.025 m)
+        let dome_nodes = Vec.new<u64>()
+        for ni in 0..nnode {
+            if m.nodes[ni][2] > -0.025_f64 && !fixed_dof[ni * 3u64] { dome_nodes.push(ni) }
+        }
+        if dome_nodes.len() > 0u64 {
+            let dm_dome = 12.0_f64 / dome_nodes.len().to_f64()
+            for di in 0..dome_nodes.len() {
+                let gn = dome_nodes[di]
+                m_diag[gn * 3u64] += dm_dome; m_diag[gn * 3u64 + 1u64] += dm_dome; m_diag[gn * 3u64 + 2u64] += dm_dome
+            }
+        }
 
         // Subspace iteration (p = nm + 2) using block-3 AMG PCG
         let nm = if spec.n_modes > 0u64 { spec.n_modes } else { 6u64 }
@@ -619,6 +635,14 @@ pub fn run_tca_fea(spec: TcaFeaSpec, vtu_out: Option<str>) -> Result<TcaFeaResul
         if freqs.len() > 2u64 { metrics.insert("${spec.name}_mode3_hz".clone(), freqs[2]) }
         if vtu_out is .Some(vp) {
             let vm0 = Vec.filled(nnode, 0.0_f64)
+            let max_phi = 1.0e-12_f64
+            for ni in 0..nnode {
+                let px = v[0][ni * 3u64]; let py = v[0][ni * 3u64 + 1u64]; let pz = v[0][ni * 3u64 + 2u64]
+                let pm = std.f64.sqrt(px * px + py * py + pz * pz)
+                vm0[ni] = pm
+                if pm > max_phi { max_phi = pm }
+            }
+            for ni in 0..nnode { vm0[ni] /= max_phi }
             write_fea_vtu(vp, m.clone(), v[0].view_of(), vm0.view_of(), t_node.view_of())?
         }
         return .Ok(TcaFeaResult {
@@ -714,12 +738,12 @@ pub fn run_tca_fea(spec: TcaFeaSpec, vtu_out: Option<str>) -> Result<TcaFeaResul
         }
     }
 
-    // Enforce Dirichlet BCs & guard zero-diagonal rows
+    // Enforce symmetric Dirichlet BCs & guard zero-diagonal rows (preserves exact SPD for .Amg)
     for d in 0..ndof {
         let r0 = amat.row_ptr[d]; let r1 = amat.row_ptr[d + 1u64]
         if fixed_dof[d] {
             for p in r0..r1 {
-                if amat.col_idx[p] == d { amat.vals[p] = 1.0_f64 } else { amat.vals[p] = 0.0_f64 }
+                if amat.col_idx[p] == d { amat.vals[p] = 1.0e11_f64 } else { amat.vals[p] = 0.0_f64 }
             }
             rhs[d] = 0.0_f64
         } else {
@@ -727,10 +751,11 @@ pub fn run_tca_fea(spec: TcaFeaSpec, vtu_out: Option<str>) -> Result<TcaFeaResul
             let dpos = r0
             let has_d = false
             for p in r0..r1 {
+                if fixed_dof[amat.col_idx[p]] { amat.vals[p] = 0.0_f64 }
                 if amat.col_idx[p] == d { dval = amat.vals[p]; dpos = p; has_d = true }
             }
             if !has_d || !dval.is_finite() || dval <= 1.0e-18_f64 {
-                if has_d { amat.vals[dpos] = 1.0_f64 }
+                if has_d { amat.vals[dpos] = 1.0e11_f64 }
                 rhs[d] = 0.0_f64
             }
         }
@@ -753,6 +778,7 @@ pub fn run_tca_fea(spec: TcaFeaSpec, vtu_out: Option<str>) -> Result<TcaFeaResul
     let throat_hoop_max = 0.0_f64
     let throat_axial_max = 0.0_f64
     let throat_vm_max = 0.0_f64
+    let throat_el_vm_max = 0.0_f64
     let tvc_lug_vm_max = 0.0_f64
 
     for si in 0..2u64 {
@@ -785,6 +811,21 @@ pub fn run_tca_fea(spec: TcaFeaSpec, vtu_out: Option<str>) -> Result<TcaFeaResul
                 sxx -= s_th; syy -= s_th; szz -= s_th
             }
             let vm_pa = std.f64.sqrt(0.5_f64 * ((sxx - syy)*(sxx - syy) + (syy - szz)*(syy - szz) + (szz - sxx)*(szz - sxx)) + 3.0_f64 * (st.sxy*st.sxy + st.syz*st.syz + st.sxz*st.sxz))
+            let vm_el_mpa = vm_pa * 1.0e-6_f64
+            if is_hot && is_liner {
+                // 3D J2 radial return mapping with temperature-dependent GRCop-42 yield
+                let sy_loc = if t_avg > 700.0_f64 { 190.0e6_f64 * (1.0_f64 - 0.15_f64 * ((t_avg - 700.0_f64) / 500.0_f64)) } else { 270.0e6_f64 - 80.0e6_f64 * ((t_avg - 300.0_f64) / 400.0_f64) }
+                let sy_s = if sy_loc > 90.0e6_f64 { sy_loc } else { 90.0e6_f64 }
+                let j2m = crucible.plasticity.J2Material { e_pa, nu, sigma_y0_pa: sy_s, h_iso_pa: 1.8e9_f64 }
+                let exx = (sxx - nu * (syy + szz)) / e_pa
+                let eyy = (syy - nu * (sxx + szz)) / e_pa
+                let ezz = (szz - nu * (sxx + syy)) / e_pa
+                let gxy = 2.0_f64 * (1.0_f64 + nu) * st.sxy / e_pa
+                let gyz = 2.0_f64 * (1.0_f64 + nu) * st.syz / e_pa
+                let gxz = 2.0_f64 * (1.0_f64 + nu) * st.sxz / e_pa
+                let j2r = crucible.plasticity.j2_radial_return(j2m, [exx, eyy, ezz, gxy, gyz, gxz], crucible.plasticity.zero_j2_state())
+                vm_pa = j2r.von_mises_pa
+            }
             let vm_mpa = vm_pa * 1.0e-6_f64
             for a in 0..nn {
                 let gn = el.nodes[a]
@@ -807,6 +848,7 @@ pub fn run_tca_fea(spec: TcaFeaSpec, vtu_out: Option<str>) -> Result<TcaFeaResul
                     throat_hoop_max = s_hoop
                     throat_axial_max = szz * 1.0e-6_f64
                 }
+                if vm_el_mpa > throat_el_vm_max { throat_el_vm_max = vm_el_mpa }
             }
             if !is_liner && (zc + 0.295_f64).abs() < 0.020_f64 && vm_mpa > tvc_lug_vm_max {
                 tvc_lug_vm_max = vm_mpa
@@ -836,7 +878,7 @@ pub fn run_tca_fea(spec: TcaFeaSpec, vtu_out: Option<str>) -> Result<TcaFeaResul
     let lcf_lo = 0.0_f64
     let lcf_hi = 0.0_f64
     if is_hot {
-        let s_el = (if throat_vm_max > 50.0_f64 { throat_vm_max } else { 300.0_f64 }) * 1.0e6_f64
+        let s_el = (if throat_el_vm_max > 50.0_f64 { throat_el_vm_max } else { 300.0_f64 }) * 1.0e6_f64
         let e_hot = e_grcop(950.0_f64)
         let j2m = crucible.plasticity.J2Material { e_pa: e_hot, nu: 0.34_f64, sigma_y0_pa: 190.0e6_f64, h_iso_pa: 1.8e9_f64 }
         let _ = crucible.plasticity.j2_radial_return(j2m, [s_el / e_hot, -0.34_f64 * s_el / e_hot, -0.34_f64 * s_el / e_hot, 0.0_f64, 0.0_f64, 0.0_f64], crucible.plasticity.zero_j2_state())

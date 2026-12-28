@@ -26,6 +26,7 @@ pub struct SectorMeshSpec {
     pub flange_s_max_mm: f64
     pub flange_r_out_mm: f64
     pub channel_geom_json: Option<str>
+    pub flight_features: Option<bool>
 }
 
 @derive(std.Json)
@@ -254,6 +255,15 @@ pub fn generate_sector_mesh(spec: SectorMeshSpec) -> (mesh.Mesh, SectorMeshRepor
             spec.flange_r_out_mm
         } else {
             r_jk_out_base
+        }
+        let has_flight = match spec.flight_features { .Some(v) => v, .None => false }
+        if has_flight {
+            if s_mm >= 280.0_f64 && s_mm <= 310.0_f64 && 68.83_f64 > r_jk_out {
+                r_jk_out = 68.83_f64
+            }
+            if s_mm >= 479.0_f64 {
+                r_jk_out += 3.5_f64
+            }
         }
 
         for ir_i in 0..nr_nodes {
