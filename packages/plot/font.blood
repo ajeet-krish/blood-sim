@@ -1,0 +1,197 @@
+namespace plot.font
+
+// Clean anti-aliased vector-stroke font for matplotlib-grade PNG rendering.
+// Supports full ASCII (uppercase, lowercase, digits, punctuation) with horizontal
+// and 90-deg counter-clockwise rotated vertical text.
+
+fn blend_px(mut img: Vec<u8>, w: u64, h: u64, x: i64, y: i64, r: u8, g: u8, b: u8, alpha: f64) {
+    if x < 0i64 || y < 0i64 || x >= w.to_i64() || y >= h.to_i64() { return }
+    let a = if alpha < 0.0_f64 { 0.0_f64 } else if alpha > 1.0_f64 { 1.0_f64 } else { alpha }
+    if a <= 0.005_f64 { return }
+    let idx = (y.to_u64() * w + x.to_u64()) * 3u64
+    let r0 = img[idx].to_f64()
+    let g0 = img[idx + 1u64].to_f64()
+    let b0 = img[idx + 2u64].to_f64()
+    img[idx] = (r0 + a * (r.to_f64() - r0)).round().to_u8()
+    img[idx + 1u64] = (g0 + a * (g.to_f64() - g0)).round().to_u8()
+    img[idx + 2u64] = (b0 + a * (b.to_f64() - b0)).round().to_u8()
+}
+
+// Anti-aliased capsule segment rasterizer (sub-pixel accurate, smooth strokes)
+pub fn draw_aa_segment(mut img: Vec<u8>, w: u64, h: u64, x0: f64, y0: f64, x1: f64, y1: f64, radius: f64, r: u8, g: u8, b: u8) {
+    let min_x = (if x0 < x1 { x0 } else { x1 } - radius - 1.5_f64).floor().to_i64()
+    let max_x = (if x0 > x1 { x0 } else { x1 } + radius + 1.5_f64).ceil().to_i64()
+    let min_y = (if y0 < y1 { y0 } else { y1 } - radius - 1.5_f64).floor().to_i64()
+    let max_y = (if y0 > y1 { y0 } else { y1 } + radius + 1.5_f64).ceil().to_i64()
+    let dx = x1 - x0
+    let dy = y1 - y0
+    let len2 = dx * dx + dy * dy
+    for py in min_y..=max_y {
+        for px in min_x..=max_x {
+            let fx = px.to_f64() + 0.5_f64
+            let fy = py.to_f64() + 0.5_f64
+            let t = if len2 > 1.0e-12_f64 {
+                let raw = ((fx - x0) * dx + (fy - y0) * dy) / len2
+                if raw < 0.0_f64 { 0.0_f64 } else if raw > 1.0_f64 { 1.0_f64 } else { raw }
+            } else { 0.0_f64 }
+            let cx = x0 + t * dx
+            let cy = y0 + t * dy
+            let dist = std.f64.sqrt((fx - cx) * (fx - cx) + (fy - cy) * (fy - cy))
+            let alpha = radius + 0.65_f64 - dist
+            if alpha > 0.0_f64 {
+                blend_px(mut img, w, h, px, py, r, g, b, alpha)
+            }
+        }
+    }
+}
+
+// Normalized glyph strokes on a 4x6 grid: x in [0,4], y in [0,6] (0=top, 6=bottom).
+// Each stroke is [x0, y0, x1, y1] packed in 0..64 coords; -1 terminates.
+fn seg(mut s: Vec<f64>, x0: f64, y0: f64, x1: f64, y1: f64) {
+    s.push(x0); s.push(y0); s.push(x1); s.push(y1)
+}
+
+fn glyph_segs(ch: str) -> Vec<f64> {
+    let s = Vec.new<f64>()
+    if ch == " " { return s }
+    // Digits
+    if ch == "0" { seg(mut s, 0.5, 0.5, 3.5, 0.5); seg(mut s, 3.5, 0.5, 3.5, 5.5); seg(mut s, 3.5, 5.5, 0.5, 5.5); seg(mut s, 0.5, 5.5, 0.5, 0.5); seg(mut s, 0.7, 5.0, 3.3, 1.0); return s }
+    if ch == "1" { seg(mut s, 1.0, 1.4, 2.2, 0.5); seg(mut s, 2.2, 0.5, 2.2, 5.5); seg(mut s, 0.8, 5.5, 3.5, 5.5); return s }
+    if ch == "2" { seg(mut s, 0.5, 1.3, 1.2, 0.5); seg(mut s, 1.2, 0.5, 3.0, 0.5); seg(mut s, 3.0, 0.5, 3.5, 1.4); seg(mut s, 3.5, 1.4, 3.5, 2.4); seg(mut s, 3.5, 2.4, 0.5, 5.5); seg(mut s, 0.5, 5.5, 3.6, 5.5); return s }
+    if ch == "3" { seg(mut s, 0.6, 0.5, 3.4, 0.5); seg(mut s, 3.4, 0.5, 3.4, 2.7); seg(mut s, 1.2, 2.8, 3.4, 2.8); seg(mut s, 3.4, 2.8, 3.4, 5.5); seg(mut s, 3.4, 5.5, 0.6, 5.5); return s }
+    if ch == "4" { seg(mut s, 3.0, 5.5, 3.0, 0.5); seg(mut s, 3.0, 0.5, 0.5, 3.8); seg(mut s, 0.5, 3.8, 3.8, 3.8); return s }
+    if ch == "5" { seg(mut s, 3.5, 0.5, 0.6, 0.5); seg(mut s, 0.6, 0.5, 0.6, 2.7); seg(mut s, 0.6, 2.7, 3.0, 2.7); seg(mut s, 3.0, 2.7, 3.5, 3.5); seg(mut s, 3.5, 3.5, 3.5, 4.9); seg(mut s, 3.5, 4.9, 2.8, 5.5); seg(mut s, 2.8, 5.5, 0.6, 5.5); return s }
+    if ch == "6" { seg(mut s, 3.3, 0.5, 1.3, 0.5); seg(mut s, 1.3, 0.5, 0.5, 1.6); seg(mut s, 0.5, 1.6, 0.5, 4.8); seg(mut s, 0.5, 4.8, 1.2, 5.5); seg(mut s, 1.2, 5.5, 3.0, 5.5); seg(mut s, 3.0, 5.5, 3.5, 4.8); seg(mut s, 3.5, 4.8, 3.5, 3.3); seg(mut s, 3.5, 3.3, 0.5, 3.3); return s }
+    if ch == "7" { seg(mut s, 0.5, 0.5, 3.5, 0.5); seg(mut s, 3.5, 0.5, 1.4, 5.5); return s }
+    if ch == "8" { seg(mut s, 0.7, 0.5, 3.3, 0.5); seg(mut s, 3.3, 0.5, 3.3, 5.5); seg(mut s, 3.3, 5.5, 0.7, 5.5); seg(mut s, 0.7, 5.5, 0.7, 0.5); seg(mut s, 0.7, 2.9, 3.3, 2.9); return s }
+    if ch == "9" { seg(mut s, 3.5, 2.8, 0.6, 2.8); seg(mut s, 0.6, 2.8, 0.6, 0.5); seg(mut s, 0.6, 0.5, 3.5, 0.5); seg(mut s, 3.5, 0.5, 3.5, 5.0); seg(mut s, 3.5, 5.0, 2.7, 5.5); seg(mut s, 2.7, 5.5, 0.8, 5.5); return s }
+    // Punctuation
+    if ch == "." { seg(mut s, 1.8, 5.1, 2.2, 5.5); seg(mut s, 2.2, 5.1, 1.8, 5.5); return s }
+    if ch == "," { seg(mut s, 2.1, 5.0, 1.6, 6.2); return s }
+    if ch == ":" { seg(mut s, 1.9, 2.0, 2.1, 2.2); seg(mut s, 1.9, 4.8, 2.1, 5.0); return s }
+    if ch == ";" { seg(mut s, 1.9, 2.0, 2.1, 2.2); seg(mut s, 2.1, 4.8, 1.6, 6.0); return s }
+    if ch == "-" { seg(mut s, 0.8, 3.0, 3.2, 3.0); return s }
+    if ch == "+" { seg(mut s, 0.8, 3.0, 3.2, 3.0); seg(mut s, 2.0, 1.6, 2.0, 4.4); return s }
+    if ch == "=" { seg(mut s, 0.7, 2.3, 3.3, 2.3); seg(mut s, 0.7, 3.7, 3.3, 3.7); return s }
+    if ch == "/" { seg(mut s, 0.6, 5.5, 3.4, 0.5); return s }
+    if ch == "_" { seg(mut s, 0.3, 5.7, 3.7, 5.7); return s }
+    if ch == "(" { seg(mut s, 2.8, 0.3, 1.4, 1.8); seg(mut s, 1.4, 1.8, 1.4, 4.2); seg(mut s, 1.4, 4.2, 2.8, 5.7); return s }
+    if ch == ")" { seg(mut s, 1.2, 0.3, 2.6, 1.8); seg(mut s, 2.6, 1.8, 2.6, 4.2); seg(mut s, 2.6, 4.2, 1.2, 5.7); return s }
+    if ch == "[" { seg(mut s, 2.8, 0.3, 1.4, 0.3); seg(mut s, 1.4, 0.3, 1.4, 5.7); seg(mut s, 1.4, 5.7, 2.8, 5.7); return s }
+    if ch == "]" { seg(mut s, 1.2, 0.3, 2.6, 0.3); seg(mut s, 2.6, 0.3, 2.6, 5.7); seg(mut s, 2.6, 5.7, 1.2, 5.7); return s }
+    if ch == "%" { seg(mut s, 0.6, 5.3, 3.4, 0.7); seg(mut s, 0.7, 0.8, 1.3, 1.4); seg(mut s, 2.7, 4.6, 3.3, 5.2); return s }
+    if ch == "'" || ch == "\"" { seg(mut s, 2.0, 0.4, 1.8, 1.6); return s }
+    if ch == "|" { seg(mut s, 2.0, 0.3, 2.0, 5.7); return s }
+    if ch == "<" { seg(mut s, 3.2, 1.2, 0.8, 3.0); seg(mut s, 0.8, 3.0, 3.2, 4.8); return s }
+    if ch == ">" { seg(mut s, 0.8, 1.2, 3.2, 3.0); seg(mut s, 3.2, 3.0, 0.8, 4.8); return s }
+    if ch == "*" { seg(mut s, 2.0, 1.2, 2.0, 4.0); seg(mut s, 0.8, 1.8, 3.2, 3.4); seg(mut s, 3.2, 1.8, 0.8, 3.4); return s }
+    // Uppercase
+    if ch == "A" { seg(mut s, 0.3, 5.5, 2.0, 0.5); seg(mut s, 2.0, 0.5, 3.7, 5.5); seg(mut s, 0.9, 3.8, 3.1, 3.8); return s }
+    if ch == "B" { seg(mut s, 0.5, 5.5, 0.5, 0.5); seg(mut s, 0.5, 0.5, 3.0, 0.5); seg(mut s, 3.0, 0.5, 3.4, 1.4); seg(mut s, 3.4, 1.4, 3.0, 2.8); seg(mut s, 0.5, 2.8, 3.0, 2.8); seg(mut s, 3.0, 2.8, 3.5, 4.0); seg(mut s, 3.5, 4.0, 3.0, 5.5); seg(mut s, 3.0, 5.5, 0.5, 5.5); return s }
+    if ch == "C" { seg(mut s, 3.5, 1.2, 2.8, 0.5); seg(mut s, 2.8, 0.5, 1.2, 0.5); seg(mut s, 1.2, 0.5, 0.5, 1.4); seg(mut s, 0.5, 1.4, 0.5, 4.6); seg(mut s, 0.5, 4.6, 1.2, 5.5); seg(mut s, 1.2, 5.5, 2.8, 5.5); seg(mut s, 2.8, 5.5, 3.5, 4.8); return s }
+    if ch == "D" { seg(mut s, 0.5, 5.5, 0.5, 0.5); seg(mut s, 0.5, 0.5, 2.6, 0.5); seg(mut s, 2.6, 0.5, 3.5, 1.6); seg(mut s, 3.5, 1.6, 3.5, 4.4); seg(mut s, 3.5, 4.4, 2.6, 5.5); seg(mut s, 2.6, 5.5, 0.5, 5.5); return s }
+    if ch == "E" { seg(mut s, 3.5, 0.5, 0.5, 0.5); seg(mut s, 0.5, 0.5, 0.5, 5.5); seg(mut s, 0.5, 5.5, 3.5, 5.5); seg(mut s, 0.5, 2.9, 2.8, 2.9); return s }
+    if ch == "F" { seg(mut s, 3.5, 0.5, 0.5, 0.5); seg(mut s, 0.5, 0.5, 0.5, 5.5); seg(mut s, 0.5, 2.9, 2.8, 2.9); return s }
+    if ch == "G" { seg(mut s, 3.5, 1.2, 2.8, 0.5); seg(mut s, 2.8, 0.5, 1.2, 0.5); seg(mut s, 1.2, 0.5, 0.5, 1.4); seg(mut s, 0.5, 1.4, 0.5, 4.6); seg(mut s, 0.5, 4.6, 1.2, 5.5); seg(mut s, 1.2, 5.5, 3.4, 5.5); seg(mut s, 3.4, 5.5, 3.4, 3.2); seg(mut s, 3.4, 3.2, 2.0, 3.2); return s }
+    if ch == "H" { seg(mut s, 0.5, 0.5, 0.5, 5.5); seg(mut s, 3.5, 0.5, 3.5, 5.5); seg(mut s, 0.5, 2.9, 3.5, 2.9); return s }
+    if ch == "I" { seg(mut s, 1.0, 0.5, 3.0, 0.5); seg(mut s, 2.0, 0.5, 2.0, 5.5); seg(mut s, 1.0, 5.5, 3.0, 5.5); return s }
+    if ch == "J" { seg(mut s, 3.3, 0.5, 3.3, 4.6); seg(mut s, 3.3, 4.6, 2.5, 5.5); seg(mut s, 2.5, 5.5, 1.1, 5.5); seg(mut s, 1.1, 5.5, 0.5, 4.6); return s }
+    if ch == "K" { seg(mut s, 0.5, 0.5, 0.5, 5.5); seg(mut s, 3.5, 0.5, 0.5, 3.2); seg(mut s, 1.5, 2.3, 3.5, 5.5); return s }
+    if ch == "L" { seg(mut s, 0.5, 0.5, 0.5, 5.5); seg(mut s, 0.5, 5.5, 3.5, 5.5); return s }
+    if ch == "M" { seg(mut s, 0.4, 5.5, 0.4, 0.5); seg(mut s, 0.4, 0.5, 2.0, 3.2); seg(mut s, 2.0, 3.2, 3.6, 0.5); seg(mut s, 3.6, 0.5, 3.6, 5.5); return s }
+    if ch == "N" { seg(mut s, 0.5, 5.5, 0.5, 0.5); seg(mut s, 0.5, 0.5, 3.5, 5.5); seg(mut s, 3.5, 5.5, 3.5, 0.5); return s }
+    if ch == "O" { seg(mut s, 1.2, 0.5, 2.8, 0.5); seg(mut s, 2.8, 0.5, 3.5, 1.4); seg(mut s, 3.5, 1.4, 3.5, 4.6); seg(mut s, 3.5, 4.6, 2.8, 5.5); seg(mut s, 2.8, 5.5, 1.2, 5.5); seg(mut s, 1.2, 5.5, 0.5, 4.6); seg(mut s, 0.5, 4.6, 0.5, 1.4); seg(mut s, 0.5, 1.4, 1.2, 0.5); return s }
+    if ch == "P" { seg(mut s, 0.5, 5.5, 0.5, 0.5); seg(mut s, 0.5, 0.5, 3.0, 0.5); seg(mut s, 3.0, 0.5, 3.5, 1.3); seg(mut s, 3.5, 1.3, 3.5, 2.3); seg(mut s, 3.5, 2.3, 3.0, 3.0); seg(mut s, 3.0, 3.0, 0.5, 3.0); return s }
+    if ch == "Q" { seg(mut s, 1.2, 0.5, 2.8, 0.5); seg(mut s, 2.8, 0.5, 3.5, 1.4); seg(mut s, 3.5, 1.4, 3.5, 4.6); seg(mut s, 3.5, 4.6, 2.8, 5.5); seg(mut s, 2.8, 5.5, 1.2, 5.5); seg(mut s, 1.2, 5.5, 0.5, 4.6); seg(mut s, 0.5, 4.6, 0.5, 1.4); seg(mut s, 0.5, 1.4, 1.2, 0.5); seg(mut s, 2.2, 4.1, 3.7, 5.7); return s }
+    if ch == "R" { seg(mut s, 0.5, 5.5, 0.5, 0.5); seg(mut s, 0.5, 0.5, 3.0, 0.5); seg(mut s, 3.0, 0.5, 3.5, 1.3); seg(mut s, 3.5, 1.3, 3.5, 2.3); seg(mut s, 3.5, 2.3, 3.0, 3.0); seg(mut s, 3.0, 3.0, 0.5, 3.0); seg(mut s, 2.1, 3.0, 3.5, 5.5); return s }
+    if ch == "S" { seg(mut s, 3.4, 1.1, 2.8, 0.5); seg(mut s, 2.8, 0.5, 1.1, 0.5); seg(mut s, 1.1, 0.5, 0.5, 1.2); seg(mut s, 0.5, 1.2, 0.5, 2.3); seg(mut s, 0.5, 2.3, 3.5, 3.5); seg(mut s, 3.5, 3.5, 3.5, 4.8); seg(mut s, 3.5, 4.8, 2.8, 5.5); seg(mut s, 2.8, 5.5, 1.0, 5.5); seg(mut s, 1.0, 5.5, 0.5, 4.9); return s }
+    if ch == "T" { seg(mut s, 0.3, 0.5, 3.7, 0.5); seg(mut s, 2.0, 0.5, 2.0, 5.5); return s }
+    if ch == "U" { seg(mut s, 0.5, 0.5, 0.5, 4.7); seg(mut s, 0.5, 4.7, 1.2, 5.5); seg(mut s, 1.2, 5.5, 2.8, 5.5); seg(mut s, 2.8, 5.5, 3.5, 4.7); seg(mut s, 3.5, 4.7, 3.5, 0.5); return s }
+    if ch == "V" { seg(mut s, 0.4, 0.5, 2.0, 5.5); seg(mut s, 2.0, 5.5, 3.6, 0.5); return s }
+    if ch == "W" { seg(mut s, 0.3, 0.5, 1.1, 5.5); seg(mut s, 1.1, 5.5, 2.0, 2.7); seg(mut s, 2.0, 2.7, 2.9, 5.5); seg(mut s, 2.9, 5.5, 3.7, 0.5); return s }
+    if ch == "X" { seg(mut s, 0.5, 0.5, 3.5, 5.5); seg(mut s, 3.5, 0.5, 0.5, 5.5); return s }
+    if ch == "Y" { seg(mut s, 0.4, 0.5, 2.0, 3.0); seg(mut s, 3.6, 0.5, 2.0, 3.0); seg(mut s, 2.0, 3.0, 2.0, 5.5); return s }
+    if ch == "Z" { seg(mut s, 0.5, 0.5, 3.5, 0.5); seg(mut s, 3.5, 0.5, 0.5, 5.5); seg(mut s, 0.5, 5.5, 3.5, 5.5); return s }
+    // Lowercase (clean proportional sans-serif strokes)
+    if ch == "a" { seg(mut s, 0.8, 2.3, 2.8, 2.3); seg(mut s, 2.8, 2.3, 3.3, 2.9); seg(mut s, 3.3, 2.9, 3.3, 5.5); seg(mut s, 3.3, 3.7, 1.0, 3.7); seg(mut s, 1.0, 3.7, 0.5, 4.3); seg(mut s, 0.5, 4.3, 0.5, 5.0); seg(mut s, 0.5, 5.0, 1.0, 5.5); seg(mut s, 1.0, 5.5, 3.3, 5.5); return s }
+    if ch == "b" { seg(mut s, 0.6, 0.5, 0.6, 5.5); seg(mut s, 0.6, 2.5, 2.8, 2.5); seg(mut s, 2.8, 2.5, 3.4, 3.2); seg(mut s, 3.4, 3.2, 3.4, 4.9); seg(mut s, 3.4, 4.9, 2.8, 5.5); seg(mut s, 2.8, 5.5, 0.6, 5.5); return s }
+    if ch == "c" { seg(mut s, 3.3, 2.8, 2.8, 2.3); seg(mut s, 2.8, 2.3, 1.2, 2.3); seg(mut s, 1.2, 2.3, 0.6, 3.0); seg(mut s, 0.6, 3.0, 0.6, 4.9); seg(mut s, 0.6, 4.9, 1.2, 5.5); seg(mut s, 1.2, 5.5, 2.8, 5.5); seg(mut s, 2.8, 5.5, 3.3, 5.0); return s }
+    if ch == "d" { seg(mut s, 3.4, 0.5, 3.4, 5.5); seg(mut s, 3.4, 2.5, 1.2, 2.5); seg(mut s, 1.2, 2.5, 0.6, 3.2); seg(mut s, 0.6, 3.2, 0.6, 4.9); seg(mut s, 0.6, 4.9, 1.2, 5.5); seg(mut s, 1.2, 5.5, 3.4, 5.5); return s }
+    if ch == "e" { seg(mut s, 0.6, 3.8, 3.4, 3.8); seg(mut s, 3.4, 3.8, 3.4, 2.9); seg(mut s, 3.4, 2.9, 2.8, 2.3); seg(mut s, 2.8, 2.3, 1.2, 2.3); seg(mut s, 1.2, 2.3, 0.6, 3.0); seg(mut s, 0.6, 3.0, 0.6, 4.9); seg(mut s, 0.6, 4.9, 1.2, 5.5); seg(mut s, 1.2, 5.5, 3.1, 5.5); return s }
+    if ch == "f" { seg(mut s, 3.2, 0.7, 2.6, 0.4); seg(mut s, 2.6, 0.4, 1.8, 0.4); seg(mut s, 1.8, 0.4, 1.5, 1.0); seg(mut s, 1.5, 1.0, 1.5, 5.5); seg(mut s, 0.6, 2.4, 2.8, 2.4); return s }
+    if ch == "g" { seg(mut s, 3.3, 2.3, 1.2, 2.3); seg(mut s, 1.2, 2.3, 0.6, 3.0); seg(mut s, 0.6, 3.0, 0.6, 4.7); seg(mut s, 0.6, 4.7, 1.2, 5.3); seg(mut s, 1.2, 5.3, 3.3, 5.3); seg(mut s, 3.3, 2.3, 3.3, 6.2); seg(mut s, 3.3, 6.2, 2.7, 6.7); seg(mut s, 2.7, 6.7, 0.9, 6.7); return s }
+    if ch == "h" { seg(mut s, 0.6, 0.5, 0.6, 5.5); seg(mut s, 0.6, 2.7, 2.8, 2.7); seg(mut s, 2.8, 2.7, 3.4, 3.3); seg(mut s, 3.4, 3.3, 3.4, 5.5); return s }
+    if ch == "i" { seg(mut s, 2.0, 0.9, 2.0, 1.2); seg(mut s, 2.0, 2.3, 2.0, 5.5); return s }
+    if ch == "j" { seg(mut s, 2.5, 0.9, 2.5, 1.2); seg(mut s, 2.5, 2.3, 2.5, 6.1); seg(mut s, 2.5, 6.1, 1.9, 6.7); seg(mut s, 1.9, 6.7, 1.0, 6.7); return s }
+    if ch == "k" { seg(mut s, 0.6, 0.5, 0.6, 5.5); seg(mut s, 3.2, 2.3, 0.6, 4.0); seg(mut s, 1.6, 3.4, 3.4, 5.5); return s }
+    if ch == "l" { seg(mut s, 1.8, 0.5, 1.8, 5.1); seg(mut s, 1.8, 5.1, 2.4, 5.5); return s }
+    if ch == "m" { seg(mut s, 0.3, 2.3, 0.3, 5.5); seg(mut s, 0.3, 2.8, 1.0, 2.3); seg(mut s, 1.0, 2.3, 1.8, 2.3); seg(mut s, 1.8, 2.3, 2.0, 3.0); seg(mut s, 2.0, 3.0, 2.0, 5.5); seg(mut s, 2.0, 2.8, 2.7, 2.3); seg(mut s, 2.7, 2.3, 3.4, 2.3); seg(mut s, 3.4, 2.3, 3.7, 3.0); seg(mut s, 3.7, 3.0, 3.7, 5.5); return s }
+    if ch == "n" { seg(mut s, 0.6, 2.3, 0.6, 5.5); seg(mut s, 0.6, 2.8, 1.3, 2.3); seg(mut s, 1.3, 2.3, 2.8, 2.3); seg(mut s, 2.8, 2.3, 3.4, 3.0); seg(mut s, 3.4, 3.0, 3.4, 5.5); return s }
+    if ch == "o" { seg(mut s, 1.2, 2.3, 2.8, 2.3); seg(mut s, 2.8, 2.3, 3.4, 3.0); seg(mut s, 3.4, 3.0, 3.4, 4.8); seg(mut s, 3.4, 4.8, 2.8, 5.5); seg(mut s, 2.8, 5.5, 1.2, 5.5); seg(mut s, 1.2, 5.5, 0.6, 4.8); seg(mut s, 0.6, 4.8, 0.6, 3.0); seg(mut s, 0.6, 3.0, 1.2, 2.3); return s }
+    if ch == "p" { seg(mut s, 0.6, 2.3, 0.6, 6.7); seg(mut s, 0.6, 2.5, 2.8, 2.5); seg(mut s, 2.8, 2.5, 3.4, 3.1); seg(mut s, 3.4, 3.1, 3.4, 4.8); seg(mut s, 3.4, 4.8, 2.8, 5.4); seg(mut s, 2.8, 5.4, 0.6, 5.4); return s }
+    if ch == "q" { seg(mut s, 3.4, 2.3, 3.4, 6.7); seg(mut s, 3.4, 2.5, 1.2, 2.5); seg(mut s, 1.2, 2.5, 0.6, 3.1); seg(mut s, 0.6, 3.1, 0.6, 4.8); seg(mut s, 0.6, 4.8, 1.2, 5.4); seg(mut s, 1.2, 5.4, 3.4, 5.4); return s }
+    if ch == "r" { seg(mut s, 0.8, 2.3, 0.8, 5.5); seg(mut s, 0.8, 3.0, 1.8, 2.3); seg(mut s, 1.8, 2.3, 3.0, 2.3); seg(mut s, 3.0, 2.3, 3.4, 2.8); return s }
+    if ch == "s" { seg(mut s, 3.3, 2.7, 2.7, 2.3); seg(mut s, 2.7, 2.3, 1.1, 2.3); seg(mut s, 1.1, 2.3, 0.6, 2.8); seg(mut s, 0.6, 2.8, 0.6, 3.5); seg(mut s, 0.6, 3.5, 3.4, 4.2); seg(mut s, 3.4, 4.2, 3.4, 5.0); seg(mut s, 3.4, 5.0, 2.7, 5.5); seg(mut s, 2.7, 5.5, 1.0, 5.5); seg(mut s, 1.0, 5.5, 0.6, 5.1); return s }
+    if ch == "t" { seg(mut s, 1.6, 0.8, 1.6, 5.0); seg(mut s, 1.6, 5.0, 2.2, 5.5); seg(mut s, 2.2, 5.5, 3.1, 5.5); seg(mut s, 0.7, 2.3, 2.9, 2.3); return s }
+    if ch == "u" { seg(mut s, 0.6, 2.3, 0.6, 4.9); seg(mut s, 0.6, 4.9, 1.2, 5.5); seg(mut s, 1.2, 5.5, 3.4, 5.5); seg(mut s, 3.4, 2.3, 3.4, 5.5); return s }
+    if ch == "v" { seg(mut s, 0.6, 2.3, 2.0, 5.5); seg(mut s, 2.0, 5.5, 3.4, 2.3); return s }
+    if ch == "w" { seg(mut s, 0.4, 2.3, 1.1, 5.5); seg(mut s, 1.1, 5.5, 2.0, 3.4); seg(mut s, 2.0, 3.4, 2.9, 5.5); seg(mut s, 2.9, 5.5, 3.6, 2.3); return s }
+    if ch == "x" { seg(mut s, 0.6, 2.3, 3.4, 5.5); seg(mut s, 3.4, 2.3, 0.6, 5.5); return s }
+    if ch == "y" { seg(mut s, 0.6, 2.3, 2.0, 5.3); seg(mut s, 3.4, 2.3, 1.3, 6.7); return s }
+    if ch == "z" { seg(mut s, 0.6, 2.3, 3.4, 2.3); seg(mut s, 3.4, 2.3, 0.6, 5.5); seg(mut s, 0.6, 5.5, 3.4, 5.5); return s }
+    s
+}
+
+pub fn measure_text(text: str, px_h: f64) -> f64 {
+    let adv = px_h * 0.72_f64
+    text.len().to_f64() * adv
+}
+
+pub fn draw_text(mut img: Vec<u8>, w: u64, h: u64, x: f64, y: f64, text: str, px_h: f64, r: u8, g: u8, b: u8, anchor: str) {
+    let tw = measure_text(text.clone(), px_h)
+    let x_start = if anchor == "center" { x - 0.5_f64 * tw } else if anchor == "right" { x - tw } else { x }
+    let sx = px_h * 0.14_f64
+    let sy = px_h / 6.0_f64
+    let adv = px_h * 0.72_f64
+    let rad = if px_h * 0.065_f64 > 0.65_f64 { px_h * 0.065_f64 } else { 0.65_f64 }
+    for i in 0..text.len() {
+        let ch = text[i..i + 1u64]
+        let segs = glyph_segs(ch)
+        let cx = x_start + i.to_f64() * adv
+        let k: u64 = 0
+        while k + 3u64 < segs.len() {
+            draw_aa_segment(mut img, w, h, cx + segs[k] * sx, y + segs[k + 1u64] * sy, cx + segs[k + 2u64] * sx, y + segs[k + 3u64] * sy, rad, r, g, b)
+            k += 4u64
+        }
+    }
+}
+
+// 90-degree counter-clockwise rotated text (reads bottom-to-top) centered at (x, y)
+pub fn draw_text_rot90(mut img: Vec<u8>, w: u64, h: u64, x: f64, y: f64, text: str, px_h: f64, r: u8, g: u8, b: u8) {
+    let tw = measure_text(text.clone(), px_h)
+    let y_start = y + 0.5_f64 * tw
+    let sx = px_h * 0.14_f64
+    let sy = px_h / 6.0_f64
+    let adv = px_h * 0.72_f64
+    let rad = if px_h * 0.065_f64 > 0.65_f64 { px_h * 0.065_f64 } else { 0.65_f64 }
+    for i in 0..text.len() {
+        let ch = text[i..i + 1u64]
+        let segs = glyph_segs(ch)
+        let cy = y_start - i.to_f64() * adv
+        let k: u64 = 0
+        while k + 3u64 < segs.len() {
+            // Rotate (gx, gy) -> (x + gy*sy, cy - gx*sx)
+            draw_aa_segment(mut img, w, h, x + segs[k + 1u64] * sy, cy - segs[k] * sx, x + segs[k + 3u64] * sy, cy - segs[k + 2u64] * sx, rad, r, g, b)
+            k += 4u64
+        }
+    }
+}
+
+test "test_font_render" {
+    let img = Vec.filled(200u64 * 80u64 * 3u64, 255u8)
+    draw_text(mut img, 200u64, 80u64, 100.0_f64, 20.0_f64, "Phase 3 RANS (K)".clone(), 16.0_f64, 20u8, 20u8, 20u8, "center".clone())
+    draw_text_rot90(mut img, 200u64, 80u64, 15.0_f64, 40.0_f64, "T_wg".clone(), 14.0_f64, 20u8, 20u8, 20u8)
+    let non_white: u64 = 0
+    for i in 0..img.len() { if img[i] < 255u8 { non_white += 1u64 } }
+    assert non_white > 100u64
+}

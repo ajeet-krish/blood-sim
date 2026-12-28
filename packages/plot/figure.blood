@@ -1,0 +1,583 @@
+namespace plot.figure
+
+// Pure-Blood matplotlib-grade multi-panel figure engine (GridSpec subplots,
+// anti-aliased lines/bars/fill_between, 2D colormaps + mirrored Schlieren +
+// labeled colorbars, rotated Y-axis labels, axvline/axhline, legends, PNG + SVG).
+
+@derive(std.Json)
+pub struct RefLine {
+    pub value: f64
+    pub label: str
+    pub color: str
+    pub dashed: bool
+}
+
+@derive(std.Json)
+pub struct Annotation {
+    pub x: f64
+    pub y: f64
+    pub text: str
+    pub color: str
+    pub anchor: str
+}
+
+@derive(std.Json)
+pub struct SeriesItem {
+    pub name: str
+    pub kind: str       // "line", "bar", "fill_between"
+    pub x: Vec<f64>
+    pub y: Vec<f64>
+    pub y_low: Vec<f64> // optional for fill_between
+    pub color: str
+    pub line_style: str // "solid", "dashed", "dotted"
+    pub line_width: f64
+    pub axis: u64       // 1 (left) or 2 (right)
+}
+
+@derive(std.Json)
+pub struct HeatmapHalf {
+    pub values: Vec<f64> // ny * nx row-major
+    pub colormap: str
+    pub v_min: f64
+    pub v_max: f64
+    pub colorbar_label: str
+}
+
+@derive(std.Json)
+pub struct HeatmapData {
+    pub nx: u64
+    pub ny: u64
+    pub x_min: f64
+    pub x_max: f64
+    pub y_min: f64
+    pub y_max: f64
+    pub values: Vec<f64>
+    pub colormap: str
+    pub v_min: f64
+    pub v_max: f64
+    pub colorbar_label: str
+    pub mirrored_bottom: Option<HeatmapHalf>
+}
+
+@derive(std.Json)
+pub struct PanelSpec {
+    pub row: u64
+    pub col: u64
+    pub rowspan: u64
+    pub colspan: u64
+    pub title: str
+    pub x_label: str
+    pub y_label: str
+    pub y2_label: Option<str>
+    pub x_min: Option<f64>
+    pub x_max: Option<f64>
+    pub y_min: Option<f64>
+    pub y_max: Option<f64>
+    pub log_y: bool
+    pub legend_cols: u64
+    pub series: Vec<SeriesItem>
+    pub vlines: Vec<RefLine>
+    pub hlines: Vec<RefLine>
+    pub annotations: Vec<Annotation>
+    pub heatmap: Option<HeatmapData>
+}
+
+@derive(std.Json)
+pub struct FigureSpec {
+    pub suptitle: str
+    pub subtitle: str
+    pub nrows: u64
+    pub ncols: u64
+    pub width: u64
+    pub height: u64
+    pub panels: Vec<PanelSpec>
+}
+
+fn set_px(mut img: Vec<u8>, w: u64, h: u64, x: i64, y: i64, r: u8, g: u8, b: u8) {
+    if x < 0i64 || y < 0i64 || x >= w.to_i64() || y >= h.to_i64() { return }
+    let idx = (y.to_u64() * w + x.to_u64()) * 3u64
+    img[idx] = r; img[idx + 1u64] = g; img[idx + 2u64] = b
+}
+
+fn blend_px(mut img: Vec<u8>, w: u64, h: u64, x: i64, y: i64, r: u8, g: u8, b: u8, a: f64) {
+    if x < 0i64 || y < 0i64 || x >= w.to_i64() || y >= h.to_i64() { return }
+    let ac = if a < 0.0_f64 { 0.0_f64 } else if a > 1.0_f64 { 1.0_f64 } else { a }
+    if ac <= 0.004_f64 { return }
+    let idx = (y.to_u64() * w + x.to_u64()) * 3u64
+    let r0 = img[idx].to_f64()
+    let g0 = img[idx + 1u64].to_f64()
+    let b0 = img[idx + 2u64].to_f64()
+    img[idx] = (r0 + ac * (r.to_f64() - r0)).round().to_u8()
+    img[idx + 1u64] = (g0 + ac * (g.to_f64() - g0)).round().to_u8()
+    img[idx + 2u64] = (b0 + ac * (b.to_f64() - b0)).round().to_u8()
+}
+
+fn fill_rect(mut img: Vec<u8>, w: u64, h: u64, x0: i64, y0: i64, x1: i64, y1: i64, r: u8, g: u8, b: u8) {
+    let xa = if x0 < x1 { x0 } else { x1 }
+    let xb = if x0 > x1 { x0 } else { x1 }
+    let ya = if y0 < y1 { y0 } else { y1 }
+    let yb = if y0 > y1 { y0 } else { y1 }
+    for y in ya..=yb {
+        for x in xa..=xb { set_px(mut img, w, h, x, y, r, g, b) }
+    }
+}
+
+fn draw_rect_outline(mut img: Vec<u8>, w: u64, h: u64, x0: i64, y0: i64, x1: i64, y1: i64, r: u8, g: u8, b: u8) {
+    for x in x0..=x1 { set_px(mut img, w, h, x, y0, r, g, b); set_px(mut img, w, h, x, y1, r, g, b) }
+    for y in y0..=y1 { set_px(mut img, w, h, x0, y, r, g, b); set_px(mut img, w, h, x1, y, r, g, b) }
+}
+
+fn draw_styled_line(mut img: Vec<u8>, w: u64, h: u64, x0: f64, y0: f64, x1: f64, y1: f64, lw: f64, style: str, r: u8, g: u8, b: u8) {
+    let dx = x1 - x0
+    let dy = y1 - y0
+    let len = std.f64.sqrt(dx * dx + dy * dy)
+    if len < 1.0e-6_f64 { return }
+    let rad = if lw * 0.5_f64 > 0.55_f64 { lw * 0.5_f64 } else { 0.55_f64 }
+    if style != "dashed" && style != "dotted" {
+        plot.font.draw_aa_segment(mut img, w, h, x0, y0, x1, y1, rad, r, g, b)
+        return
+    }
+    let dash_on = if style == "dotted" { 2.5_f64 } else { 8.0_f64 }
+    let dash_off = if style == "dotted" { 4.5_f64 } else { 5.0_f64 }
+    let period = dash_on + dash_off
+    let pos = 0.0_f64
+    while pos < len {
+        let end_p = if pos + dash_on < len { pos + dash_on } else { len }
+        let t0 = pos / len
+        let t1 = end_p / len
+        plot.font.draw_aa_segment(mut img, w, h, x0 + t0 * dx, y0 + t0 * dy, x0 + t1 * dx, y0 + t1 * dy, rad, r, g, b)
+        pos += period
+    }
+}
+
+fn nice_step(span: f64, target_ticks: u64) -> f64 {
+    if span <= 1.0e-12_f64 { return 1.0_f64 }
+    let raw = span / target_ticks.to_f64()
+    let mag = std.f64.pow(10.0_f64, std.f64.floor(std.f64.log10(raw)))
+    let norm = raw / mag
+    let nice = if norm <= 1.2_f64 { 1.0_f64 }
+        else if norm <= 2.2_f64 { 2.0_f64 }
+        else if norm <= 2.8_f64 { 2.5_f64 }
+        else if norm <= 5.5_f64 { 5.0_f64 }
+        else { 10.0_f64 }
+    nice * mag
+}
+
+fn fmt_tick(v: f64) -> str {
+    if v.abs() < 1.0e-11_f64 { return "0".clone() }
+    let av = v.abs()
+    if av >= 100000.0_f64 || av < 0.001_f64 {
+        let exp = std.f64.floor(std.f64.log10(av)).to_i64()
+        let mant = ((v / std.f64.pow(10.0_f64, exp.to_f64())) * 100.0_f64).round() / 100.0_f64
+        return "${mant}e${exp}".clone()
+    }
+    if av >= 10.0_f64 {
+        let r1 = (v * 10.0_f64).round() / 10.0_f64
+        if (r1 - v.round()).abs() < 1.0e-6_f64 { return "${v.round().to_i64()}".clone() }
+        return "${r1}".clone()
+    }
+    let r2 = (v * 100.0_f64).round() / 100.0_f64
+    if (r2 - v.round()).abs() < 1.0e-6_f64 { return "${v.round().to_i64()}".clone() }
+    "${r2}".clone()
+}
+
+fn compute_panel_bounds(p: PanelSpec, target_ax: u64, is_x: bool) -> (f64, f64) {
+    if is_x {
+        if p.x_min is .Some(a) {
+            if p.x_max is .Some(b) { return (a, b) }
+        }
+        if p.heatmap is .Some(hm) { return (hm.x_min, hm.x_max) }
+    } else if target_ax == 1u64 {
+        if p.y_min is .Some(a) {
+            if p.y_max is .Some(b) { return (a, b) }
+        }
+        if p.heatmap is .Some(hm) { return (hm.y_min, hm.y_max) }
+    }
+    let lo = 1.0e30_f64
+    let hi = -1.0e30_f64
+    let found = false
+    for si in 0..p.series.len() {
+        let s = p.series[si]
+        let s_ax = if s.axis == 2u64 { 2u64 } else { 1u64 }
+        if !is_x && s_ax != target_ax { continue }
+        let n = if s.x.len() < s.y.len() { s.x.len() } else { s.y.len() }
+        for i in 0..n {
+            let v = if is_x { s.x[i] } else { s.y[i] }
+            let vv = if !is_x && p.log_y { if v > 1.0e-30_f64 { std.f64.log10(v) } else { -30.0_f64 } } else { v }
+            if !found || vv < lo { lo = vv }
+            if !found || vv > hi { hi = vv }
+            found = true
+        }
+    }
+    if !is_x && target_ax == 1u64 {
+        for hi_i in 0..p.hlines.len() {
+            let v = p.hlines[hi_i].value
+            let vv = if p.log_y { if v > 1.0e-30_f64 { std.f64.log10(v) } else { -30.0_f64 } } else { v }
+            if !found || vv < lo { lo = vv }
+            if !found || vv > hi { hi = vv }
+            found = true
+        }
+    }
+    if !found { return (0.0_f64, 1.0_f64) }
+    if (hi - lo).abs() < 1.0e-12_f64 { return (lo - 0.5_f64, hi + 0.5_f64) }
+    let pad = 0.06_f64 * (hi - lo)
+    (lo - pad, hi + pad)
+}
+
+fn bilerp_grid(vals: [f64], nx: u64, ny: u64, fx: f64, fy: f64) -> f64 {
+    let tx = (if fx < 0.0_f64 { 0.0_f64 } else if fx > 1.0_f64 { 1.0_f64 } else { fx }) * (nx - 1u64).to_f64()
+    let ty = (if fy < 0.0_f64 { 0.0_f64 } else if fy > 1.0_f64 { 1.0_f64 } else { fy }) * (ny - 1u64).to_f64()
+    let ix = tx.floor().to_u64()
+    let iy = ty.floor().to_u64()
+    let ix1 = if ix + 1u64 < nx { ix + 1u64 } else { nx - 1u64 }
+    let iy1 = if iy + 1u64 < ny { iy + 1u64 } else { ny - 1u64 }
+    let wx = tx - ix.to_f64()
+    let wy = ty - iy.to_f64()
+    let v00 = vals[iy * nx + ix]
+    let v10 = vals[iy * nx + ix1]
+    let v01 = vals[iy1 * nx + ix]
+    let v11 = vals[iy1 * nx + ix1]
+    (1.0_f64 - wy) * ((1.0_f64 - wx) * v00 + wx * v10) + wy * ((1.0_f64 - wx) * v01 + wx * v11)
+}
+
+fn render_heatmap(mut img: Vec<u8>, w: u64, h: u64, hm: HeatmapData, px0: f64, py0: f64, pw: f64, ph: f64) {
+    if hm.nx < 2u64 || hm.ny < 2u64 || hm.values.len() < hm.nx * hm.ny { return }
+    let ix0 = px0.round().to_i64()
+    let ix1 = (px0 + pw).round().to_i64()
+    let iy0 = py0.round().to_i64()
+    let iy1 = (py0 + ph).round().to_i64()
+    let mid_y = 0.5_f64 * (py0 + py0 + ph)
+
+    for py in iy0..=iy1 {
+        let fy_plot = 1.0_f64 - (py.to_f64() - py0) / ph
+        let use_bottom = if hm.mirrored_bottom is .Some(_) { py.to_f64() > mid_y } else { false }
+        for px in ix0..=ix1 {
+            let fx = (px.to_f64() - px0) / pw
+            if use_bottom {
+                if hm.mirrored_bottom is .Some(bot) {
+                    let fy_mir = ((py.to_f64() - mid_y) / (0.5_f64 * ph))
+                    let val = bilerp_grid(bot.values.view_of(), hm.nx, hm.ny, fx, fy_mir)
+                    let span = if (bot.v_max - bot.v_min).abs() > 1.0e-12_f64 { bot.v_max - bot.v_min } else { 1.0_f64 }
+                    let (r, g, b) = plot.colormaps.sample_colormap(bot.colormap.clone(), (val - bot.v_min) / span)
+                    set_px(mut img, w, h, px, py, r, g, b)
+                }
+            } else {
+                let fy_use = if hm.mirrored_bottom is .Some(_) { (mid_y - py.to_f64()) / (0.5_f64 * ph) } else { fy_plot }
+                let val = bilerp_grid(hm.values.view_of(), hm.nx, hm.ny, fx, fy_use)
+                let span = if (hm.v_max - hm.v_min).abs() > 1.0e-12_f64 { hm.v_max - hm.v_min } else { 1.0_f64 }
+                let (r, g, b) = plot.colormaps.sample_colormap(hm.colormap.clone(), (val - hm.v_min) / span)
+                set_px(mut img, w, h, px, py, r, g, b)
+            }
+        }
+    }
+
+    // Colorbar on right margin of panel
+    let cb_w: i64 = 16
+    let cb_x = ix1 + 14
+    let cb_h = (iy1 - iy0)
+    if hm.mirrored_bottom is .Some(bot) {
+        let half_h = cb_h / 2
+        for dy in 0..half_h {
+            let t = 1.0_f64 - dy.to_f64() / (if half_h > 1 { half_h - 1 } else { 1 }).to_f64()
+            let (r, g, b) = plot.colormaps.sample_colormap(hm.colormap.clone(), t)
+            fill_rect(mut img, w, h, cb_x, iy0 + dy, cb_x + cb_w, iy0 + dy, r, g, b)
+        }
+        draw_rect_outline(mut img, w, h, cb_x, iy0, cb_x + cb_w, iy0 + half_h, 40u8, 40u8, 40u8)
+        plot.font.draw_text(mut img, w, h, (cb_x + cb_w + 6).to_f64(), iy0.to_f64(), fmt_tick(hm.v_max), 10.0_f64, 40u8, 40u8, 40u8, "left".clone())
+        plot.font.draw_text(mut img, w, h, (cb_x + cb_w + 6).to_f64(), (iy0 + half_h - 10).to_f64(), fmt_tick(hm.v_min), 10.0_f64, 40u8, 40u8, 40u8, "left".clone())
+        plot.font.draw_text_rot90(mut img, w, h, (cb_x + cb_w + 38).to_f64(), (iy0 + half_h / 2).to_f64(), hm.colorbar_label.clone(), 11.0_f64, 30u8, 30u8, 30u8)
+
+        let b_y0 = iy0 + half_h + 10
+        let b_h = iy1 - b_y0
+        for dy in 0..b_h {
+            let t = 1.0_f64 - dy.to_f64() / (if b_h > 1 { b_h - 1 } else { 1 }).to_f64()
+            let (r, g, b) = plot.colormaps.sample_colormap(bot.colormap.clone(), t)
+            fill_rect(mut img, w, h, cb_x, b_y0 + dy, cb_x + cb_w, b_y0 + dy, r, g, b)
+        }
+        draw_rect_outline(mut img, w, h, cb_x, b_y0, cb_x + cb_w, iy1, 40u8, 40u8, 40u8)
+        plot.font.draw_text(mut img, w, h, (cb_x + cb_w + 6).to_f64(), b_y0.to_f64(), fmt_tick(bot.v_max), 10.0_f64, 40u8, 40u8, 40u8, "left".clone())
+        plot.font.draw_text(mut img, w, h, (cb_x + cb_w + 6).to_f64(), (iy1 - 10).to_f64(), fmt_tick(bot.v_min), 10.0_f64, 40u8, 40u8, 40u8, "left".clone())
+        plot.font.draw_text_rot90(mut img, w, h, (cb_x + cb_w + 38).to_f64(), (b_y0 + b_h / 2).to_f64(), bot.colorbar_label.clone(), 11.0_f64, 30u8, 30u8, 30u8)
+    } else {
+        for dy in 0..cb_h {
+            let t = 1.0_f64 - dy.to_f64() / (if cb_h > 1 { cb_h - 1 } else { 1 }).to_f64()
+            let (r, g, b) = plot.colormaps.sample_colormap(hm.colormap.clone(), t)
+            fill_rect(mut img, w, h, cb_x, iy0 + dy, cb_x + cb_w, iy0 + dy, r, g, b)
+        }
+        draw_rect_outline(mut img, w, h, cb_x, iy0, cb_x + cb_w, iy1, 40u8, 40u8, 40u8)
+        for ti in 0..5u64 {
+            let frac = ti.to_f64() / 4.0_f64
+            let ty = iy1.to_f64() - frac * cb_h.to_f64()
+            let tv = hm.v_min + frac * (hm.v_max - hm.v_min)
+            plot.font.draw_text(mut img, w, h, (cb_x + cb_w + 6).to_f64(), ty - 5.0_f64, fmt_tick(tv), 10.0_f64, 40u8, 40u8, 40u8, "left".clone())
+        }
+        plot.font.draw_text_rot90(mut img, w, h, (cb_x + cb_w + 42).to_f64(), (iy0 + cb_h / 2).to_f64(), hm.colorbar_label.clone(), 11.0_f64, 30u8, 30u8, 30u8)
+    }
+}
+
+pub fn render_figure_png(spec: FigureSpec) -> Vec<u8> {
+    let w = if spec.width < 640u64 { 640u64 } else { spec.width }
+    let h = if spec.height < 400u64 { 400u64 } else { spec.height }
+    let nrows = if spec.nrows < 1u64 { 1u64 } else { spec.nrows }
+    let ncols = if spec.ncols < 1u64 { 1u64 } else { spec.ncols }
+
+    let img = Vec.filled(w * h * 3u64, 255u8)
+    let top_pad: f64 = if spec.suptitle.len() > 0u64 { if spec.subtitle.len() > 0u64 { 64.0_f64 } else { 44.0_f64 } } else { 18.0_f64 }
+    let bot_pad: f64 = 18.0_f64
+    let left_pad: f64 = 16.0_f64
+    let right_pad: f64 = 18.0_f64
+
+    if spec.suptitle.len() > 0u64 {
+        plot.font.draw_text(mut img, w, h, 0.5_f64 * w.to_f64(), 12.0_f64, spec.suptitle.clone(), 18.0_f64, 15u8, 23u8, 42u8, "center".clone())
+    }
+    if spec.subtitle.len() > 0u64 {
+        plot.font.draw_text(mut img, w, h, 0.5_f64 * w.to_f64(), 36.0_f64, spec.subtitle.clone(), 12.0_f64, 71u8, 85u8, 105u8, "center".clone())
+    }
+
+    let cell_w = (w.to_f64() - left_pad - right_pad) / ncols.to_f64()
+    let cell_h = (h.to_f64() - top_pad - bot_pad) / nrows.to_f64()
+
+    for pi in 0..spec.panels.len() {
+        let p = spec.panels[pi]
+        let rs = if p.rowspan < 1u64 { 1u64 } else { p.rowspan }
+        let cs = if p.colspan < 1u64 { 1u64 } else { p.colspan }
+        let box_x = left_pad + p.col.to_f64() * cell_w
+        let box_y = top_pad + p.row.to_f64() * cell_h
+        let box_w = cs.to_f64() * cell_w
+        let box_h = rs.to_f64() * cell_h
+
+        let has_hm = p.heatmap is .Some(_)
+        let has_y2 = p.y2_label is .Some(_)
+        let ml = 76.0_f64
+        let mr = if has_hm { 94.0_f64 } else if has_y2 { 76.0_f64 } else { 22.0_f64 }
+        let mt = if p.title.len() > 0u64 { 28.0_f64 } else { 14.0_f64 }
+        let mb = if p.x_label.len() > 0u64 { 48.0_f64 } else { 30.0_f64 }
+
+        let px0 = box_x + ml
+        let py0 = box_y + mt
+        let pw = if box_w - ml - mr > 40.0_f64 { box_w - ml - mr } else { 40.0_f64 }
+        let ph = if box_h - mt - mb > 40.0_f64 { box_h - mt - mb } else { 40.0_f64 }
+
+        let (x0, x1) = compute_panel_bounds(p.clone(), 1u64, true)
+        let (y0, y1) = compute_panel_bounds(p.clone(), 1u64, false)
+        let (y20, y21) = compute_panel_bounds(p.clone(), 2u64, false)
+
+        if p.title.len() > 0u64 {
+            plot.font.draw_text(mut img, w, h, px0 + 0.5_f64 * pw, py0 - 18.0_f64, p.title.clone(), 13.0_f64, 15u8, 23u8, 42u8, "center".clone())
+        }
+
+        // Heatmap background (if present)
+        if p.heatmap is .Some(hm) {
+            render_heatmap(mut img, w, h, hm, px0, py0, pw, ph)
+        } else {
+            // Grid lines
+            let dx_tick = nice_step(x1 - x0, 5u64)
+            let tx_start = (x0 / dx_tick).ceil() * dx_tick
+            let tx = tx_start
+            while tx <= x1 + 1.0e-9_f64 * dx_tick {
+                let gx = (px0 + ((tx - x0) / (x1 - x0)) * pw).round().to_i64()
+                if gx > px0.round().to_i64() && gx < (px0 + pw).round().to_i64() {
+                    for gy in (py0.round().to_i64())..=((py0 + ph).round().to_i64()) { set_px(mut img, w, h, gx, gy, 229u8, 231u8, 235u8) }
+                }
+                tx += dx_tick
+            }
+            let dy_tick = nice_step(y1 - y0, 5u64)
+            let ty_start = (y0 / dy_tick).ceil() * dy_tick
+            let ty = ty_start
+            while ty <= y1 + 1.0e-9_f64 * dy_tick {
+                let gy = (py0 + ph - ((ty - y0) / (y1 - y0)) * ph).round().to_i64()
+                if gy > py0.round().to_i64() && gy < (py0 + ph).round().to_i64() {
+                    for gx in (px0.round().to_i64())..=((px0 + pw).round().to_i64()) { set_px(mut img, w, h, gx, gy, 229u8, 231u8, 235u8) }
+                }
+                ty += dy_tick
+            }
+        }
+
+        // Reference vlines / hlines
+        for vi in 0..p.vlines.len() {
+            let vl = p.vlines[vi]
+            if vl.value >= x0 && vl.value <= x1 {
+                let vx = px0 + ((vl.value - x0) / (x1 - x0)) * pw
+                let (r, g, b) = plot.chart.parse_hex_rgb(vl.color.clone())
+                let st = if vl.dashed { "dashed".clone() } else { "solid".clone() }
+                draw_styled_line(mut img, w, h, vx, py0, vx, py0 + ph, 1.3_f64, st, r, g, b)
+                if vl.label.len() > 0u64 {
+                    plot.font.draw_text(mut img, w, h, vx + 4.0_f64, py0 + 10.0_f64, vl.label.clone(), 10.0_f64, r, g, b, "left".clone())
+                }
+            }
+        }
+        for hi_i in 0..p.hlines.len() {
+            let hl = p.hlines[hi_i]
+            let vv = if p.log_y { if hl.value > 1.0e-30_f64 { std.f64.log10(hl.value) } else { -30.0_f64 } } else { hl.value }
+            if vv >= y0 && vv <= y1 {
+                let hy = py0 + ph - ((vv - y0) / (y1 - y0)) * ph
+                let (r, g, b) = plot.chart.parse_hex_rgb(hl.color.clone())
+                let st = if hl.dashed { "dashed".clone() } else { "solid".clone() }
+                draw_styled_line(mut img, w, h, px0, hy, px0 + pw, hy, 1.2_f64, st, r, g, b)
+                if hl.label.len() > 0u64 {
+                    plot.font.draw_text(mut img, w, h, px0 + pw - 6.0_f64, hy - 12.0_f64, hl.label.clone(), 10.0_f64, r, g, b, "right".clone())
+                }
+            }
+        }
+
+        // Count bar series for grouped bar offset
+        let n_bars: u64 = 0
+        for si in 0..p.series.len() { if p.series[si].kind == "bar" { n_bars += 1u64 } }
+        let bar_idx: u64 = 0
+
+        // Plot series
+        for si in 0..p.series.len() {
+            let s = p.series[si]
+            let (r, g, b) = plot.chart.parse_hex_rgb(s.color.clone())
+            let (ya, yb) = if s.axis == 2u64 { (y20, y21) } else { (y0, y1) }
+            let lw = if s.line_width > 0.4_f64 { s.line_width } else { 1.8_f64 }
+            let n = if s.x.len() < s.y.len() { s.x.len() } else { s.y.len() }
+
+            if s.kind == "bar" {
+                let grp_w = if n > 0u64 { (pw / (n.to_f64() + 1.0_f64)) * 0.72_f64 } else { 20.0_f64 }
+                let bw = grp_w / (if n_bars > 0u64 { n_bars } else { 1u64 }).to_f64()
+                for i in 0..n {
+                    let xc = px0 + ((s.x[i] - x0) / (x1 - x0)) * pw
+                    let x_left = xc - 0.5_f64 * grp_w + bar_idx.to_f64() * bw
+                    let vv = if p.log_y && s.axis != 2u64 { if s.y[i] > 1.0e-30_f64 { std.f64.log10(s.y[i]) } else { -30.0_f64 } } else { s.y[i] }
+                    let y_top = py0 + ph - ((vv - ya) / (yb - ya)) * ph
+                    let y_base = py0 + ph - ((0.0_f64 - ya) / (yb - ya)) * ph
+                    let y_b_c = if y_base > py0 + ph { py0 + ph } else if y_base < py0 { py0 } else { y_base }
+                    fill_rect(mut img, w, h, x_left.round().to_i64(), y_top.round().to_i64(), (x_left + bw - 1.0_f64).round().to_i64(), y_b_c.round().to_i64(), r, g, b)
+                }
+                bar_idx += 1u64
+            } else if s.kind == "fill_between" && n > 1u64 && s.y_low.len() >= n {
+                for i in 0..(n - 1u64) {
+                    let px_a = (px0 + ((s.x[i] - x0) / (x1 - x0)) * pw).round().to_i64()
+                    let px_b = (px0 + ((s.x[i + 1u64] - x0) / (x1 - x0)) * pw).round().to_i64()
+                    let yh0 = py0 + ph - ((s.y[i] - ya) / (yb - ya)) * ph
+                    let yh1 = py0 + ph - ((s.y[i + 1u64] - ya) / (yb - ya)) * ph
+                    let yl0 = py0 + ph - ((s.y_low[i] - ya) / (yb - ya)) * ph
+                    let yl1 = py0 + ph - ((s.y_low[i + 1u64] - ya) / (yb - ya)) * ph
+                    let xa = if px_a < px_b { px_a } else { px_b }
+                    let xb = if px_a > px_b { px_a } else { px_b }
+                    for px in xa..=xb {
+                        let t = if xb > xa { (px - xa).to_f64() / (xb - xa).to_f64() } else { 0.0_f64 }
+                        let yt = (yh0 + t * (yh1 - yh0)).round().to_i64()
+                        let yb_px = (yl0 + t * (yl1 - yl0)).round().to_i64()
+                        let ya_p = if yt < yb_px { yt } else { yb_px }
+                        let yb_p = if yt > yb_px { yt } else { yb_px }
+                        for py in ya_p..=yb_p { blend_px(mut img, w, h, px, py, r, g, b, 0.22_f64) }
+                    }
+                }
+            } else if n > 1u64 {
+                for i in 0..(n - 1u64) {
+                    let x_a = px0 + ((s.x[i] - x0) / (x1 - x0)) * pw
+                    let x_b = px0 + ((s.x[i + 1u64] - x0) / (x1 - x0)) * pw
+                    let v0 = if p.log_y && s.axis != 2u64 { if s.y[i] > 1.0e-30_f64 { std.f64.log10(s.y[i]) } else { -30.0_f64 } } else { s.y[i] }
+                    let v1 = if p.log_y && s.axis != 2u64 { if s.y[i + 1u64] > 1.0e-30_f64 { std.f64.log10(s.y[i + 1u64]) } else { -30.0_f64 } } else { s.y[i + 1u64] }
+                    let y_a = py0 + ph - ((v0 - ya) / (yb - ya)) * ph
+                    let y_b = py0 + ph - ((v1 - ya) / (yb - ya)) * ph
+                    draw_styled_line(mut img, w, h, x_a, y_a, x_b, y_b, lw, s.line_style.clone(), r, g, b)
+                }
+            }
+        }
+
+        // Annotations
+        for ai in 0..p.annotations.len() {
+            let ann = p.annotations[ai]
+            let ax = px0 + ((ann.x - x0) / (x1 - x0)) * pw
+            let ay = py0 + ph - ((ann.y - y0) / (y1 - y0)) * ph
+            let (r, g, b) = plot.chart.parse_hex_rgb(ann.color.clone())
+            plot.font.draw_text(mut img, w, h, ax, ay, ann.text.clone(), 10.5_f64, r, g, b, ann.anchor.clone())
+        }
+
+        // Axes frame & ticks
+        draw_rect_outline(mut img, w, h, px0.round().to_i64(), py0.round().to_i64(), (px0 + pw).round().to_i64(), (py0 + ph).round().to_i64(), 30u8, 41u8, 59u8)
+
+        let dx_t = nice_step(x1 - x0, 5u64)
+        let tx = (x0 / dx_t).ceil() * dx_t
+        while tx <= x1 + 1.0e-9_f64 * dx_t {
+            let gx = (px0 + ((tx - x0) / (x1 - x0)) * pw).round().to_i64()
+            for dy in 0..5i64 { set_px(mut img, w, h, gx, (py0 + ph).round().to_i64() + dy, 30u8, 41u8, 59u8) }
+            plot.font.draw_text(mut img, w, h, gx.to_f64(), py0 + ph + 8.0_f64, fmt_tick(tx), 10.5_f64, 30u8, 41u8, 59u8, "center".clone())
+            tx += dx_t
+        }
+        let dy_t = nice_step(y1 - y0, 5u64)
+        let ty = (y0 / dy_t).ceil() * dy_t
+        while ty <= y1 + 1.0e-9_f64 * dy_t {
+            let gy = (py0 + ph - ((ty - y0) / (y1 - y0)) * ph).round().to_i64()
+            for dx in 0..5i64 { set_px(mut img, w, h, px0.round().to_i64() - dx, gy, 30u8, 41u8, 59u8) }
+            let lbl = if p.log_y { "1e${ty.round().to_i64()}".clone() } else { fmt_tick(ty) }
+            plot.font.draw_text(mut img, w, h, px0 - 8.0_f64, gy.to_f64() - 5.0_f64, lbl, 10.5_f64, 30u8, 41u8, 59u8, "right".clone())
+            ty += dy_t
+        }
+        if p.y2_label is .Some(y2l) {
+            let dy2_t = nice_step(y21 - y20, 5u64)
+            let ty2 = (y20 / dy2_t).ceil() * dy2_t
+            while ty2 <= y21 + 1.0e-9_f64 * dy2_t {
+                let gy = (py0 + ph - ((ty2 - y20) / (y21 - y20)) * ph).round().to_i64()
+                for dx in 0..5i64 { set_px(mut img, w, h, (px0 + pw).round().to_i64() + dx, gy, 30u8, 41u8, 59u8) }
+                plot.font.draw_text(mut img, w, h, px0 + pw + 8.0_f64, gy.to_f64() - 5.0_f64, fmt_tick(ty2), 10.5_f64, 30u8, 41u8, 59u8, "left".clone())
+                ty2 += dy2_t
+            }
+            plot.font.draw_text_rot90(mut img, w, h, px0 + pw + 56.0_f64, py0 + 0.5_f64 * ph, y2l, 12.0_f64, 15u8, 23u8, 42u8)
+        }
+
+        if p.x_label.len() > 0u64 {
+            plot.font.draw_text(mut img, w, h, px0 + 0.5_f64 * pw, py0 + ph + 26.0_f64, p.x_label.clone(), 12.0_f64, 15u8, 23u8, 42u8, "center".clone())
+        }
+        if p.y_label.len() > 0u64 {
+            plot.font.draw_text_rot90(mut img, w, h, box_x + 14.0_f64, py0 + 0.5_f64 * ph, p.y_label.clone(), 12.0_f64, 15u8, 23u8, 42u8)
+        }
+
+        // Boxed legend (top-right inside panel)
+        let n_leg: u64 = 0
+        for si in 0..p.series.len() { if p.series[si].name.len() > 0u64 { n_leg += 1u64 } }
+        if n_leg > 0u64 {
+            let cols = if p.legend_cols < 1u64 { 1u64 } else { p.legend_cols }
+            let rows = (n_leg + cols - 1u64) / cols
+            let col_w = 132.0_f64
+            let row_h = 16.0_f64
+            let leg_w = cols.to_f64() * col_w + 12.0_f64
+            let leg_h = rows.to_f64() * row_h + 10.0_f64
+            let lx0 = (px0 + pw - leg_w - 8.0_f64).round().to_i64()
+            let ly0 = (py0 + 8.0_f64).round().to_i64()
+            fill_rect(mut img, w, h, lx0, ly0, lx0 + leg_w.round().to_i64(), ly0 + leg_h.round().to_i64(), 252u8, 252u8, 253u8)
+            draw_rect_outline(mut img, w, h, lx0, ly0, lx0 + leg_w.round().to_i64(), ly0 + leg_h.round().to_i64(), 180u8, 188u8, 198u8)
+            let li: u64 = 0
+            for si in 0..p.series.len() {
+                let s = p.series[si]
+                if s.name.len() == 0u64 { continue }
+                let lc = li % cols
+                let lr = li / cols
+                let sx = lx0.to_f64() + 8.0_f64 + lc.to_f64() * col_w
+                let sy = ly0.to_f64() + 12.0_f64 + lr.to_f64() * row_h
+                let (r, g, b) = plot.chart.parse_hex_rgb(s.color.clone())
+                draw_styled_line(mut img, w, h, sx, sy, sx + 18.0_f64, sy, 2.2_f64, s.line_style.clone(), r, g, b)
+                plot.font.draw_text(mut img, w, h, sx + 24.0_f64, sy - 5.0_f64, s.name.clone(), 9.5_f64, 30u8, 41u8, 59u8, "left".clone())
+                li += 1u64
+            }
+        }
+    }
+
+    plot.chart.encode_rgb_png(img, w, h)
+}
+
+test "test_figure_multipanel_png" {
+    let s1 = SeriesItem {
+        name: "RANS T_wg".clone(), kind: "line".clone(),
+        x: [10.0_f64, 200.0, 366.8, 470.0].to_vec(),
+        y: [1190.0_f64, 960.0, 1080.0, 740.0].to_vec(),
+        y_low: Vec.new<f64>(), color: "#1f77b4".clone(), line_style: "solid".clone(), line_width: 2.0_f64, axis: 1u64,
+    }
+    let p1 = PanelSpec {
+        row: 0u64, col: 0u64, rowspan: 1u64, colspan: 1u64,
+        title: "Hot-gas wall".clone(), x_label: "Axial s (mm)".clone(), y_label: "T_wg (K)".clone(),
+        y2_label: .None, x_min: .None, x_max: .None, y_min: .None, y_max: .None,
+        log_y: false, legend_cols: 1u64, series: [s1].to_vec(),
+        vlines: Vec.new<RefLine>(), hlines: Vec.new<RefLine>(), annotations: Vec.new<Annotation>(), heatmap: .None,
+    }
+    let fig = FigureSpec {
+        suptitle: "Phase 3 Multi-Panel Test".clone(), subtitle: "".clone(),
+        nrows: 1u64, ncols: 1u64, width: 900u64, height: 520u64, panels: [p1].to_vec(),
+    }
+    let png = render_figure_png(fig)
+    assert png.len() > 400u64
+    assert png[0] == 137u8 && png[1] == 80u8 && png[2] == 78u8 && png[3] == 71u8
+}

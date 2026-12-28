@@ -179,8 +179,8 @@ pub fn evaluate_design_point(spec: NozzleSpec) -> (NozzlePerformance, ContourGeo
     // Tangent line: r(x) = r_cone_ent - tan(alpha) * (x - x_cone_ent)
     // Fillet circle center (x_fc, r_c - r_fil) tangent to cone
     let r_fc = r_c - r_fil
-    let x_fil_cone = x_cone_ent - (r_c - r_fil * std.f64.cos(alpha) - r_cone_ent) / std.f64.tan(alpha)
     let r_fil_cone = r_c - r_fil * (1.0_f64 - std.f64.cos(alpha))
+    let x_fil_cone = x_cone_ent - (r_fil_cone - r_cone_ent) / std.f64.tan(alpha)
     let x_fc = x_fil_cone - r_fil * std.f64.sin(alpha)
 
     // Convergent volume (frustum + fillet + entrant arc) by 2000-step Simpson/trapezoidal

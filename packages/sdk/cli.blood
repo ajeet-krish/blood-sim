@@ -137,6 +137,18 @@ pub fn dispatch(args: Vec<str>) -> (str, u8) needs { std.sys.Fs, std.sys.Process
         }
         return ("{\"schema\":\"blood-sim.plot2d.v1\",\"verdict\":\"ok\",\"out_png\":\"${out_png}\"}".clone(), 0u8)
     }
+    if verb == "figure" {
+        let spec_p = match first_pos(args.clone()) {
+            .Some(p) => p,
+            .None => return ("{\"error\":{\"code\":\"usage_error\",\"message\":\"usage: blood-sim figure <spec.json> --out fig.png\"}}".clone(), 2u8),
+        }
+        let out_png = opt_after(args, "--out".clone()) ?? "figure.png".clone()
+        let raw = try { std.sys.Fs.read_text(spec_p.clone())? } catch { _ => return ("{\"error\":{\"code\":\"io_error\",\"message\":\"cannot read ${spec_p}\"}}".clone(), 2u8) }
+        let sp = try { std.json.decode<plot.figure.FigureSpec>(raw)? } catch { _ => return ("{\"error\":{\"code\":\"schema_error\",\"message\":\"invalid FigureSpec JSON\"}}".clone(), 2u8) }
+        let png_bytes = plot.figure.render_figure_png(sp)
+        let _ = try { std.sys.Fs.write(out_png.clone(), png_bytes)? } catch { _ => return ("{\"error\":{\"code\":\"io_error\",\"message\":\"cannot write ${out_png}\"}}".clone(), 2u8) }
+        return ("{\"schema\":\"blood-sim.figure.v1\",\"verdict\":\"ok\",\"out_png\":\"${out_png}\"}".clone(), 0u8)
+    }
     if verb == "parity" {
         let paths = Vec.new<str>()
         let i: u64 = 1
@@ -262,7 +274,7 @@ pub fn dispatch(args: Vec<str>) -> (str, u8) needs { std.sys.Fs, std.sys.Process
     if verb == "cfd" { return delegate_bin("./build/bloodcfd".clone(), "bloodcfd".clone(), tail) }
     if verb == "mesh" { return delegate_bin("./build/anvil".clone(), "anvil".clone(), tail) }
     if verb == "help" || verb == "--help" || verb == "-h" {
-        return ("{\"schema\":\"blood-sim.help.v2\",\"product\":\"blood-sim\",\"verbs\":[\"version\",\"doctor\",\"guard\",\"init\",\"plot\",\"plot2d\",\"parity\",\"thermo-ch4\",\"thermo-sweep\",\"nozzle-basis\",\"fea\",\"cfd\",\"mesh\",\"help\"]}".clone(), 0u8)
+        return ("{\"schema\":\"blood-sim.help.v2\",\"product\":\"blood-sim\",\"verbs\":[\"version\",\"doctor\",\"guard\",\"init\",\"plot\",\"plot2d\",\"figure\",\"parity\",\"thermo-ch4\",\"thermo-sweep\",\"nozzle-basis\",\"fea\",\"cfd\",\"mesh\",\"help\"]}".clone(), 0u8)
     }
     ("{\"error\":{\"code\":\"usage_error\",\"message\":\"unknown subcommand '${verb}'\"}}".clone(), 2u8)
 }

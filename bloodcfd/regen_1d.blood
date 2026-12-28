@@ -143,11 +143,11 @@ fn colebrook_f(re: f64, rel_rough: f64) -> f64 {
     0.5_f64 * (lo + hi)
 }
 
-fn curvature_factor(s_mm: f64, d_h_mm: f64, gt_s: [f64], gt_r: [f64]) -> f64 {
+fn curvature_factor(s_mm: f64, d_h_mm: f64, geom: thermo.nozzle.ContourGeom) -> f64 {
     let ds = 0.5_f64
-    let r0 = interp_vec(gt_s, gt_r, s_mm)
-    let rp = interp_vec(gt_s, gt_r, s_mm + ds)
-    let rm = interp_vec(gt_s, gt_r, s_mm - ds)
+    let r0 = thermo.nozzle.wall_radius_mm(geom, s_mm)
+    let rp = thermo.nozzle.wall_radius_mm(geom, s_mm + ds)
+    let rm = thermo.nozzle.wall_radius_mm(geom, s_mm - ds)
     let d1 = (rp - rm) / (2.0_f64 * ds)
     let d2 = (rp - 2.0_f64 * r0 + rm) / (ds * ds)
     // Signed curvature: convex corners (d2 <= 0) get F_curv = 1.0
@@ -213,13 +213,17 @@ fn eval_transfer_line(mdot_tot: f64, p_pa: f64, t_k: f64, id_mm: f64) -> (f64, f
     (vel, mach, dp_tot_bar)
 }
 
+fn mk_line(nm: str, xv: Vec<f64>, yv: Vec<f64>, col: str) -> plot.figure.SeriesItem {
+    plot.figure.SeriesItem { name: nm.clone(), kind: "line".clone(), x: xv.clone(), y: yv.clone(), y_low: Vec.new<f64>(), color: col.clone(), line_style: "solid".clone(), line_width: 2.0_f64, axis: 1u64 }
+}
+
 pub fn run_regen_1d(spec: Regen1DSpec, csv_out: Option<str>, plot_png: Option<str>, plot_svg: Option<str>) -> Result<Regen1DResult, str> needs { std.sys.Fs } {
     let g_raw = try { std.sys.Fs.read_text(spec.geom_csv_path.clone())? } catch { _ => return .Err("cannot read ${spec.geom_csv_path}".clone()) }
     let b_raw = try { std.sys.Fs.read_text(spec.wall_bc_csv_path.clone())? } catch { _ => return .Err("cannot read ${spec.wall_bc_csv_path}".clone()) }
     let gt = parse_geom_csv(g_raw)?
     let bt = parse_bc_csv(b_raw)?
 
-    let (_, _) = thermo.nozzle.evaluate_design_point(thermo.nozzle.rev_a1_spec())
+    let (_, geom) = thermo.nozzle.evaluate_design_point(thermo.nozzle.rev_a1_spec())
     let pi = 3.14159265358979323846_f64
     let mdot_ch = spec.mdot_total_kg_s / spec.n_channels.to_f64()
 
@@ -277,10 +281,10 @@ pub fn run_regen_1d(spec: Regen1DSpec, csv_out: Option<str>, plot_png: Option<st
         let d_h = dh_mm * 1.0e-3_f64
         let g_flux = mdot_ch / a_m2
         let vel = g_flux / st_b.rho_kg_m3
-        let f_curv = curvature_factor(s_mm, dh_mm, gt.s.view_of(), gt.r_in.view_of())
+        let f_curv = curvature_factor(s_mm, dh_mm, geom)
 
-        let r_i_mm = interp_vec(gt.s.view_of(), gt.r_in.view_of(), s_mm)
-        let dr_m = interp_vec(gt.s.view_of(), gt.r_in.view_of(), s_mm + 0.5_f64) - interp_vec(gt.s.view_of(), gt.r_in.view_of(), s_mm - 0.5_f64)
+        let r_i_mm = thermo.nozzle.wall_radius_mm(geom, s_mm)
+        let dr_m = thermo.nozzle.wall_radius_mm(geom, s_mm + 0.5_f64) - thermo.nozzle.wall_radius_mm(geom, s_mm - 0.5_f64)
         let slope = dr_m / 1.0_f64
         let p_g = (2.0_f64 * pi * r_i_mm / spec.n_channels.to_f64()) * std.f64.sqrt(1.0_f64 + slope * slope) * 1.0e-3_f64
 
@@ -376,25 +380,78 @@ pub fn run_regen_1d(spec: Regen1DSpec, csv_out: Option<str>, plot_png: Option<st
     if plot_png is .Some(pp) {
         let sx = Vec.with_capacity<f64>(n_st)
         let y_twg = Vec.with_capacity<f64>(n_st)
+        let y_twc = Vec.with_capacity<f64>(n_st)
         let y_tb = Vec.with_capacity<f64>(n_st)
+        let y_p = Vec.with_capacity<f64>(n_st)
+        let y_vel = Vec.with_capacity<f64>(n_st)
+        let y_hc = Vec.with_capacity<f64>(n_st)
         for rev in 0..n_st {
             let k = n_st - 1u64 - rev
-            sx.push(s_arr[k]); y_twg.push(twg_arr[k]); y_tb.push(tb_arr[k])
+            sx.push(s_arr[k]); y_twg.push(twg_arr[k]); y_twc.push(twc_arr[k])
+            y_tb.push(tb_arr[k]); y_p.push(p_arr[k]); y_vel.push(vel_arr[k]); y_hc.push(hc_arr[k] * 0.001_f64)
         }
-        let s1 = plot.chart.SeriesSpec { name: "Hot-Wall T_wg (K)".clone(), x: sx.clone(), y: y_twg, color: "#dc2626".clone(), dashed: false, axis: 1u64 }
-        let s2 = plot.chart.SeriesSpec { name: "Coolant Bulk T_b (K)".clone(), x: sx, y: y_tb, color: "#2563eb".clone(), dashed: true, axis: 2u64 }
-        let hl = plot.chart.HLineSpec { value: 900.0_f64, label: "Hard Limit 900 K".clone(), color: "#d97706".clone() }
-        let cspec = plot.chart.ChartSpec {
-            title: "Phase 3 1D Regen March: ${spec.name}".clone(),
-            x_label: "Axial Station s (mm)".clone(), y_label: "Hot-Wall Temp T_wg (K)".clone(),
-            y2_label: .Some("Coolant Bulk T_b (K)".clone()),
-            log_y: false, width: 960u64, height: 540u64, chart_type: "line".clone(),
-            series: [s1, s2].to_vec(), hlines: [hl].to_vec(),
+        // 6-panel matplotlib-grade figure
+        let vl_pc = plot.figure.RefLine { value: s_pc_mm, label: "s_pc=${s_pc_mm.round().to_i64()} mm".clone(), color: "#2563eb".clone(), dashed: true }
+        let hl_800 = plot.figure.RefLine { value: 800.0_f64, label: "800 K target".clone(), color: "#475569".clone(), dashed: true }
+        let hl_900 = plot.figure.RefLine { value: 900.0_f64, label: "900 K limit".clone(), color: "#dc2626".clone(), dashed: true }
+        let hl_750 = plot.figure.RefLine { value: 750.0_f64, label: "750 K coking".clone(), color: "#d97706".clone(), dashed: true }
+
+        let p0 = plot.figure.PanelSpec {
+            row: 0u64, col: 0u64, rowspan: 1u64, colspan: 1u64,
+            title: "Hot-gas wall T_wg (K)".clone(), x_label: "".clone(), y_label: "T_wg (K)".clone(), y2_label: .None,
+            x_min: .Some(10.0_f64), x_max: .Some(470.0_f64), y_min: .None, y_max: .None, log_y: false, legend_cols: 1u64,
+            series: [mk_line("T_wg".clone(), sx.clone(), y_twg, "#dc2626".clone())].to_vec(),
+            vlines: [vl_pc.clone()].to_vec(), hlines: [hl_800.clone(), hl_900.clone()].to_vec(),
+            annotations: Vec.new<plot.figure.Annotation>(), heatmap: .None,
         }
-        let _ = try { std.sys.Fs.write(pp, plot.chart.render_png(cspec.clone()))? } catch { _ => {} }
-        if plot_svg is .Some(sp_p) {
-            let _ = try { std.sys.Fs.write(sp_p, std.bytes.of_str(plot.chart.render_svg(cspec)))? } catch { _ => {} }
+        let p1 = plot.figure.PanelSpec {
+            row: 0u64, col: 1u64, rowspan: 1u64, colspan: 1u64,
+            title: "Coolant-side wall T_wc (K)".clone(), x_label: "".clone(), y_label: "T_wc (K)".clone(), y2_label: .None,
+            x_min: .Some(10.0_f64), x_max: .Some(470.0_f64), y_min: .None, y_max: .None, log_y: false, legend_cols: 1u64,
+            series: [mk_line("T_wc".clone(), sx.clone(), y_twc, "#ea580c".clone())].to_vec(),
+            vlines: [vl_pc.clone()].to_vec(), hlines: [hl_750, hl_900].to_vec(),
+            annotations: Vec.new<plot.figure.Annotation>(), heatmap: .None,
         }
+        let p2 = plot.figure.PanelSpec {
+            row: 1u64, col: 0u64, rowspan: 1u64, colspan: 1u64,
+            title: "Bulk coolant T_bulk (K)".clone(), x_label: "".clone(), y_label: "T_bulk (K)".clone(), y2_label: .None,
+            x_min: .Some(10.0_f64), x_max: .Some(470.0_f64), y_min: .None, y_max: .None, log_y: false, legend_cols: 1u64,
+            series: [mk_line("T_bulk".clone(), sx.clone(), y_tb, "#2563eb".clone())].to_vec(),
+            vlines: [vl_pc].to_vec(), hlines: Vec.new<plot.figure.RefLine>(),
+            annotations: Vec.new<plot.figure.Annotation>(), heatmap: .None,
+        }
+        let p3 = plot.figure.PanelSpec {
+            row: 1u64, col: 1u64, rowspan: 1u64, colspan: 1u64,
+            title: "Coolant pressure (bar)".clone(), x_label: "".clone(), y_label: "Pressure (bar)".clone(), y2_label: .None,
+            x_min: .Some(10.0_f64), x_max: .Some(470.0_f64), y_min: .None, y_max: .None, log_y: false, legend_cols: 1u64,
+            series: [mk_line("P_coolant".clone(), sx.clone(), y_p, "#0f766e".clone())].to_vec(),
+            vlines: Vec.new<plot.figure.RefLine>(), hlines: Vec.new<plot.figure.RefLine>(),
+            annotations: Vec.new<plot.figure.Annotation>(), heatmap: .None,
+        }
+        let p4 = plot.figure.PanelSpec {
+            row: 2u64, col: 0u64, rowspan: 1u64, colspan: 1u64,
+            title: "Coolant velocity (m/s)".clone(), x_label: "Axial station s from injector (mm)".clone(), y_label: "Velocity (m/s)".clone(), y2_label: .None,
+            x_min: .Some(10.0_f64), x_max: .Some(470.0_f64), y_min: .None, y_max: .None, log_y: false, legend_cols: 1u64,
+            series: [mk_line("v_coolant".clone(), sx.clone(), y_vel, "#7c3aed".clone())].to_vec(),
+            vlines: Vec.new<plot.figure.RefLine>(), hlines: Vec.new<plot.figure.RefLine>(),
+            annotations: Vec.new<plot.figure.Annotation>(), heatmap: .None,
+        }
+        let p5 = plot.figure.PanelSpec {
+            row: 2u64, col: 1u64, rowspan: 1u64, colspan: 1u64,
+            title: "Coolant h_c (kW/m2K)".clone(), x_label: "Axial station s from injector (mm)".clone(), y_label: "h_c (kW/m2K)".clone(), y2_label: .None,
+            x_min: .Some(10.0_f64), x_max: .Some(470.0_f64), y_min: .None, y_max: .None, log_y: false, legend_cols: 1u64,
+            series: [mk_line("h_c".clone(), sx, y_hc, "#0284c7".clone())].to_vec(),
+            vlines: Vec.new<plot.figure.RefLine>(), hlines: Vec.new<plot.figure.RefLine>(),
+            annotations: Vec.new<plot.figure.Annotation>(), heatmap: .None,
+        }
+        let fspec = plot.figure.FigureSpec {
+            suptitle: "Phase 3 1D Counter-Flow Supercritical CH4 March: ${spec.name}".clone(),
+            subtitle: "Pure-Blood Setzmann-Wagner EOS | Q_gas = ${q_gas_kw.round().to_i64()} kW | dP = ${(dp_tot_bar * 100.0_f64).round() / 100.0_f64} bar".clone(),
+            nrows: 3u64, ncols: 2u64, width: 1600u64, height: 1120u64,
+            panels: [p0, p1, p2, p3, p4, p5].to_vec(),
+        }
+        let _ = try { std.sys.Fs.write(pp, plot.figure.render_figure_png(fspec))? } catch { _ => {} }
+        let _ = plot_svg
     }
 
     let metrics = Map.new<str, f64>()

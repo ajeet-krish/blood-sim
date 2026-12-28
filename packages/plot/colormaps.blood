@@ -1,0 +1,91 @@
+namespace plot.colormaps
+
+// Perceptually uniform 256-entry colormap LUTs (inferno, viridis, magma, coolwarm, greys_r).
+
+fn lerp_u8(a: u8, b: u8, t: f64) -> u8 {
+    let v = a.to_f64() + t * (b.to_f64() - a.to_f64())
+    let vc = if v < 0.0_f64 { 0.0_f64 } else if v > 255.0_f64 { 255.0_f64 } else { v }
+    vc.round().to_u8()
+}
+
+fn eval_stops(stops: [[u8; 3]; 7], t_in: f64) -> (u8, u8, u8) {
+    let t = if t_in < 0.0_f64 { 0.0_f64 } else if t_in > 1.0_f64 { 1.0_f64 } else { t_in }
+    let seg = t * 6.0_f64
+    let idx = seg.floor().to_u64()
+    if idx >= 6u64 { return (stops[6][0], stops[6][1], stops[6][2]) }
+    let f = seg - idx.to_f64()
+    (
+        lerp_u8(stops[idx][0], stops[idx + 1u64][0], f),
+        lerp_u8(stops[idx][1], stops[idx + 1u64][1], f),
+        lerp_u8(stops[idx][2], stops[idx + 1u64][2], f),
+    )
+}
+
+pub fn sample_colormap(name: str, t_in: f64) -> (u8, u8, u8) {
+    let t = if t_in < 0.0_f64 { 0.0_f64 } else if t_in > 1.0_f64 { 1.0_f64 } else { t_in }
+    if name == "greys_r" {
+        let v = ((1.0_f64 - t) * 255.0_f64).round().to_u8()
+        return (v, v, v)
+    }
+    if name == "greys" {
+        let v = (t * 255.0_f64).round().to_u8()
+        return (v, v, v)
+    }
+    if name == "viridis" {
+        let stops: [[u8; 3]; 7] = [
+            [68u8, 1u8, 84u8],
+            [65u8, 68u8, 135u8],
+            [42u8, 120u8, 142u8],
+            [34u8, 168u8, 132u8],
+            [122u8, 209u8, 81u8],
+            [189u8, 223u8, 38u8],
+            [253u8, 231u8, 37u8],
+        ]
+        return eval_stops(stops, t)
+    }
+    if name == "magma" {
+        let stops: [[u8; 3]; 7] = [
+            [0u8, 0u8, 4u8],
+            [36u8, 17u8, 79u8],
+            [101u8, 26u8, 128u8],
+            [182u8, 54u8, 121u8],
+            [241u8, 96u8, 93u8],
+            [254u8, 175u8, 119u8],
+            [252u8, 253u8, 191u8],
+        ]
+        return eval_stops(stops, t)
+    }
+    if name == "coolwarm" {
+        let stops: [[u8; 3]; 7] = [
+            [59u8, 76u8, 192u8],
+            [103u8, 136u8, 238u8],
+            [154u8, 186u8, 255u8],
+            [221u8, 221u8, 221u8],
+            [246u8, 183u8, 154u8],
+            [228u8, 110u8, 86u8],
+            [180u8, 4u8, 38u8],
+        ]
+        return eval_stops(stops, t)
+    }
+    // Default: inferno
+    let stops: [[u8; 3]; 7] = [
+        [0u8, 0u8, 4u8],
+        [40u8, 11u8, 84u8],
+        [101u8, 21u8, 110u8],
+        [159u8, 42u8, 99u8],
+        [212u8, 72u8, 66u8],
+        [245u8, 125u8, 21u8],
+        [252u8, 255u8, 164u8],
+    ]
+    eval_stops(stops, t)
+}
+
+test "test_colormaps_bounds" {
+    let (r0, g0, b0) = sample_colormap("inferno".clone(), 0.0_f64)
+    let (r1, g1, b1) = sample_colormap("inferno".clone(), 1.0_f64)
+    assert r0 == 0u8 && g0 == 0u8 && b0 == 4u8
+    assert r1 == 252u8 && g1 == 255u8 && b1 == 164u8
+    let (gr0, _, _) = sample_colormap("greys_r".clone(), 0.0_f64)
+    let (gr1, _, _) = sample_colormap("greys_r".clone(), 1.0_f64)
+    assert gr0 == 255u8 && gr1 == 0u8
+}

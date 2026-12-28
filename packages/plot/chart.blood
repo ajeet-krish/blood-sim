@@ -70,7 +70,8 @@ fn bounds_for_axis(spec: ChartSpec, target_axis: u64, is_x: bool) -> (f64, f64) 
     let found = false
     for si in 0..spec.series.len() {
         let s = spec.series[si]
-        if !is_x && s.axis != target_axis { continue }
+        let s_ax = if s.axis == 2u64 { 2u64 } else { 1u64 }
+        if !is_x && s_ax != target_axis { continue }
         let n = if s.x.len() < s.y.len() { s.x.len() } else { s.y.len() }
         for i in 0..n {
             let v = if is_x { s.x[i] } else { s.y[i] }
@@ -220,7 +221,7 @@ pub fn render_svg(spec: ChartSpec) -> str {
 
 // --- Pure-Blood PNG Rasterizer ---
 
-fn parse_hex_rgb(col: str) -> (u8, u8, u8) {
+pub fn parse_hex_rgb(col: str) -> (u8, u8, u8) {
     if col == "#dc2626" || col == "red" { return (220u8, 38u8, 38u8) }
     if col == "#059669" || col == "green" { return (5u8, 150u8, 105u8) }
     if col == "#d97706" || col == "#f59e0b" || col == "orange" { return (217u8, 119u8, 6u8) }
@@ -394,7 +395,7 @@ fn zlib_stored(raw: [u8]) -> Vec<u8> {
     o.into_vec()
 }
 
-fn encode_rgb_png(img: Vec<u8>, w: u64, h: u64) -> Vec<u8> {
+pub fn encode_rgb_png(img: Vec<u8>, w: u64, h: u64) -> Vec<u8> {
     let ihdr = std.bytes.Bytes.with_capacity(13u64)
     put_be32(mut ihdr, w.to_u32())
     put_be32(mut ihdr, h.to_u32())
