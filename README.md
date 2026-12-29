@@ -1,191 +1,147 @@
-# Blood-Sim
+# Continuum
 
-*Native 2D/3D Multiphysics Simulation & CAD Meshing Kernel Written in Blood*
+*Multiphysics Analysis Toolkit for Mechanical Design*
 
 <p align="center">
-  <img src="docs/figures/00_flagships_summary.png" alt="Blood-Sim five flagship CAD meshing and multiphysics benchmark summary" width="100%">
+  <img src="docs/figures/00_flagships_summary.png" alt="Continuum five flagship CAD meshing and multiphysics benchmark summary" width="100%">
 </p>
-<p align="center"><em><strong>Figure 1.</strong> Five flagship CAD assemblies meshed and solved under Blood-Sim's laptop-safe guardrails: Avionics Liquid Cold Plate, QDD Actuator Module, Humanoid Dexterous Hand, Motorsport Rear Wing, and Rocket Thrust Chamber.</em></p>
+<p align="center"><em><strong>Figure 1.</strong> Five flagship hardware assemblies meshed and solved locally with Continuum: Avionics Liquid Cold Plate, QDD Actuator Module, Humanoid Dexterous Hand, Motorsport Rear Wing, and Rocket Thrust Chamber.</em></p>
 
-## 1. Abstract
+**Contents:** [1. Overview](#1-overview) · [2. How I Use Continuum in Mechanical Design](#2-how-i-use-continuum-in-mechanical-design) · [3. Engineering Capabilities and Systems Architecture](#3-engineering-capabilities-and-systems-architecture) · [4. Hardware Case Studies and Visual Results](#4-hardware-case-studies-and-visual-results) · [5. Verification, Validation, and Guardrails](#5-verification-validation-and-guardrails) · [6. Quick Start and Technical Reference](#6-quick-start-and-technical-reference)
 
-**Blood-Sim** is a unified, agent-first engineering simulation workbench written natively in [Blood](https://blood-lang.org/) (`0.0.22`). It unifies finite element analysis (`crucible`), computational fluid dynamics and GPU lattice Boltzmann (`bloodcfd`), CAD-to-mesh generation (`anvil`), and coupled multiphysics orchestration (`blood-sim`) into four compact native binaries backed by eight shared Blood packages (`contract`, `linalg`, `mesh`, `vv`, `exchange`, `guard`, `gpu`, `sdk`).
+## 1. Overview
 
-Unlike legacy simulation stacks that wrap heavy C++ binaries in fragile Python glue and saturate workstation RAM, Blood-Sim compiles directly to lean native executables (`4.15 MB` total across all four binaries), enforces live host resource guardrails (`laptop_safe` defaults), and fails closed with exit code `8` whenever mandatory physics or mesh-quality checks fail. Engineers can drive it directly from the CLI or point any MCP-capable AI coding agent at a `.step`, `.stl`, or `.msh` file to run the full `inspect -> check -> plan -> approve -> run -> report` verification pipeline.
+**Continuum** is a verification-first multiphysics analysis toolkit for mechanical design. It integrates structural and thermal finite element analysis (FEA), computational fluid dynamics (CFD) and conjugate heat transfer (CHT), rocket propulsion thermodynamics, robotics multibody dynamics, and CAD-to-mesh generation into one self-contained engineering workflow.
 
-| Headline Metric | Value |
+Designed to bring commercial-grade physics verification to local laptop workflows without license bottlenecks or black-box failures, Continuum unifies five core engineering modules: `crucible` (structural and thermal FEA), `bloodcfd` (CFD and GPU lattice Boltzmann), `anvil` (CAD intake and meshing), `kinema` (multibody dynamics and controls), and `thermo` (propulsion and regenerative cooling). Every solve runs under strict host resource limits and fails closed whenever mandatory equilibrium, energy balance, or mesh-quality checks are violated.
+
+| Dimension | Summary |
 |---|---|
-| Combined native binary footprint | `4.15 MB` (`crucible` `2.04 MB`, `bloodcfd` `0.88 MB`, `anvil` `0.80 MB`, `blood-sim` `0.43 MB`) |
-| 3D Linear Static FEA (205,920 DOF) | `8.0035 s` wall time, `661.84 MB` peak RSS, `verdict: verified` (`laptop_safe` 3-thread cap) |
-| Apple M5 Metal GPU LBM (WMLES D3Q19) | `603.59` to `630.62 MLUPS` (`64x64x64`, `100` steps, `79.70` to `83.8 MB` peak RSS) |
-| 3D Spalart-Allmaras RANS CFD (CPU) | `0.3980 s` wall time, `10.09 MB` peak RSS (`24x12x8`, `40` steps, `verdict: verified`) |
-| Laptop-safe default guardrails | `<= 50%` CPU cores, `<= 50%` concurrent RAM, `<= 35%` single-job RAM, `50 ms` GPU batch cap |
-| Automated verification suite | `113/113` Blood unit/property tests, `28/28` integration checks, `8/8` `crucible vv`, `3/3` `bloodcfd vv` |
-| Validation status | Solution-verified against analytical, NAFEMS/NASA benchmarks, and cross-solver parity; hardware test validation is out of scope for the solver repository |
+| Disciplines Covered | Structural & thermal FEA, 3D RANS/CHT/GPU LBM CFD, rocket propulsion & thermo, robotics dynamics & control, CAD meshing |
+| CAD & Data Interop | Direct `.step` and `.stl` intake; MSH 4.1/2.2 and SU2 mesh export; ParaView `.vtu` fields and 2D/3D PNG engineering plots |
+| Hardware Benchmarks | 5 real mechanical CAD assemblies meshed and solved locally under `445 MB` peak RAM |
+| Verification Standard | Fail-closed global equilibrium, energy balance, and element Jacobian gates; NAFEMS, NASA, JPL, and Lame V&V + GCI |
+| Laptop-Safe Guardrails | `<= 50%` CPU cores, `<= 50%` concurrent RAM, `<= 35%` single-job RAM, `50 ms` GPU batch cap by default |
 
-<p align="center"><em><strong>Table 1.</strong> Summary of binary footprint, solver throughput, resource guardrails, and verification status for Blood-Sim (Wave 8).</em></p>
+## 2. How I Use Continuum in Mechanical Design
 
-## 2. System Architecture and Workflow
+- **Design-Stage Sizing & Trade Studies Before CAD Freeze**: Rapidly evaluate cooling channel geometries, actuator gear and housing loads, composite wing layups, and nozzle contours before locking CAD or machining hardware.
+- **Automated CAD-to-Simulation Verification**: Feed native `.step` assemblies directly through conformal meshing, Jacobian quality gates, solver execution, and automated engineering plots/reports with reproducible SHA-256 provenance.
+- **Coupled Multiphysics Analysis**: Verify interacting physics in one environment, including conjugate heat transfer (CHT), thermo-structural stress, fluid-structure interaction (FSI), and robotic dynamics with actuator and controller models.
+- **Fast Local Iteration on a Laptop**: Run 3D FEA, RANS CFD, and GPU Lattice Boltzmann locally under strict CPU and RAM guardrails without cloud queues, workstation crashes, or commercial license delays.
 
-Every simulation flows through a deterministic, contract-governed pipeline (`sim-contract-v2`). Geometry enters through `anvil`, passes mandatory Jacobian and physical-group coverage gates, and routes into `crucible` (structural/thermal FEA), `bloodcfd` (FVM/RANS/CHT/compressible/GPU LBM), or coupled FSI/CHT via `packages/exchange`. Before any compute launches, `packages/guard` probes live host memory and CPU availability and issues a scoped cross-process lease.
+## 3. Engineering Capabilities and Systems Architecture
+
+Every analysis flows through a deterministic, three-stage pipeline from CAD intake to coupled physics solvers and fail-closed verification:
 
 ```mermaid
-flowchart LR
-  CAD["CAD / Geometry (.step, .stl, parametric)"] --> Anvil["anvil (Tet10, Hex8, Prism6 BL, MSH/SU2)"]
-  Anvil --> Gate["Fail-Closed Mesh Quality Gate"]
-  Gate --> Guard["packages/guard (laptop_safe / workstation leases)"]
-  Guard --> Crucible["crucible (2D/3D FEA, Modal, J2, Contact)"]
-  Guard --> BloodCFD["bloodcfd (3D RANS, CHT, HLLC, Metal/Vulkan LBM)"]
-  Crucible <--> Exchange["packages/exchange (fsi-cht-exchange-v2 BVH + Aitken)"]
-  BloodCFD <--> Exchange
-  Crucible --> Verify["Mandatory Physics & Balance Checks (exit 8 on fail)"]
-  BloodCFD --> Verify
-  Verify --> Outputs["ParaView .vtu, PNG Plots, Sign-Off Pack, Reports"]
-  Agent["Engineer or AI Agent (CLI / MCP stdio)"] -->|"inspect -> check -> plan -> approve -> run -> report"| Guard
+flowchart TB
+  subgraph CAD["1. CAD Intake & Conformal Meshing (anvil)"]
+    direction LR
+    Geom["STEP / STL / Revolved Sectors"] --> Mesh["Tet10 / Hex8 / Prism6 BL + Quality Gate"]
+  end
+
+  subgraph PHYSICS["2. Coupled Multiphysics Solvers"]
+    direction TB
+    subgraph SOLVERS[" "]
+      direction LR
+      FEA["Structural & Thermal FEA<br/>(crucible)"]
+      CFD["Fluids, CHT & GPU LBM<br/>(bloodcfd)"]
+      Thermo["Propulsion & Thermo<br/>(thermo)"]
+      Kinema["Robotics & Dynamics<br/>(kinema)"]
+    end
+    Exchange["Multiphysics Exchange (CHT / FSI / Thermo-Elastic)"]
+    FEA <--> Exchange
+    CFD <--> Exchange
+    Thermo <--> Exchange
+    Kinema <--> Exchange
+  end
+
+  subgraph VV["3. Fail-Closed Verification & Engineering Outputs"]
+    direction LR
+    Gate["Equilibrium, Energy Balance & GCI Gate"] --> Out["ParaView .vtu, 2D Plots & Sign-Off Report"]
+  end
+
+  CAD --> PHYSICS
+  PHYSICS --> VV
 ```
 
-<p align="center"><em><strong>Figure 2.</strong> End-to-end Blood-Sim architecture connecting CAD intake, fail-closed meshing, resource-guarded FEA/CFD/LBM solvers, multiphysics coupling, and deterministic reporting.</em></p>
+<p align="center"><em><strong>Figure 2.</strong> End-to-end Continuum systems architecture connecting CAD meshing, coupled multiphysics solvers, and fail-closed verification.</em></p>
 
-| Component | Role | Key Capabilities |
+| Discipline | Module | Mechanical Engineering Capabilities |
 |---|---|---|
-| `crucible` | 2D/3D FEA binary (`2.04 MB`) | Static linear (`T10`, `H8`, `Q4`, `Q8`), steady thermal (conduction, flux, convection, radiation), `thermoelastic_3d`, `modal_3d`, `plasticity_3d` (J2), `thermal_contact_3d`, `assembly_contact_3d` (tied/frictionless/Coulomb), `nonlinear_static_3d` (Total Lagrangian), CLT, buckling, fatigue, MCP |
-| `bloodcfd` | 3D CFD & LBM binary (`0.88 MB`) | 3D FVM SIMPLE, Spalart-Allmaras RANS, multi-region CHT, compressible Euler HLLC, unstructured FVM CLI, SoA Metal/Vulkan GPU D3Q19 WMLES LBM, MCP |
-| `anvil` | Mesher binary (`0.80 MB`) | Pure-Blood `Hex8`/`Tet4`/`Tet10`/`Prism6` boundary-layer stacks, Stage 2 pure-Blood STEP B-Rep mesher (`--pure-blood`), MSH 4.1/2.2 & SU2 export, STL, NURBS, curvature-adaptive STEP bridge, auto physical-group tagging, MCP |
-| `blood-sim` | Orchestrator binary (`0.43 MB`) | Unified multiphysics CLI, `init` one-command CAD scaffolding, `plot` 3D multi-view VTU contour PNG renderer, `doctor` host diagnostics, `fsi-cht-exchange-v2` surface mapper |
-| `packages/linalg` | Linear algebra library | Direct-to-CSR two-pass assembly, sparse LDLt, BiCGSTAB/ILU(0), 3-DOF block AMG, deterministic parallel SpMV, SIMD `f64x4` PCG |
-| `packages/guard` | Device safety library | Live `sysctl` RAM/CPU probe, `laptop_safe` and `workstation` budgets, cross-process lease file, RSS watchdog |
-| `packages/gpu` | GPU compute shims | Coalesced SoA Metal D3Q19 WMLES kernel (`lbm_d3q19_soa_step`), GPU `.vtu` export, Linux Vulkan compute runner, CPU reference |
-| `packages/contract`, `mesh`, `vv`, `exchange`, `sdk` | Core infrastructure | SHA-256 provenance, SI/`mm_t_s` unit audit, MSH/SU2 parsers, BVH, GCI, typed Blood case SDK |
+| Structural & Thermal FEA | `crucible` | 2D/3D static structural (`Tet10`, `Hex8`, `Quad4`, `Quad8`), steady & transient heat transfer (conduction, flux, convection, nonlinear radiation), thermo-elasticity, lumped-mass modal vibration, 3D J2 plasticity, surface-to-surface assembly contact (tied, frictionless, Coulomb stick/slip), Total Lagrangian nonlinear static, composite laminates (CLT), linear buckling, axisymmetric fatigue, 3D regenerative CHT, shell FSI, and thrust-chamber FEA (proof, TVC, modal) |
+| Fluid Dynamics & Heat Transfer | `bloodcfd` | 3D incompressible FVM (SIMPLE), Spalart-Allmaras RANS turbulence, multi-region liquid/solid CHT, GPU Lattice Boltzmann (D3Q19 WMLES), 2D/3D compressible HLLC Euler, wall-resolved RANS boundary layers, and unstructured FVM |
+| Propulsion & Thermodynamics | `thermo`, `bloodcfd` | 1D isentropic rocket nozzle & Rao bell contour design, axisymmetric supersonic nozzle and external exhaust plume/shock-cell solver, Modified Bartz heat flux, and 1D supercritical methane (Setzmann-Wagner EOS) regenerative cooling march |
+| Robotics & Multibody Dynamics | `kinema` | Spatial algebra, forward/inverse kinematics (FK/IK), Featherstone rigid-body dynamics, contact mechanics, actuator dynamics, parallel-wrist and tendon-driven mechanisms, and classical/decoupling controllers |
+| CAD-to-Mesh & Verification | `anvil`, `vv`, `plot` | Direct `.step`/`.stl` intake, pure-Blood B-Rep & conformal revolved sector `Tet10` meshing, `Hex8`/`Tet4`/`Tet10`/`Prism6` boundary-layer stacks, automated body splitting and contact detection, teardrop channel meshing, Grid Convergence Index (GCI), and native 2D engineering plots + 3D multi-view VTU rendering |
 
-<p align="center"><em><strong>Table 2.</strong> Native binaries and shared Blood packages comprising the Blood-Sim workspace.</em></p>
+## 4. Hardware Case Studies and Visual Results
 
-## 3. Why Blood? Performance, Efficiency, and Laptop Safety
+To validate end-to-end engineering workflows beyond toy primitives, Continuum was benchmarked across five mechanical CAD assemblies locally on a 16 GB laptop under `laptop_safe` guardrails (reproducible via `python3 scripts/run_flagships.py`, detailed in [docs/flagship-benchmarks.md](docs/flagship-benchmarks.md)). Every run stayed under `445 MB` peak RSS.
 
-1. **Zero Runtime Bloat (`4.15 MB` Total)**: Compiling pure Blood directly to native machine code eliminates Python interpreter overhead, shared-library sprawl, and multi-hundred-megabyte containers. All four Blood-Sim binaries combined (`4.15 MB`) are smaller than `vortex-cfd` alone (`4.44 MB`) and `3.8x` smaller than `SU2_CFD` (`15.75 MB`).
-2. **High-Efficiency Sparse Linear Algebra (`packages/linalg`)**: Direct-to-CSR two-pass assembly (`build_csr_from_rows` + `csr_add`), SIMD `f64x4` preconditioned conjugate gradient, and 3-DOF nodal-block AMG solve a `205,920`-DOF 3D cantilever in `8.0035 s` at `661.84 MB` peak RSS under the 3-thread `laptop_safe` cap.
-3. **Coalesced SoA GPU Lattice Boltzmann (`packages/gpu`)**: Replacing Array-of-Structures with a coalesced Structure-of-Arrays WMLES D3Q19 Metal kernel (`lbm_d3q19_soa_step`) lifted Apple M5 throughput from `379.66 MLUPS` to `603.59` to `630.62 MLUPS` (roughly `10x` faster than the `61.44 MLUPS` CPU `rayon` baseline) while using under `84 MB` peak RSS and exporting `.vtu` directly. A Linux Vulkan compute runner shares the same C-FFI contract.
-4. **Laptop-Safe by Default (`packages/guard`)**: Running simulations on a development laptop should never freeze the OS or kill your browser. `laptop_safe` reserves `>= max(4 GB, 30%)` OS headroom, caps single-job RAM at `35%`, total concurrent sim RAM at `50%`, CPU threads at `50%` (`3` threads on a 10-core host), and GPU kernels at `50 ms` per batch, with explicit `--profile workstation` opt-in for dedicated runs.
-5. **Fail-Closed Agent Contract (`sim-contract-v2`)**: Unknown JSON keys are rejected at lint time (`case_strict.blood`, `anvil/spec.blood`). Solver-owned equilibrium, energy-balance, and Jacobian gates cannot be loosened by a case file; any mandatory failure exits with code `8` and emits zero verified claims or plots.
+| Flagship Assembly | CAD STEP Source | Mesh Size (Nodes / 3D Tets) | Mesh Time / Peak RSS | Physics Validated |
+|---|---|---|---|---|
+| 01 Avionics Liquid Cold Plate | `coldplate_v1_serpentine_fluid.step` | 6,938 / 23,074 (56,912 / 32,261 `Tet10` direct solve) | `0.72 s` / `89.05 MB` | 3D RANS, 3D CHT, thermal contact, modal, direct `Tet10` static |
+| 02 QDD Actuator Module | `qdd_v2_high_cooling_light_assembly.step` | 69,308 / 195,963 | `31.60 s` / `444.48 MB` | 3D RANS, 3D CHT, modal |
+| 03 Humanoid Dexterous Hand | `palm_frame_revD.step` | 5,560 / 18,481 | `0.95 s` / `88.94 MB` | 3D lug static (`0.30 s`, `32.92 MB`), modal |
+| 04 Motorsport Rear Wing | `v1_swept_baseline_cfd_wall_clean.step` | 4,346 / 12,559 | `1.30 s` / `90.55 MB` | GPU LBM (`630.62 MLUPS`), composite CLT + buckling |
+| 05 Rocket Thrust Chamber | `tca_sector_30deg.step` | 49,226 / 170,772 | `9.33 s` / `328.94 MB` | 3D RANS, compressible HLLC nozzle, CHT, J2 plasticity, fatigue |
 
-## 4. Quick Start: Engineers and AI Coding Agents
+| Avionics Cold Plate (CHT & FEA) | Motorsport Rear Wing (LBM & Composite) |
+|---|---|
+| <img src="docs/figures/01_coldplate_solver_results.png" alt="Avionics liquid cold plate solver results" width="100%"> | <img src="docs/figures/04_rear_wing_solver_results.png" alt="Motorsport rear wing solver results" width="100%"> |
 
-### 4.1 Build and Install
+<p align="center"><em><strong>Figure 3.</strong> Solver verification plots from Flagship #1 Avionics Liquid Cold Plate (left) and Flagship #4 Motorsport Rear Wing (right).</em></p>
 
-Requires Blood `0.0.22` (pinned in `workspace.blood`):
+## 5. Verification, Validation, and Guardrails
+
+Continuum treats numerical verification as a hard requirement rather than a post-processing afterthought:
+
+- **Fail-Closed Physics Gates**: Every solve checks solver-owned invariants, including global force and moment equilibrium, strain energy vs. external work balance, thermal energy balance, and element Jacobian positivity. Case files may tighten tolerances but cannot disable mandatory checks; any violation fails closed (exit code `8`) and suppresses verified claims and plots.
+- **Analytical & Literature V&V**: Solvers are verified against closed-form analytical solutions, NAFEMS/NASA/JPL/Lame benchmarks, and Grid Convergence Index (GCI) mesh-refinement studies. Solution verification is automated in-repo, while physical test-stand correlation lives in each hardware project.
+- **Laptop-Safe Resource Guardrails**: Before launching compute, the host guard probes live RAM and CPU cores, defaulting to `<= 50%` CPU cores, `<= 50%` concurrent RAM, `<= 35%` single-job RAM, and `50 ms` GPU batch caps (`--profile workstation` is available for dedicated runs).
+
+| Verification Gate | Scope & Observed Result |
+|---|---|
+| `blood check` & `blood test` | Workspace type/effect check clean; `113/113` unit and property tests passed |
+| `scripts/verify.py` | `28/28` CLI contract, unknown-key lint, determinism, and fail-closed exit-code `8` checks passed |
+| Built-in solver V&V packs | `8/8` `crucible vv` FEA benchmarks and `3/3` `bloodcfd vv` CFD benchmarks verified |
+| 3D Cantilever Reference (`205,920` DOF) | `8.0035 s` wall time, `661.84 MB` peak RSS, `verdict: verified` under `laptop_safe` 3-thread cap |
+
+## 6. Quick Start and Technical Reference
+
+### Quick Start
+
+Requires Blood `0.0.22` (pinned in [workspace.blood](workspace.blood)):
 
 ```sh
 export PATH="$HOME/.blood/bin:$PATH"
-sh scripts/verify.sh                     # blood check, 103/103 Blood tests, 28 integration checks
-sh scripts/build_gpu_metal.sh            # optional macOS Metal LBM library, metallib, and runner
+sh scripts/verify.sh                     # workspace check, unit tests, and integration checks
+sh scripts/build_gpu_metal.sh            # optional macOS Metal LBM library and runner
 
 blood build --release crucible.main -o ./build/crucible
 blood build --release bloodcfd.main -o ./build/bloodcfd
 blood build --release anvil.main -o ./build/anvil
 blood build --release sdk.main -o ./build/blood-sim
 
-sh packaging/install.sh                  # installs binaries to ~/.local/bin and metallib to ~/.local/share/blood-sim
-```
-
-A Homebrew formula template is also provided at [packaging/blood-sim.rb](packaging/blood-sim.rb).
-
-### 4.2 Point Your AI Coding Agent at Blood-Sim
-
-Register Blood-Sim's MCP servers using [packaging/mcp_servers.json](packaging/mcp_servers.json) (all three tools default to `BLOOD_SIM_GUARD_PROFILE=laptop_safe`) and give your agent [SKILL.md](SKILL.md):
-
-```json
-{
-  "mcpServers": {
-    "crucible-fea": { "command": "crucible", "args": ["mcp"], "env": { "BLOOD_SIM_GUARD_PROFILE": "laptop_safe" } },
-    "bloodcfd":     { "command": "bloodcfd", "args": ["mcp"], "env": { "BLOOD_SIM_GUARD_PROFILE": "laptop_safe" } },
-    "anvil-mesh":   { "command": "anvil",    "args": ["mcp"], "env": { "BLOOD_SIM_GUARD_PROFILE": "laptop_safe" } }
-  }
-}
-```
-
-Example agent prompt:
-
-> "Inspect `bracket.step` with `anvil`, generate a verified `Tet10` mesh with physical groups, set up an Al 7075-T6 `static_linear` case in `crucible`, run `plan` and pause for my approval, then execute `run --approve <plan_hash>` and summarize peak von Mises stress and ParaView `.vtu` path."
-
-Every agent run follows the guarded `sim-contract-v2` lifecycle:
-`doctor` -> `inspect` -> `check` -> `plan` (prints `confirmations_needed`, memory estimate, and `plan_hash`) -> `run --approve <plan_hash>` -> `report`.
-
-### 4.3 Direct CLI Usage
-
-```sh
-./build/blood-sim doctor
-./build/crucible vv --run
-./build/bloodcfd vv --run
-
-# One-command cross-repo setup from any CAD STEP file + multi-view VTU plot
+# Run CAD-to-FEA pipeline and render multi-view VTU contours
 ./build/blood-sim init path/to/part.step --physics static --material al7075 --pure-blood --out sim
 ./build/crucible check sim/case.json
 ./build/crucible plan sim/case.json --out sim/out
 ./build/crucible run sim/case.json --approve <plan_hash> --out sim/out
 ./build/blood-sim plot sim/out/fields.vtu --out sim/out/multiview.png
-
-# Or invoke anvil directly with automatic bounding-box physical groups and body splitting
-./build/anvil run path/to/part.step --tag-groups --split-bodies --out runs/part.msh
-
-# Run 3D Spalart-Allmaras RANS and Metal GPU LBM (macOS)
-./build/bloodcfd run --mode rans_sa_3d --nx 24 --ny 12 --nz 8 --steps 40
-./build/blood_gpu_lbm_metal 64 64 64 100 1.2 2867 50 --obstacle --vtu runs/lbm_64.vtu
 ```
 
-## 5. Simulation Capabilities and Real Engineering Use Cases
+Install scripts and a Homebrew formula template are provided in [packaging/install.sh](packaging/install.sh) and [packaging/blood-sim.rb](packaging/blood-sim.rb).
 
-| Domain | Supported Solvers, Elements, and Physics |
-|---|---|
-| Structural & Thermal FEA (`crucible`) | 3D `Tet10`, `Hex8` and 2D `Quad4`, `Quad8`; linear static; steady thermal (conduction, volumetric generation, flux, convection, nonlinear radiation); `thermoelastic_3d`; lumped-mass `modal_3d`; incremental 3D J2 radial-return `plasticity_3d`; `thermal_contact_3d`; `assembly_contact_3d` (surface-to-surface tied, frictionless, Coulomb stick/slip); `nonlinear_static_3d` (Total Lagrangian finite strain + Newton-Raphson); CLT composite laminates; linear buckling; 2D axisymmetric; fatigue |
-| Fluid Dynamics & Thermal Coupling (`bloodcfd`) | 3D FVM SIMPLE; 3D Spalart-Allmaras RANS; 3D multi-region liquid/solid CHT; 3D compressible Euler HLLC; unstructured FVM (`--mode unstructured_fvm`); coalesced SoA Metal & Vulkan GPU D3Q19 WMLES LBM (`lbm_3d`) |
-| CAD Meshing & Interop (`anvil`) | Pure-Blood `Hex8`/`Tet4`/`Tet10` box and y+ channel meshers; `Prism6` geometric boundary-layer stack (`generate_prism_bl_stack`); Stage 2 pure-Blood STEP B-Rep parser, ear-clipping triangulator, and volume mesher (`--pure-blood`); MSH 4.1, MSH 2.2, and `SU2` export; ASCII STL reader; NURBS evaluator; curvature-adaptive `.step`/`.stp` meshing and bounding-box group tagging |
+<details>
+<summary><strong>Software Architecture, Performance & Native Implementation (Blood, Sparse Linear Algebra, GPU)</strong></summary>
 
-<p align="center"><em><strong>Table 3.</strong> Implemented physics solvers, element families, and mesh formats across Blood-Sim.</em></p>
-
-To validate end-to-end CAD workflows without toy geometries, Blood-Sim was benchmarked across five real engineering CAD assemblies under `laptop_safe` caps (`scripts/run_flagships.py`, detailed in [docs/flagship-benchmarks.md](docs/flagship-benchmarks.md)):
-
-| Flagship Assembly | CAD STEP Source | Mesh Size (Nodes / 3D Tets) | Mesh Time / Peak RSS | Physics Validated |
-|---|---|---|---|---|
-| 01 Avionics Liquid Cold Plate | `coldplate_v1_serpentine_fluid.step` | 6,938 / 23,074 (56,912 / 32,261 `Tet10` direct solve) | `0.72 s` / `89.05 MB` | 3D `rans_3d`, 3D CHT, thermal contact, modal, direct `Tet10` static solve (`verdict: verified`) |
-| 02 QDD Actuator Module | `qdd_v2_high_cooling_light_assembly.step` | 69,308 / 195,963 | `31.60 s` / `444.48 MB` | 3D `rans_3d`, 3D CHT, modal |
-| 03 Humanoid Dexterous Hand | `palm_frame_revD.step` | 5,560 / 18,481 | `0.95 s` / `88.94 MB` | `crucible` lug 3D static (`0.30 s`, `32.92 MB`), modal |
-| 04 Motorsport Rear Wing | `v1_swept_baseline_cfd_wall_clean.step` | 4,346 / 12,559 | `1.30 s` / `90.55 MB` | `lbm_3d` (Metal GPU `630.62 MLUPS` with `--obstacle`), CLT composite + buckling |
-| 05 Rocket Thrust Chamber | `tca_sector_30deg.step` | 49,226 / 170,772 | `9.33 s` / `328.94 MB` | `rans_3d`, compressible HLLC nozzle, CHT, J2 plasticity, fatigue |
-
-<p align="center"><em><strong>Table 4.</strong> Five flagship CAD assemblies meshed and simulated under Blood-Sim's laptop_safe guardrails (all runs stayed under 445 MB RSS).</em></p>
-
-| Avionics Cold Plate (CHT & FEA) | Motorsport Rear Wing (LBM & Composite) |
-|---|---|
-| <img src="docs/figures/01_coldplate_solver_results.png" alt="Avionics liquid cold plate solver results" width="100%"> | <img src="docs/figures/04_rear_wing_solver_results.png" alt="Motorsport rear wing solver results" width="100%"> |
-
-<p align="center"><em><strong>Figure 3.</strong> Representative solver verification plots from Flagship #1 Avionics Liquid Cold Plate (left) and Flagship #4 Motorsport Rear Wing (right).</em></p>
-
-## 6. Head-to-Head Benchmarks and Verification
-
-All parity timings below were measured on Apple M5 macOS under `laptop_safe` caps using `/usr/bin/time -l` via [scripts/benchmark_market_parity.py](scripts/benchmark_market_parity.py) (full report in [docs/wave6-market-parity.md](docs/wave6-market-parity.md)).
-
-<p align="center">
-  <img src="docs/figures/wave6_market_parity.png" alt="Wave 6 head-to-head parity benchmarks comparing binary size, peak RSS, and wall time" width="100%">
-</p>
-<p align="center"><em><strong>Figure 4.</strong> Wave 6 head-to-head parity comparison of binary footprint, peak resident memory, and wall time across Blood-Sim, reference solvers (`crucible-fea`, `vortex-cfd`), and `SU2_CFD` on Apple M5.</em></p>
-
-| Benchmark | Tool | Configuration | Binary (MB) | Wall Time (s) | Peak RSS (MB) | Observed Result |
-|---|---|---|---:|---:|---:|---|
-| 3D Linear Static FEA | `blood-sim` (`crucible`) | `benchmarks/beam_static.json`, 205,920 DOF | 2.04 | 8.0035 | 661.84 | `verdict: verified` |
-| 3D Cantilever Static FEA | `crucible-fea` | `bench cantilever_3d --nx 24` | 2.08 | 0.1044 | 26.23 | `status: ok` |
-| 3D Metal GPU LBM (WMLES) | `blood-sim` (`blood_gpu_lbm_metal`) | `64x64x64` (`262,144` cells), 100 steps, `--obstacle` | 0.88 (`bloodcfd`) | 0.0811 | 79.70 | `603.59 MLUPS` (`43.431 ms` kernel) |
-| 3D SA RANS CFD (CPU) | `blood-sim` (`bloodcfd`) | `24x12x8` (`2,304` cells), 40 steps | 0.88 | 0.3980 | 10.09 | `verdict: verified` (`12.210`) |
-| 2D CPU LBM Bench | `vortex-cfd` (`vortex`) | `64x64x1` (`4,096` cells), 300 steps (`rayon`) | 4.44 | 0.0286 | 7.20 | `61.44 MLUPS` (`20 ms`) |
-| 3D Euler CFD | `SU2_CFD` (`v8.4.0`) | `10x5x5` `anvil` `.su2` box mesh, JST, 20 iters | 15.75 | 0.0661 | 10.93 | `Exit Success (SU2_CFD)` |
-
-<p align="center"><em><strong>Table 5.</strong> Observed head-to-head parity metrics recorded by `/usr/bin/time -l` (see `docs/wave6-market-parity.md` and `docs/verification.md`).</em></p>
-
-Verification gates run on every commit via `sh scripts/verify.sh`:
-- `blood check` workspace type and effect check: **ok**
-- `blood test` Blood-native unit and property suite: **113/113 passed**
-- `scripts/verify.py` CLI contract, schema lint, and fail-closed exit-code `8` suite: **28/28 passed**
-- Built-in solver V&V packs (`crucible vv --run`, `bloodcfd vv --run`): **8/8** FEA and **3/3** CFD verified
-
-## 7. Repository Layout, Documentation, and License
+1. **Zero Runtime Bloat (`4.15 MB` Total)**: Compiling pure [Blood](https://blood-lang.org/) (`0.0.22`) directly to native machine code eliminates Python runtime overhead and shared-library sprawl across all four binaries (`crucible` `2.04 MB`, `bloodcfd` `0.88 MB`, `anvil` `0.80 MB`, `blood-sim` `0.43 MB`).
+2. **Sparse Linear Algebra (`packages/linalg`)**: Direct-to-CSR two-pass assembly (`build_csr_from_rows` + `csr_add`), sparse LDLt, BiCGSTAB/ILU(0), SIMD `f64x4` preconditioned conjugate gradient, and 3-DOF nodal-block AMG solve a `205,920`-DOF 3D cantilever in `8.0035 s` at `661.84 MB` peak RSS under the 3-thread `laptop_safe` cap.
+3. **Coalesced SoA GPU Lattice Boltzmann (`packages/gpu`)**: A coalesced Structure-of-Arrays WMLES D3Q19 Metal kernel (`lbm_d3q19_soa_step`) achieves `603.59` to `630.62 MLUPS` (`64x64x64`, `100` steps) on Apple M5 under `84 MB` peak RSS and exports `.vtu` directly. A Linux Vulkan compute runner shares the same C-FFI contract.
+4. **Strict JSON Contract (`sim-contract-v2`)**: Unknown JSON keys are rejected at lint time (`case_strict.blood`, `anvil/spec.blood`) to prevent silent configuration typos.
 
 ```text
 workspace.blood        workspace members and Blood 0.0.22 toolchain pin
@@ -198,6 +154,9 @@ packages/mesh          MSH 4.1/2.2 & SU2 readers, Tet4/Tet10/Hex8/Prism6/Pyramid
 packages/guard         host prober, laptop_safe/workstation budgets, leases, RSS watchdog
 packages/gpu           D3Q19 CPU reference, coalesced SoA Metal & Vulkan shims
 packages/exchange      fsi-cht-exchange-v2 BVH k-NN surface mapper & Aitken coupler
+packages/thermo        Setzmann-Wagner CH4 EOS, 1D isentropic & Rao bell nozzle
+packages/kinema        spatial algebra, FK/IK, Featherstone dynamics, actuators & controls
+packages/plot          native 2D SVG/PNG charts, colormaps, and multi-view figure engine
 packages/sdk           unified multiphysics pipeline & blood-sim orchestrator CLI
 packages/vv            Grid Convergence Index (GCI) utilities
 examples/              meshes, JSON cases, and typed Blood case package
@@ -208,20 +167,43 @@ packaging/             install.sh, mcp_servers.json, blood-sim.rb Homebrew formu
 docs/                  architecture roadmap, contract, verification, flagship & parity reports
 ```
 
-### Documentation Index
+</details>
 
+<details>
+<summary><strong>AI-Agent Automation (MCP Servers & Guarded Pipeline)</strong></summary>
+
+Register the MCP servers using [packaging/mcp_servers.json](packaging/mcp_servers.json) (all three tools default to `BLOOD_SIM_GUARD_PROFILE=laptop_safe`) and provide [SKILL.md](SKILL.md) to your coding agent:
+
+```json
+{
+  "mcpServers": {
+    "crucible-fea": { "command": "crucible", "args": ["mcp"], "env": { "BLOOD_SIM_GUARD_PROFILE": "laptop_safe" } },
+    "bloodcfd":     { "command": "bloodcfd", "args": ["mcp"], "env": { "BLOOD_SIM_GUARD_PROFILE": "laptop_safe" } },
+    "anvil-mesh":   { "command": "anvil",    "args": ["mcp"], "env": { "BLOOD_SIM_GUARD_PROFILE": "laptop_safe" } }
+  }
+}
+```
+
+Every automated run follows the guarded `sim-contract-v2` lifecycle:
+`doctor` -> `inspect` -> `check` -> `plan` (prints `confirmations_needed`, memory estimate, and `plan_hash`) -> `run --approve <plan_hash>` -> `report`.
+
+</details>
+
+<details>
+<summary><strong>Documentation Index, Parity Benchmarks & License</strong></summary>
+
+- [docs/flagship-benchmarks.md](docs/flagship-benchmarks.md): all 5 flagship CAD benchmarks, ParaView `.vtu` meshes, and engineering plots.
+- [docs/flagship-coldplate-benchmark.md](docs/flagship-coldplate-benchmark.md): Flagship #1 avionics liquid cold-plate CAD benchmark and parity report.
+- [docs/wave6-market-parity.md](docs/wave6-market-parity.md): Wave 6 head-to-head parity benchmarks and [parity figure](docs/figures/wave6_market_parity.png).
+- [docs/wave5-parity-and-gpu-report.md](docs/wave5-parity-and-gpu-report.md): Wave 5 Metal GPU MLUPS, curvature-adaptive STEP meshing, and expanded V&V report.
+- [docs/verification.md](docs/verification.md): measured evidence and 205k DOF benchmark history.
 - [docs/master-architecture-roadmap.md](docs/master-architecture-roadmap.md): master architecture and phased roadmap.
 - [docs/contract-v2.md](docs/contract-v2.md): signed-off Crucible v2 contract.
-- [docs/verification.md](docs/verification.md): measured evidence and 205k DOF benchmark history.
-- [docs/flagship-coldplate-benchmark.md](docs/flagship-coldplate-benchmark.md): Flagship #1 avionics liquid cold-plate CAD benchmark and parity report.
-- [docs/flagship-benchmarks.md](docs/flagship-benchmarks.md): all 5 flagship CAD benchmarks, ParaView `.vtu` meshes, and engineering plots.
-- [docs/wave5-parity-and-gpu-report.md](docs/wave5-parity-and-gpu-report.md): Wave 5 Metal GPU MLUPS, curvature-adaptive STEP meshing, and expanded V&V report.
-- [docs/wave6-market-parity.md](docs/wave6-market-parity.md): Wave 6 head-to-head market parity benchmarks (`crucible-fea`, `vortex-cfd`, `SU2_CFD`).
 - [docs/implementation-status.md](docs/implementation-status.md): current implemented scope and open items.
 - [docs/agent-usage.md](docs/agent-usage.md): agent workflow and case format.
 - [docs/limitations.md](docs/limitations.md): known limitations register.
 - [SKILL.md](SKILL.md): concise skill for coding agents.
 
-### License
+**License:** MIT.
 
-MIT.
+</details>
