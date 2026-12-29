@@ -1,13 +1,17 @@
-# Continuum
-
-*Multiphysics Analysis Toolkit for Mechanical Design*
+# Continuum: Multiphysics Analysis Toolkit for Mechanical Design
 
 <p align="center">
   <img src="docs/figures/00_flagships_summary.png" alt="Continuum five flagship CAD meshing and multiphysics benchmark summary" width="100%">
 </p>
 <p align="center"><em><strong>Figure 1.</strong> Five flagship hardware assemblies meshed and solved locally with Continuum: Avionics Liquid Cold Plate, QDD Actuator Module, Humanoid Dexterous Hand, Motorsport Rear Wing, and Rocket Thrust Chamber.</em></p>
 
-**Contents:** [1. Overview](#1-overview) · [2. How I Use Continuum in Mechanical Design](#2-how-i-use-continuum-in-mechanical-design) · [3. Engineering Capabilities and Systems Architecture](#3-engineering-capabilities-and-systems-architecture) · [4. Hardware Case Studies and Visual Results](#4-hardware-case-studies-and-visual-results) · [5. Verification, Validation, and Guardrails](#5-verification-validation-and-guardrails) · [6. Quick Start and Technical Reference](#6-quick-start-and-technical-reference)
+**Contents:** 
+[1. Overview](#1-overview)
+[2. How I Use Continuum in Mechanical Design](#2-how-i-use-continuum-in-mechanical-design)
+[3. Engineering Capabilities and Systems Architecture](#3-engineering-capabilities-and-systems-architecture)
+[4. Hardware Case Studies and Visual Results](#4-hardware-case-studies-and-visual-results)
+[5. Verification, Validation, and Guardrails](#5-verification-validation-and-guardrails)
+[6. Quick Start and Technical Reference](#6-quick-start-and-technical-reference)
 
 ## 1. Overview
 
