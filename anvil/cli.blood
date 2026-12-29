@@ -370,8 +370,8 @@ fn handle_sector_mesh(ps: Parsed) -> Result<str, CliError> needs { std.sys.Fs } 
     let spec_raw = fs_read_text(ps.pos[0].clone())?
     let spec = try { std.json.decode<anvil.revolved_mesher.SectorMeshSpec>(spec_raw)? } catch { _ => return .Err(bad_err("schema_error".clone(), "invalid SectorMeshSpec JSON".clone(), .Some("spec".clone()), .None, 2)) }
     let (m, rep) = anvil.revolved_mesher.generate_sector_mesh(spec)
-    if rep.verdict != "pass" {
-        return .Err(bad_err("verification_failed".clone(), "sector-mesh quality gate failed (min_det_j=${rep.min_det_j})".clone(), .Some("quality_gates".clone()), .None, 8))
+    if rep.verdict != "pass" || rep.min_det_j <= 0.0_f64 || rep.min_scaled_jacobian < 0.05_f64 {
+        return .Err(bad_err("bad_mesh".clone(), "sector-mesh quality gate failed (min_det_j=${rep.min_det_j}, min_scaled_jacobian=${rep.min_scaled_jacobian} < 0.05, worst_is=${rep.metrics.lookup("worst_is".clone()) ?? -1.0}, worst_ir=${rep.metrics.lookup("worst_ir".clone()) ?? -1.0})".clone(), .Some("quality_gates".clone()), .None, 2))
     }
     if get_opt(ps, "out") is .Some(op) {
         fs_write_text(op, anvil.mesher.write_msh41(m.clone()))?

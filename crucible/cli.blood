@@ -71,7 +71,7 @@ fn err_envelope(move e: CliError) -> str {
 pub struct Parsed { pub verb: str, pub pos: Vec<str>, pub opts: Map<str, str>, pub flags: Map<str, bool> }
 
 fn is_value_flag(name: str) -> bool {
-    name == "approve" || name == "out" || name == "section" || name == "threads" || name == "memory-mb" || name == "timeout-s" || name == "mesh" || name == "crucible-path" || name == "run-dir" || name == "profile" || name == "lease-file" || name == "vtu" || name == "temp-json"
+    name == "approve" || name == "out" || name == "section" || name == "threads" || name == "memory-mb" || name == "timeout-s" || name == "mesh" || name == "crucible-path" || name == "run-dir" || name == "profile" || name == "lease-file" || name == "vtu" || name == "temp-json" || name == "throughwall-csv"
 }
 
 fn guard_host() -> guard.HostCapabilities needs { std.sys.Process } {
@@ -208,7 +208,8 @@ fn handle_tca_fea(ps: Parsed) -> Result<str, CliError> needs { std.sys.Fs, std.t
     }
     let raw = fs_read_text(ps.pos[0].clone())?
     let sp = try { std.json.decode<crucible.tca_fea.TcaFeaSpec>(raw)? } catch { _ => return .Err(bad_err("schema_error".clone(), "invalid TcaFeaSpec JSON".clone(), .Some("spec".clone()), .None, 2)) }
-    let res = match crucible.tca_fea.run_tca_fea(sp, get_opt(ps, "vtu")) {
+    let tw_opt = get_opt(ps, "throughwall-csv")
+    let res = match crucible.tca_fea.run_tca_fea_opts(sp, get_opt(ps, "vtu"), tw_opt) {
         .Ok(r) => r,
         .Err(e) => return .Err(bad_err("tca_fea_error".clone(), e, .Some("tca_fea".clone()), .None, 2)),
     }
@@ -432,8 +433,20 @@ fn domain_count(c: crucible.case.Case, m: mesh.Mesh) -> u64 {
 }
 
 fn handle_check(ps: Parsed) -> Result<str, CliError> needs { std.sys.Fs } {
-    if ps.pos.len() < 1 { return .Err(bad_err("usage_error".clone(), "check requires a case path or run directory".clone(), .Some("usage".clone()), .Some("crucible check case.json | runs/<run>".clone()), 2)) }
+    if ps.pos.len() < 1 { return .Err(bad_err("usage_error".clone(), "check requires a case path or run directory".clone(), .Some("usage".clone()), .Some("crucible check case.json | mesh.msh | runs/<run>".clone()), 2)) }
     let target = ps.pos[0].clone()
+    if target.ends_with(".msh") || target.ends_with(".MSH") {
+        let mtext = fs_read_text(target.clone())?
+        let m = mesh.parse_msh(mtext)
+        if m.error is .Some(msg) {
+            return .Err(bad_err("bad_mesh".clone(), "mesh parse failed: ${msg}".clone(), .Some(target), .None, 2))
+        }
+        let q = mesh.mesh_quality_summary(m.clone(), 3u8)
+        if q.inverted_count > 0 || q.degenerate_count > 0 || q.min_scaled_jacobian < 0.05_f64 {
+            return .Err(bad_err("bad_mesh".clone(), "mesh quality failed (inverted=${q.inverted_count}, degenerate=${q.degenerate_count}, min_scaled_jacobian=${q.min_scaled_jacobian} < 0.05)".clone(), .Some(target), .Some("regenerate mesh with min_scaled_jacobian >= 0.05 and detJ > 0".clone()), 2))
+        }
+        return .Ok("{\"schema\":\"crucible.check-mesh.v2\",\"valid\":true,\"nodes\":${m.nodes.len()},\"elements\":${m.elements.len()},\"min_scaled_jacobian\":${q.min_scaled_jacobian}}".clone())
+    }
     let rj = join_path(target, "result.json")
     if fs_exists(rj) {
         let raw = fs_read_text(rj)?

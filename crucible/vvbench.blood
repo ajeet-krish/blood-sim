@@ -655,6 +655,8 @@ fn bench_list() -> Vec<PackInfo> {
     b1.push("vv_static_t10_patch_solid".clone())
     b1.push("vv_static_h8_cantilever_bending".clone())
     b1.push("vv_static_gci_convergence".clone())
+    b1.push("vv_static_bimetallic_lame".clone())
+    b1.push("vv_static_superposition".clone())
     p.push(PackInfo { id: "vv-static-v2".clone(), benchmarks: b1 })
     let bt = list1("vv_thermal_q4_linear_gradient".clone())
     bt.push("vv_thermal_h8_3d_conduction".clone())
@@ -729,6 +731,9 @@ pub fn handle_vv(ps: crucible.cli.Parsed) -> Result<str, crucible.cli.CliError> 
     let gci_vals: [f64; 3] = [5.12e-5_f64, 5.29e-5_f64, 5.35e-5_f64]
     let gci_r = vv.gci_uniform(gci_vals, 1.0_f64, 0.5_f64, 0.25_f64, 0.05_f64)
     results.push(BenchResult { id: "vv_static_gci_convergence".clone(), pack: "vv-static-v2".clone(), analysis: "gci".clone(), passed: gci_r.pass, value: gci_r.gci_fine, expected: 0.05_f64, tolerance: 0.05_f64, unit: "ratio".clone(), metric: "gci_fine".clone(), note: "ASME V&V 20 3-mesh GCI cantilever tip convergence".clone() })
+    let lame_r = crucible.tca_fea.run_bimetallic_lame_vv()
+    results.push(BenchResult { id: "vv_static_bimetallic_lame".clone(), pack: "vv-static-v2".clone(), analysis: "static_linear".clone(), passed: lame_r.passed, value: lame_r.ratio_actual, expected: lame_r.ratio_expected, tolerance: 0.02_f64 * lame_r.ratio_expected, unit: "ratio".clone(), metric: "hoop_stress_ratio".clone(), note: "cu=${lame_r.st_cu_mpa} inc=${lame_r.st_inc_mpa} eq=${lame_r.eq_rel_err}".clone() })
+    results.push(BenchResult { id: "vv_static_superposition".clone(), pack: "vv-static-v2".clone(), analysis: "static_linear".clone(), passed: lame_r.superpos_rel_err < 1.0e-4_f64, value: lame_r.superpos_rel_err, expected: 0.0_f64, tolerance: 1.0e-4_f64, unit: "rel_err".clone(), metric: "superposition_rel_err".clone(), note: "Linear elastic superposition sigma(45/120)==sigma(45/0)+sigma(0/120)".clone() })
     let passed: u64 = 0
     let failed: u64 = 0
     let fail_ids = Vec.new<str>()

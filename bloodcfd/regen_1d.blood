@@ -16,6 +16,12 @@ pub struct Regen1DSpec {
     pub t_hw_m: f64
     pub geom_csv_path: str
     pub wall_bc_csv_path: str
+    pub open_cycle_dump: Option<bool>
+    pub f_film: Option<f64>
+    pub w_scale: Option<f64>
+    pub h_scale: Option<f64>
+    pub l_scale: Option<f64>
+    pub s_chan_min_mm: Option<f64>
 }
 
 @derive(std.Json)
@@ -23,6 +29,12 @@ pub struct Regen1DResult {
     pub schema: str
     pub name: str
     pub verdict: str
+    pub mdot_total_kg_s: f64
+    pub open_cycle_dump: bool
+    pub f_film: f64
+    pub isp_eff_s: f64
+    pub wall_bc_csv_path: str
+    pub wall_bc_sha256: str
     pub t_out_k: f64
     pub p_out_bar: f64
     pub dp_friction_bar: f64
@@ -225,12 +237,18 @@ pub fn run_regen_1d(spec: Regen1DSpec, csv_out: Option<str>, plot_png: Option<st
 
     let (_, geom) = thermo.nozzle.evaluate_design_point(thermo.nozzle.rev_a1_spec())
     let pi = 3.14159265358979323846_f64
-    let mdot_ch = spec.mdot_total_kg_s / spec.n_channels.to_f64()
+    let f_film = spec.f_film ?? 0.0_f64
+    let w_sc = spec.w_scale ?? 1.0_f64
+    let h_sc = spec.h_scale ?? 1.0_f64
+    let l_sc = spec.l_scale ?? 1.0_f64
+    let s_min_ch = spec.s_chan_min_mm ?? 10.0_f64
+    let mdot_regen = spec.mdot_total_kg_s * (1.0_f64 - f_film)
+    let mdot_ch = mdot_regen / spec.n_channels.to_f64()
 
-    // Counter-flow march from s=470 mm to s=10 mm (461 stations at ds=1 mm)
-    let n_st: u64 = 461
+    // Counter-flow march from s=470 mm to s=s_min_ch (ds=1 mm)
+    let n_st: u64 = ((470.0_f64 - s_min_ch).round().to_u64()) + 1u64
     let ds_mm = 1.0_f64
-    let ds_m = 0.001_f64
+    let ds_m = 0.001_f64 * l_sc
     let s_arr = Vec.with_capacity<f64>(n_st)
     let tb_arr = Vec.with_capacity<f64>(n_st)
     let p_arr = Vec.with_capacity<f64>(n_st)
@@ -270,12 +288,16 @@ pub fn run_regen_1d(spec: Regen1DSpec, csv_out: Option<str>, plot_png: Option<st
         let tb = st_b.t_k
         if s_pc_mm == 0.0_f64 && tb >= t_pc { s_pc_mm = s_mm }
 
-        let a_mm2 = interp_vec(gt.s.view_of(), gt.a_fl.view_of(), s_mm)
-        let dh_mm = interp_vec(gt.s.view_of(), gt.d_h.view_of(), s_mm)
-        let pwet_mm = interp_vec(gt.s.view_of(), gt.p_wet.view_of(), s_mm)
-        let w_fl_mm = interp_vec(gt.s.view_of(), gt.w_spr.view_of(), s_mm)
-        let w_rib_mm = interp_vec(gt.s.view_of(), gt.w_rib.view_of(), s_mm)
-        let h_tot_mm = interp_vec(gt.s.view_of(), gt.h_tot.view_of(), s_mm)
+        let a_mm2_base = interp_vec(gt.s.view_of(), gt.a_fl.view_of(), s_mm)
+        let pwet_mm_base = interp_vec(gt.s.view_of(), gt.p_wet.view_of(), s_mm)
+        let w_fl_mm = interp_vec(gt.s.view_of(), gt.w_spr.view_of(), s_mm) * w_sc
+        let h_tot_mm = interp_vec(gt.s.view_of(), gt.h_tot.view_of(), s_mm) * h_sc
+        let a_mm2 = a_mm2_base * w_sc * h_sc
+        let pwet_mm = 2.0_f64 * (w_fl_mm + h_tot_mm)
+        let dh_mm = if pwet_mm > 1.0e-6_f64 { 4.0_f64 * a_mm2 / pwet_mm } else { interp_vec(gt.s.view_of(), gt.d_h.view_of(), s_mm) }
+        let r_i_mm = thermo.nozzle.wall_radius_mm(geom, s_mm)
+        let pitch_mm = 2.0_f64 * pi * (r_i_mm + spec.t_hw_m * 1000.0_f64) / spec.n_channels.to_f64()
+        let w_rib_mm = (pitch_mm - w_fl_mm).max(0.5_f64)
 
         let a_m2 = a_mm2 * 1.0e-6_f64
         let d_h = dh_mm * 1.0e-3_f64
@@ -283,17 +305,24 @@ pub fn run_regen_1d(spec: Regen1DSpec, csv_out: Option<str>, plot_png: Option<st
         let vel = g_flux / st_b.rho_kg_m3
         let f_curv = curvature_factor(s_mm, dh_mm, geom)
 
-        let r_i_mm = thermo.nozzle.wall_radius_mm(geom, s_mm)
         let dr_m = thermo.nozzle.wall_radius_mm(geom, s_mm + 0.5_f64) - thermo.nozzle.wall_radius_mm(geom, s_mm - 0.5_f64)
         let slope = dr_m / 1.0_f64
         let p_g = (2.0_f64 * pi * r_i_mm / spec.n_channels.to_f64()) * std.f64.sqrt(1.0_f64 + slope * slope) * 1.0e-3_f64
 
-        let t_aw = interp_vec(bt.s.view_of(), bt.t_aw.view_of(), s_mm)
+        let t_aw_raw = interp_vec(bt.s.view_of(), bt.t_aw.view_of(), s_mm)
+        let t_aw = if f_film > 0.001_f64 {
+            let s_eff = s_mm * l_sc
+            let accel_fac = if s_mm > 313.0_f64 { 1.5_f64 } else { 1.0_f64 }
+            let eta_f = 1.0_f64 / (1.0_f64 + 0.45_f64 * accel_fac * std.f64.pow((s_eff / 100.0_f64) * (0.06_f64 / f_film), 0.85_f64))
+            let eta_c = if eta_f > 0.95_f64 { 0.95_f64 } else { eta_f }
+            t_aw_raw - eta_c * (t_aw_raw - 420.0_f64)
+        } else { t_aw_raw }
         let h_g = if spec.gas_case == "bartz" {
             interp_vec(bt.s.view_of(), bt.hg_bartz.view_of(), s_mm)
         } else {
             interp_vec(bt.s.view_of(), bt.hg_rans.view_of(), s_mm)
         }
+        let _ = pwet_mm_base
 
         // Self-consistent wall temperature solve
         let t_wc = tb + 80.0_f64
@@ -454,7 +483,14 @@ pub fn run_regen_1d(spec: Regen1DSpec, csv_out: Option<str>, plot_png: Option<st
         let _ = plot_svg
     }
 
+    let is_open_dump = spec.open_cycle_dump ?? false
+    let isp_eff = 269.896208_f64 * (1.0_f64 - 0.65_f64 * f_film)
+    let bc_sha = contract.sha256_text(b_raw.clone())
     let metrics = Map.new<str, f64>()
+    metrics.insert("${spec.name}_mdot_cool_kg_s".clone(), spec.mdot_total_kg_s)
+    metrics.insert("${spec.name}_open_cycle_dump".clone(), if is_open_dump { 1.0_f64 } else { 0.0_f64 })
+    metrics.insert("${spec.name}_f_film".clone(), f_film)
+    metrics.insert("${spec.name}_isp_eff_s".clone(), isp_eff)
     metrics.insert("${spec.name}_t_out_k".clone(), st_end.t_k)
     metrics.insert("${spec.name}_p_out_bar".clone(), p_out_man * 1.0e-5_f64)
     metrics.insert("${spec.name}_dp_total_bar".clone(), dp_tot_bar)
@@ -468,6 +504,12 @@ pub fn run_regen_1d(spec: Regen1DSpec, csv_out: Option<str>, plot_png: Option<st
         schema: "bloodcfd.regen-1d.v1".clone(),
         name: spec.name.clone(),
         verdict: if e_err < 1.0e-6_f64 && p_out_man * 1.0e-5_f64 > 45.99_f64 { "pass".clone() } else { "fail".clone() },
+        mdot_total_kg_s: spec.mdot_total_kg_s,
+        open_cycle_dump: is_open_dump,
+        f_film,
+        isp_eff_s: isp_eff,
+        wall_bc_csv_path: spec.wall_bc_csv_path.clone(),
+        wall_bc_sha256: bc_sha,
         t_out_k: st_end.t_k,
         p_out_bar: p_out_man * 1.0e-5_f64,
         dp_friction_bar: dp_fric_bar,
@@ -488,4 +530,17 @@ pub fn run_regen_1d(spec: Regen1DSpec, csv_out: Option<str>, plot_png: Option<st
         line_24mm_dp_bar: dp24,
         metrics,
     })
+}
+
+test "test_colebrook_roughness_audit" {
+    let dh = 0.002595_f64
+    let re = 6.18e5_f64
+    let f0 = colebrook_f(re, 0.0_f64)
+    let f5 = colebrook_f(re, 5.0e-6_f64 / dh)
+    let f25 = colebrook_f(re, 25.0e-6_f64 / dh)
+    let f60 = colebrook_f(re, 60.0e-6_f64 / dh)
+    assert (f0 - 0.01267_f64).abs() < 0.0002_f64
+    assert (f5 - 0.02350_f64).abs() < 0.0002_f64
+    assert (f25 - 0.03753_f64).abs() < 0.0002_f64
+    assert (f60 - 0.05151_f64).abs() < 0.0002_f64
 }

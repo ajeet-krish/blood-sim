@@ -16,6 +16,7 @@ pub struct RegenCht3DSpec {
     pub outer_iters: u64
     pub h_ambient_w_m2k: f64
     pub t_ambient_k: f64
+    pub f_film: Option<f64>
 }
 
 @derive(std.Json)
@@ -23,6 +24,8 @@ pub struct RegenCht3DResult {
     pub schema: str
     pub name: str
     pub verdict: str
+    pub wall_bc_csv_path: str
+    pub wall_bc_sha256: str
     pub nodes: u64
     pub elements_3d: u64
     pub pcg_iters: u64
@@ -99,6 +102,16 @@ fn parse_profiles(march_raw: str, bc_raw: str, gas_case: str) -> Result<AxialPro
         hg.push(hgv)
     }
     if s_mm.len() < 2u64 || s_bc.len() < 2u64 { return .Err("empty march or BC CSV".clone()) }
+    // Reverse march profile if stored in counter-flow order (470 -> 10 mm) so interp_v sees ascending s_mm
+    if s_mm[0] > s_mm[s_mm.len() - 1u64] {
+        let nm = s_mm.len()
+        for i in 0..(nm / 2u64) {
+            let j = nm - 1u64 - i
+            let ts = s_mm[i]; s_mm[i] = s_mm[j]; s_mm[j] = ts
+            let tt = tb[i]; tb[i] = tb[j]; tb[j] = tt
+            let th = hc[i]; hc[i] = hc[j]; hc[j] = th
+        }
+    }
     .Ok(AxialProfile { s_mm, t_bulk: tb, h_c: hc, s_bc, t_aw: taw, h_g: hg })
 }
 
@@ -110,6 +123,14 @@ fn k_grcop(t_k: f64) -> f64 {
 fn k_inconel(t_k: f64) -> f64 {
     let tc = if t_k < 300.0_f64 { 300.0_f64 } else if t_k > 800.0_f64 { 800.0_f64 } else { t_k }
     9.8_f64 + (7.7_f64 / 500.0_f64) * (tc - 300.0_f64)
+}
+
+fn film_taw(taw_raw: f64, s_mm: f64, f_film: f64) -> f64 {
+    if f_film <= 0.001_f64 { return taw_raw }
+    let accel_fac = if s_mm > 313.0_f64 { 1.5_f64 } else { 1.0_f64 }
+    let eta_f = 1.0_f64 / (1.0_f64 + 0.45_f64 * accel_fac * std.f64.pow((s_mm / 100.0_f64) * (0.06_f64 / f_film), 0.85_f64))
+    let eta_c = if eta_f > 0.95_f64 { 0.95_f64 } else { eta_f }
+    taw_raw - eta_c * (taw_raw - 420.0_f64)
 }
 
 fn find_set_idx(m: mesh.Mesh, name: str) -> Option<u64> {
@@ -213,10 +234,24 @@ pub fn solve_regen_cht_3d_mem(spec: RegenCht3DSpec, m: mesh.Mesh, prof: AxialPro
             }
         }
     }
+    let surf_opts: [Option<u64>; 3] = [s_gas_opt, s_cool_opt, s_amb_opt]
+    for si in 0..3u64 {
+        if surf_opts[si] is .Some(sidx) {
+            for ei in 0..m.sets[sidx].elems.len() {
+                let el = m.elements[m.sets[sidx].elems[ei]]
+                let nn = el.nn.to_u64()
+                for a in 0..nn {
+                    for b in 0..nn { adj[el.nodes[a]].push(el.nodes[b]) }
+                }
+            }
+        }
+    }
     let amat_base = linalg.build_csr_from_rows(nnode, nnode, mut adj)
 
     let out_iters = if spec.outer_iters < 1u64 { 1u64 } else { spec.outer_iters }
     let pcg_iters: u64 = 0
+    let last_bad: u64 = 0
+    let last_guard: u64 = 0
 
     for _ in 0..out_iters {
         let amat = amat_base.clone()
@@ -266,7 +301,8 @@ pub fn solve_regen_cht_3d_mem(spec: RegenCht3DSpec, m: mesh.Mesh, prof: AxialPro
                 let z_c = (m.nodes[el.nodes[0]][2] + m.nodes[el.nodes[1]][2] + m.nodes[el.nodes[2]][2]) / 3.0_f64
                 let s_mm = -z_c * 1000.0_f64
                 let hg = interp_v(prof.s_bc.view_of(), prof.h_g.view_of(), s_mm)
-                let taw = interp_v(prof.s_bc.view_of(), prof.t_aw.view_of(), s_mm)
+                let ff = match spec.f_film { .Some(v) => v, .None => 0.0_f64 }
+                let taw = film_taw(interp_v(prof.s_bc.view_of(), prof.t_aw.view_of(), s_mm), s_mm, ff)
                 add_tri_robin(m.clone(), e_idx, hg, taw, mut amat, mut rhs)
             }
         }
@@ -317,6 +353,8 @@ pub fn solve_regen_cht_3d_mem(spec: RegenCht3DSpec, m: mesh.Mesh, prof: AxialPro
                 rhs[k] = 300.0_f64
             }
         }
+        last_bad = bad_elems
+        last_guard = guarded_rows
 
         let opts_ic0 = linalg.SolveOptions { max_iter: 4000, tol: 1.0e-10_f64, precond: .Ic0 }
         let out0 = linalg.solve_pcg_par_block(amat, rhs.view_of(), opts_ic0, 1u64)
@@ -353,7 +391,8 @@ pub fn solve_regen_cht_3d_mem(spec: RegenCht3DSpec, m: mesh.Mesh, prof: AxialPro
             let z_c = (m.nodes[el.nodes[0]][2] + m.nodes[el.nodes[1]][2] + m.nodes[el.nodes[2]][2]) / 3.0_f64
             let s_mm = -z_c * 1000.0_f64
             let hg = interp_v(prof.s_bc.view_of(), prof.h_g.view_of(), s_mm)
-            let taw = interp_v(prof.s_bc.view_of(), prof.t_aw.view_of(), s_mm)
+            let ff = match spec.f_film { .Some(v) => v, .None => 0.0_f64 }
+            let taw = film_taw(interp_v(prof.s_bc.view_of(), prof.t_aw.view_of(), s_mm), s_mm, ff)
             let (dq, tm) = integrate_tri_heat(m.clone(), e_idx, t_cur.view_of(), hg, taw)
             q_gas_sec += dq
             if tm > t_wg_max { t_wg_max = tm }
@@ -406,11 +445,15 @@ pub fn solve_regen_cht_3d_mem(spec: RegenCht3DSpec, m: mesh.Mesh, prof: AxialPro
     metrics.insert("${spec.name}_throat_region_max_k".clone(), throat_reg_max)
     metrics.insert("${spec.name}_head_end_max_k".clone(), head_end_max)
     metrics.insert("${spec.name}_t_wc_max_k".clone(), t_wc_max)
+    metrics.insert("bad_elems".clone(), last_bad.to_f64())
+    metrics.insert("guarded_rows".clone(), last_guard.to_f64())
 
     let res = RegenCht3DResult {
         schema: "crucible.regen-cht-3d.v1".clone(),
         name: spec.name.clone(),
         verdict,
+        wall_bc_csv_path: spec.wall_bc_csv_path.clone(),
+        wall_bc_sha256: "".clone(),
         nodes: nnode,
         elements_3d: n3d,
         pcg_iters,
@@ -460,9 +503,11 @@ pub fn run_regen_cht_3d(spec: RegenCht3DSpec, vtu_opt: Option<str>, temp_json_op
     if m.error is .Some(msg) { return .Err("mesh parse error: ${msg}".clone()) }
     let m_raw = try { std.sys.Fs.read_text(spec.march_csv_path.clone())? } catch { _ => return .Err("cannot read ${spec.march_csv_path}".clone()) }
     let b_raw = try { std.sys.Fs.read_text(spec.wall_bc_csv_path.clone())? } catch { _ => return .Err("cannot read ${spec.wall_bc_csv_path}".clone()) }
+    let bc_sha = contract.sha256_text(b_raw.clone())
     let prof = parse_profiles(m_raw, b_raw, spec.gas_case.clone())?
 
     let (res, t_vec) = solve_regen_cht_3d_mem(spec.clone(), m.clone(), prof)
+    res.wall_bc_sha256 = bc_sha
     if vtu_opt is .Some(vp) {
         let _ = try { std.sys.Fs.write(vp, std.bytes.of_str(write_temp_vtu(m, t_vec.view_of())))? } catch { _ => {} }
     }

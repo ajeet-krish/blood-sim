@@ -95,6 +95,7 @@ fn route(ps: Parsed) -> Result<str, CliError> needs { std.sys.Fs, std.sys.Stdio,
     if v == "axisym-nozzle" { return handle_axisym_nozzle(ps) }
     if v == "axisym-plume" { return handle_axisym_plume(ps) }
     if v == "regen-1d" { return handle_regen_1d(ps) }
+    if v == "jpl-vv" { return handle_jpl_vv(ps) }
     if v == "vv" { return handle_vv(ps) }
     if v == "mcp" { return serve_mcp() }
     if v == "help" || v == "--help" || v == "-h" || v.len() == 0 {
@@ -362,7 +363,7 @@ struct VvOut { pub schema: str, pub results: Vec<VvBenchOut>, pub passed: u64, p
 
 fn handle_vv(ps: Parsed) -> Result<str, CliError> {
     let _ = ps
-    let res = Vec.with_capacity<VvBenchOut>(3)
+    let res = Vec.with_capacity<VvBenchOut>(4)
 
     // 1. 3D SA RANS channel
     let regs1 = Vec.filled(24u64, 0u32)
@@ -398,11 +399,22 @@ fn handle_vv(ps: Parsed) -> Result<str, CliError> {
     let eu3 = bloodcfd.rans_3d.solve_compressible_3d(12u64, 2u64, 2u64, 0.01_f64, 0.01_f64, 0.01_f64, init3.view_of(), gas, 0.4_f64, 15u64)
     res.push(VvBenchOut { id: "vv_cfd_compressible_hllc_3d".clone(), passed: eu3.converged && eu3.max_mach > 0.2_f64, metric: "max_mach".clone(), value: eu3.max_mach })
 
+    let jpl = bloodcfd.axisym_nozzle.run_jpl_benchmark()
+    res.push(VvBenchOut { id: "vv_cfd_jpl_1964_nozzle_bl".clone(), passed: jpl.passed, metric: "throat_hg_w_m2k".clone(), value: jpl.throat_hg_bl_w_m2k })
+
     let p_cnt: u64 = 0
     let f_cnt: u64 = 0
     for i in 0..res.len() { if res[i].passed { p_cnt += 1u64 } else { f_cnt += 1u64 } }
     if f_cnt > 0 { return .Err(bad_err("verification_failed".clone(), "bloodcfd vv failed".clone(), .Some("vv".clone()), .None, 8)) }
     .Ok(std.json.encode(VvOut { schema: "bloodcfd.vv-run.v2".clone(), results: res, passed: p_cnt, failed: f_cnt }))
+}
+
+fn handle_jpl_vv(ps: Parsed) -> Result<str, CliError> needs { std.sys.Fs } {
+    let res = bloodcfd.axisym_nozzle.run_jpl_benchmark()
+    let j = std.json.encode(res.clone())
+    if get_opt(ps, "out") is .Some(op) { fs_write_text(op, j.clone())? }
+    if !res.passed { return .Err(bad_err("verification_failed".clone(), "JPL benchmark failed".clone(), .Some("jpl_vv".clone()), .None, 8)) }
+    .Ok(j)
 }
 
 fn handle_axisym_nozzle(ps: Parsed) -> Result<str, CliError> needs { std.sys.Fs } {

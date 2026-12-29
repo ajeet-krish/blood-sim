@@ -320,8 +320,10 @@ pub fn solve_axisym_plume(spec: AxisymPlumeSpec) -> PlumeField {
                     let ut_n = rhou_c[i * nr + (j + 1u64)] / rho_c[i * nr + (j + 1u64)]
                     let ub_n = rhou_c[i * nr + (j - 1u64)] / rho_c[i * nr + (j - 1u64)]
                     let dudr = (ut_n - ub_n) / (2.0_f64 * dr)
-                    let l_m = 0.08_f64 * spec.r_exit_m
-                    let mut_loc = rc * l_m * l_m * dudr.abs() + 0.004_f64 * rc * spec.r_exit_m * u_jet
+                    let l_m = 0.05_f64 * spec.r_exit_m
+                    let mut_raw = rc * l_m * l_m * dudr.abs()
+                    let mut_cap = 0.015_f64 * rc * spec.r_exit_m * u_jet
+                    let mut_loc = if mut_raw < mut_cap { mut_raw } else { mut_cap }
                     visc_u = mut_loc * (ut_n - 2.0_f64 * uc + ub_n) / (dr * dr)
                     let tt_n = gm1 * (rhoe_c[i * nr + (j + 1u64)] - 0.5_f64 * rho_c[i * nr + (j + 1u64)] * (ut_n * ut_n)) / (rho_c[i * nr + (j + 1u64)] * spec.r_gas)
                     let tb_n = gm1 * (rhoe_c[i * nr + (j - 1u64)] - 0.5_f64 * rho_c[i * nr + (j - 1u64)] * (ub_n * ub_n)) / (rho_c[i * nr + (j - 1u64)] * spec.r_gas)

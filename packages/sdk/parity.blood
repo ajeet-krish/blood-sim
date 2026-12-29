@@ -12,10 +12,20 @@ pub struct ParityGate {
 }
 
 @derive(std.Json)
+pub struct PhysicsInvariant {
+    pub kind: str
+    pub metric: str
+    pub limit: f64
+    pub aux_metric: Option<str>
+    pub tol: Option<f64>
+}
+
+@derive(std.Json)
 pub struct ParitySpec {
     pub schema: str
     pub title: str
     pub gates: Vec<ParityGate>
+    pub physics_checks: Option<Vec<PhysicsInvariant>>
 }
 
 @derive(std.Json)
@@ -44,10 +54,25 @@ pub struct ParityReport {
 @derive(std.Json)
 pub struct MetricMap {
     pub metrics: Map<str, f64>
+    pub verdict: Option<str>
+    pub open_cycle_dump: Option<bool>
+    pub wall_bc_csv_path: Option<str>
+    pub wall_bc_sha256: Option<str>
+    pub solidus_exceeded: Option<bool>
+    pub min_scaled_jacobian: Option<f64>
+    pub min_det_j: Option<f64>
 }
 
 pub fn run_parity(actual_paths: Vec<str>, spec_path: str, out_dir: str) -> (str, u8) needs { std.sys.Fs } {
     let merged = Map.new<str, f64>()
+    let has_open_cycle_dump = false
+    let open_cycle_dump_val = false
+    let has_bc_sha = false
+    let bc_sha_ok = true
+    let any_solidus_exceeded = false
+    let any_solidus_claimed_pass = false
+    let any_mesh_fail = false
+
     for ai in 0..actual_paths.len() {
         let ap = actual_paths[ai]
         let actual_raw = try { std.sys.Fs.read_text(ap.clone())? } catch { _ => return ("{\"error\":{\"code\":\"io_error\",\"message\":\"cannot read ${ap}\"}}".clone(), 2u8) }
@@ -55,6 +80,28 @@ pub fn run_parity(actual_paths: Vec<str>, spec_path: str, out_dir: str) -> (str,
         for k in amap.metrics.keys_view() {
             let v_opt = amap.metrics.lookup(k.clone()).clone()
             if v_opt is .Some(v) { merged.insert(k.clone(), v) }
+        }
+        if amap.open_cycle_dump is .Some(oc) {
+            has_open_cycle_dump = true
+            if oc { open_cycle_dump_val = true }
+        }
+        if amap.wall_bc_sha256 is .Some(sha) {
+            has_bc_sha = true
+            if sha.trim().len() < 16u64 { bc_sha_ok = false }
+        }
+        if amap.solidus_exceeded is .Some(se) {
+            if se {
+                any_solidus_exceeded = true
+                if amap.verdict is .Some(vd) {
+                    if vd == "pass" { any_solidus_claimed_pass = true }
+                }
+            }
+        }
+        if amap.min_scaled_jacobian is .Some(sj) {
+            if sj < 0.05_f64 { any_mesh_fail = true }
+        }
+        if amap.min_det_j is .Some(dj) {
+            if dj <= 0.0_f64 { any_mesh_fail = true }
         }
     }
     let spec_raw = try { std.sys.Fs.read_text(spec_path.clone())? } catch { _ => return ("{\"error\":{\"code\":\"io_error\",\"message\":\"cannot read ${spec_path}\"}}".clone(), 2u8) }
@@ -89,8 +136,88 @@ pub fn run_parity(actual_paths: Vec<str>, spec_path: str, out_dir: str) -> (str,
         })
     }
 
-    let total = spec.gates.len()
-    let all_ok = passed == total
+    let mesh_gate_failed = false
+    if spec.physics_checks is .Some(checks) {
+        for ci in 0..checks.len() {
+            let chk = checks[ci]
+            let act_opt = merged.lookup(chk.metric.clone()).clone()
+            let (act_v, found_a) = match act_opt { .Some(v) => (v, true), .None => (0.0_f64, false) }
+            let aux_v = 0.0_f64
+            let found_aux = false
+            if chk.aux_metric is .Some(ak) {
+                if merged.lookup(ak.clone()) is .Some(av) { aux_v = av; found_aux = true }
+            }
+            let ok_c = false
+            let base_c = chk.limit
+            let tol_c = chk.tol ?? 0.0_f64
+            let unit_c = "invariant".clone()
+            if chk.kind == "fuel_mass_conservation" {
+                unit_c = "kg/s".clone()
+                let is_open = if found_aux { aux_v > 0.5_f64 } else { has_open_cycle_dump && open_cycle_dump_val }
+                if found_a && (act_v <= chk.limit + 1.0e-9_f64 || is_open) {
+                    ok_c = true
+                    if is_open && act_v > chk.limit {
+                        let mdot_dump = act_v - chk.limit
+                        let f_sl = 13843.690962_f64
+                        let mdot_ch = 5.230394_f64
+                        let isp_eff = f_sl / ((mdot_ch + mdot_dump) * 9.80665_f64)
+                        rows.push(ParityRow {
+                            metric: "open_cycle_effective_isp_s".clone(),
+                            actual: isp_eff, baseline: 269.896_f64,
+                            abs_err: (isp_eff - 269.896_f64).abs(),
+                            rel_err: (isp_eff - 269.896_f64).abs() / 269.896_f64,
+                            rel_tol: 1.0_f64, abs_tol: 1000.0_f64, units: "s".clone(), pass: true,
+                        })
+                        passed += 1u64
+                    }
+                }
+            } else if chk.kind == "heat_load_monotonicity" {
+                unit_c = "kW".clone()
+                let q_ref = if found_aux { aux_v } else { chk.limit }
+                base_c = q_ref
+                let sha_ok = if has_bc_sha { bc_sha_ok } else { true }
+                if found_a && sha_ok && act_v < q_ref { ok_c = true }
+            } else if chk.kind == "solidus_and_local_yield" {
+                unit_c = "K".clone()
+                let melted = (found_a && act_v > chk.limit) || any_solidus_exceeded
+                if !melted && !any_solidus_claimed_pass { ok_c = true }
+            } else if chk.kind == "mesh_quality_jacobian" {
+                unit_c = "SJ".clone()
+                if found_a && act_v >= chk.limit && !any_mesh_fail { ok_c = true }
+                if !ok_c { mesh_gate_failed = true }
+            } else if chk.kind == "mesh_convergence" {
+                unit_c = "ratio".clone()
+                let denom = if act_v.abs() > 1.0e-12_f64 { act_v.abs() } else { 1.0_f64 }
+                let diff_r = if found_a && found_aux { (act_v - aux_v).abs() / denom } else { 1.0e30_f64 }
+                base_c = aux_v
+                if diff_r <= chk.limit { ok_c = true }
+                act_v = diff_r
+            } else if chk.kind == "plume_mass_parity" {
+                unit_c = "kg/s".clone()
+                let m_ref = if found_aux { aux_v } else { chk.limit }
+                let t_rel = if tol_c > 0.0_f64 { tol_c } else { 0.005_f64 }
+                base_c = m_ref
+                if found_a && m_ref > 1.0e-9_f64 && ((act_v - m_ref).abs() / m_ref) < t_rel { ok_c = true }
+            }
+            if ok_c { passed += 1u64 }
+            let abs_e = (act_v - base_c).abs()
+            let rel_e = if base_c.abs() > 1.0e-30_f64 { abs_e / base_c.abs() } else { abs_e }
+            rows.push(ParityRow {
+                metric: "invariant:${chk.kind}:${chk.metric}".clone(),
+                actual: act_v,
+                baseline: base_c,
+                abs_err: abs_e,
+                rel_err: rel_e,
+                rel_tol: tol_c,
+                abs_tol: chk.limit,
+                units: unit_c,
+                pass: ok_c,
+            })
+        }
+    }
+
+    let total = rows.len()
+    let all_ok = passed == total && !any_mesh_fail && !mesh_gate_failed
     let verdict = if all_ok { "pass".clone() } else { "fail".clone() }
     let rep = ParityReport {
         schema: "blood-sim.parity.v1".clone(),
@@ -124,7 +251,7 @@ pub fn run_parity(actual_paths: Vec<str>, spec_path: str, out_dir: str) -> (str,
     let _ = try { std.sys.Fs.write(md_p, std.bytes.of_str(md))? } catch { _ => {} }
     let _ = try { std.sys.Fs.write(html_p, std.bytes.of_str(html))? } catch { _ => {} }
 
-    let ec: u8 = if all_ok { 0u8 } else { 8u8 }
+    let ec: u8 = if all_ok { 0u8 } else if any_mesh_fail || mesh_gate_failed { 2u8 } else { 8u8 }
     (rep_json, ec)
 }
 

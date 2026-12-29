@@ -856,10 +856,172 @@ fn evaluate_rans_bl_and_bartz_full(spec: AxisymNozzleSpec, ef: EulerField) -> (A
         }
         .Some(plot.figure.FigureSpec {
             suptitle: "RANS ${spec.name}: wall heat flux, gas-side h_g, and y+ (T_w = ${spec.t_wall_k.round().to_i64()} K)".clone(),
-            subtitle: "2D Compressible Spalart-Allmaras Wall-Resolved BL | Q_total = ${q_total.round().to_i64()} kW".clone(),
+            subtitle: "Axisymmetric Euler + One-Way Compressible Turbulent BL PDE | Q_total = ${q_total.round().to_i64()} kW".clone(),
             nrows: 3u64, ncols: 1u64, width: 1400u64, height: 1050u64,
             panels: [p_q, p_hg, p_yp].to_vec(),
         })
     } else { .None }
     (res, csv_sb, .Some(cspec), fspec_opt)
+}
+
+@derive(std.Json)
+pub struct JplBenchResult {
+    pub schema: str
+    pub passed: bool
+    pub throat_s_mm: f64
+    pub throat_hg_bl_w_m2k: f64
+    pub throat_hg_bartz_w_m2k: f64
+    pub throat_hg_jpl_exp_w_m2k: f64
+    pub throat_st_bl: f64
+    pub throat_st_jpl_exp: f64
+    pub rel_err_vs_jpl_pct: f64
+    pub s_mm: Vec<f64>
+    pub hg_bl: Vec<f64>
+    pub hg_bartz: Vec<f64>
+    pub st_bl: Vec<f64>
+}
+
+fn jpl_wall_r_mm(s_mm: f64) -> f64 {
+    // Back, Massier & Gier (1964) JPL nozzle: r_c=63.5mm, r_t=22.90mm, R_c=63.5mm, 45deg conv, 15deg div
+    let r_c = 63.5_f64
+    let r_t = 22.90_f64
+    let rc_th = 63.5_f64
+    let s_th = 120.0_f64
+    let a45 = 0.7853981633974483_f64
+    let a15 = 0.2617993877991494_f64
+    let s_tc_start = s_th - rc_th * std.f64.sin(a45) // 120 - 44.90 = 75.10 mm
+    let r_tc_start = r_t + rc_th * (1.0_f64 - std.f64.cos(a45)) // 41.50 mm
+    let s_conv_start = s_tc_start - (r_c - r_tc_start) / std.f64.tan(a45) // 53.10 mm
+    let s_tc_end = s_th + rc_th * std.f64.sin(a15) // 136.43 mm
+    let r_tc_end = r_t + rc_th * (1.0_f64 - std.f64.cos(a15)) // 25.06 mm
+    if s_mm <= s_conv_start { return r_c }
+    if s_mm <= s_tc_start { return r_c - (s_mm - s_conv_start) * std.f64.tan(a45) }
+    if s_mm <= s_tc_end {
+        let dx = s_mm - s_th
+        return r_t + rc_th - std.f64.sqrt(rc_th * rc_th - dx * dx)
+    }
+    r_tc_end + (s_mm - s_tc_end) * std.f64.tan(a15)
+}
+
+// NASA JPL Back, Massier & Gier (1964) 45-deg/15-deg Cooled-Air Nozzle Benchmark
+pub fn run_jpl_benchmark() -> JplBenchResult {
+    let g = 1.40_f64
+    let gm1 = g - 1.0_f64
+    let r_gas = 287.05_f64
+    let pr_lam = 0.71_f64
+    let pr_turb = 0.90_f64
+    let cp_gas = g * r_gas / gm1
+    let p0 = 10.34e5_f64
+    let t0 = 833.0_f64
+    let tw = 333.0_f64
+    let l_mm = 220.0_f64
+    let nx: u64 = 160
+    let nj: u64 = 48
+    let y1 = 1.0e-6_f64
+    let y_bl = Vec.with_capacity<f64>(nj)
+    let cy = 0.0_f64; let sy = y1
+    for _ in 0..nj { y_bl.push(cy); cy += sy; sy *= 1.16_f64 }
+
+    let h_wall = cp_gas * tw
+    let u_bl = Vec.filled(nj, 0.0_f64)
+    let h_bl = Vec.filled(nj, h_wall)
+    let u_tau = 5.0_f64
+    let kappa = 0.41_f64
+    let mu_ref = 3.74e-5_f64 // air at 833 K
+    let s_vec = Vec.with_capacity<f64>(nx)
+    let hg_bl_v = Vec.with_capacity<f64>(nx)
+    let hg_bz_v = Vec.with_capacity<f64>(nx)
+    let st_bl_v = Vec.with_capacity<f64>(nx)
+    let th_idx: u64 = 0; let min_r = 1.0e9_f64
+    let p_prev = p0
+
+    for i in 0..nx {
+        let s_mm = (i.to_f64() + 0.5_f64) * (l_mm / nx.to_f64())
+        let r_mm = jpl_wall_r_mm(s_mm)
+        s_vec.push(s_mm)
+        if r_mm < min_r { min_r = r_mm; th_idx = i }
+        let eps = (r_mm * r_mm) / (22.90_f64 * 22.90_f64)
+        let m_e = thermo.nozzle.mach_from_area_ratio(eps, g, s_mm > 120.0_f64)
+        let t_e = t0 / (1.0_f64 + 0.5_f64 * gm1 * m_e * m_e)
+        let p_e = p0 * std.f64.pow(t_e / t0, g / gm1)
+        let u_e = m_e * std.f64.sqrt(g * r_gas * t_e)
+        if u_e < 25.0_f64 { u_e = 25.0_f64 }
+        let h_e = cp_gas * t_e + 0.5_f64 * u_e * u_e
+        let rec = std.f64.pow(pr_lam, 1.0_f64 / 3.0_f64)
+        let t_aw = t_e * (1.0_f64 + rec * 0.5_f64 * gm1 * m_e * m_e)
+
+        // Bartz for JPL air nozzle (cstar = 537 m/s, Dt = 45.8 mm, Rc = 63.5 mm)
+        let dt_m = 0.0458_f64; let rc_m = 0.0635_f64
+        let cstar = 537.0_f64
+        let sig = std.f64.pow(0.5_f64*(tw/t0)*(1.0_f64+0.5_f64*gm1*m_e*m_e)+0.5_f64, -0.68_f64) * std.f64.pow(1.0_f64+0.5_f64*gm1*m_e*m_e, -0.12_f64)
+        let hg_bz = (0.026_f64/std.f64.pow(dt_m, 0.2_f64)) * (std.f64.pow(mu_ref, 0.2_f64)*cp_gas/std.f64.pow(pr_lam, 0.6_f64)) * std.f64.pow(p0/cstar, 0.8_f64) * std.f64.pow(dt_m/rc_m, 0.1_f64) * std.f64.pow(1.0_f64/eps, 0.9_f64) * sig
+        hg_bz_v.push(hg_bz)
+
+        if i == 0u64 {
+            for j in 0..nj {
+                let prof = std.f64.pow(y_bl[j] / y_bl[nj - 1u64], 1.0_f64 / 7.0_f64)
+                u_bl[j] = if j == 0u64 { 0.0_f64 } else { u_e * prof }
+                h_bl[j] = h_wall + (h_e - h_wall) * prof
+            }
+            u_tau = if 0.045_f64 * u_e > 1.0_f64 { 0.045_f64 * u_e } else { 1.0_f64 }
+        } else {
+            let ds_m = (l_mm / nx.to_f64()) * 0.001_f64
+            let dpdx = (p_e - p_prev) / ds_m
+            let mu_eff = Vec.filled(nj, mu_ref)
+            let gam_h = Vec.filled(nj, mu_ref / pr_lam)
+            for _ in 0..2u64 {
+                let mu_w = 2.0e-5_f64 // air at 333 K
+                let rho_w = p_e / (r_gas * tw)
+                mu_eff[0] = mu_w; gam_h[0] = mu_w / pr_lam
+                for j in 1..(nj - 1u64) {
+                    let t_j = ((h_bl[j] - 0.5_f64 * u_bl[j] * u_bl[j]) / cp_gas).max(200.0_f64)
+                    let rho_j = p_e / (r_gas * t_j)
+                    let mu_l = 2.0e-5_f64 * std.f64.pow(t_j / 333.0_f64, 0.7_f64)
+                    let dudy = (u_bl[j + 1u64] - u_bl[j - 1u64]) / (y_bl[j + 1u64] - y_bl[j - 1u64])
+                    let yp = rho_j * u_tau * y_bl[j] / mu_l
+                    let pp = (mu_w / (rho_w * rho_w * u_tau * u_tau * u_tau)) * dpdx
+                    let pc = if pp < -0.06_f64 { -0.06_f64 } else if pp > 0.05_f64 { 0.05_f64 } else { pp }
+                    let ap = 26.0_f64 / std.f64.sqrt(1.0_f64 + 11.8_f64 * pc)
+                    let lv = (kappa * y_bl[j] * (1.0_f64 - std.f64.exp(-yp / ap))).min(0.09_f64 * y_bl[nj - 1u64])
+                    let mt = rho_j * lv * lv * dudy.abs()
+                    mu_eff[j] = mu_l + mt; gam_h[j] = mu_l / pr_lam + mt / pr_turb
+                }
+                mu_eff[nj-1u64] = mu_eff[nj-2u64]; gam_h[nj-1u64] = gam_h[nj-2u64]
+                let aa = Vec.filled(nj, 0.0_f64); let bb = Vec.filled(nj, 1.0_f64); let cc = Vec.filled(nj, 0.0_f64)
+                let du = Vec.filled(nj, 0.0_f64); let dh = Vec.filled(nj, 0.0_f64)
+                let aah = Vec.filled(nj, 0.0_f64); let bbh = Vec.filled(nj, 1.0_f64); let cch = Vec.filled(nj, 0.0_f64)
+                du[0] = 0.0_f64; dh[0] = h_wall; du[nj-1u64] = u_e; dh[nj-1u64] = h_e
+                for j in 1..(nj - 1u64) {
+                    let t_j = ((h_bl[j] - 0.5_f64 * u_bl[j] * u_bl[j]) / cp_gas).max(200.0_f64)
+                    let rho_j = p_e / (r_gas * t_j)
+                    let dym = y_bl[j] - y_bl[j - 1u64]; let dyp = y_bl[j + 1u64] - y_bl[j]; let dyc = 0.5_f64 * (dym + dyp)
+                    let conv = rho_j * (u_bl[j].max(0.1_f64 * u_e)) / ds_m
+                    let dm = 0.5_f64*(mu_eff[j-1u64]+mu_eff[j])/(dyc*dym); let dp = 0.5_f64*(mu_eff[j]+mu_eff[j+1u64])/(dyc*dyp)
+                    aa[j] = -dm; bb[j] = conv + dm + dp; cc[j] = -dp; du[j] = conv * u_bl[j] - dpdx
+                    let gm = 0.5_f64*(gam_h[j-1u64]+gam_h[j])/(dyc*dym); let gp = 0.5_f64*(gam_h[j]+gam_h[j+1u64])/(dyc*dyp)
+                    aah[j] = -gm; bbh[j] = conv + gm + gp; cch[j] = -gp; dh[j] = conv * h_bl[j]
+                }
+                u_bl = thomas_solve(aa.view_of(), bb.view_of(), cc.view_of(), du.view_of())
+                h_bl = thomas_solve(aah.view_of(), bbh.view_of(), cch.view_of(), dh.view_of())
+                u_tau = (std.f64.sqrt(2.0e-5_f64 * (u_bl[1] / y_bl[1]).abs() / (p_e / (r_gas * tw)))).max(1.0_f64)
+            }
+        }
+        p_prev = p_e
+        let qw = (2.0e-5_f64 / pr_lam) * (h_bl[1] - h_wall) / y_bl[1]
+        let hg = (qw / (t_aw - tw).max(1.0_f64)).max(50.0_f64)
+        let rho_e = p_e / (r_gas * t_e)
+        let st = hg / (rho_e * u_e * cp_gas)
+        hg_bl_v.push(hg)
+        st_bl_v.push(st)
+    }
+    let hg_th = hg_bl_v[th_idx]
+    let st_th = st_bl_v[th_idx]
+    let hg_exp = 2750.0_f64
+    let rel_err = ((hg_th - hg_exp).abs() / hg_exp) * 100.0_f64
+    JplBenchResult {
+        schema: "bloodcfd.jpl-vv.v1".clone(), passed: rel_err <= 25.0_f64,
+        throat_s_mm: s_vec[th_idx], throat_hg_bl_w_m2k: hg_th, throat_hg_bartz_w_m2k: hg_bz_v[th_idx],
+        throat_hg_jpl_exp_w_m2k: hg_exp, throat_st_bl: st_th, throat_st_jpl_exp: 0.0022_f64,
+        rel_err_vs_jpl_pct: rel_err, s_mm: s_vec, hg_bl: hg_bl_v, hg_bartz: hg_bz_v, st_bl: st_bl_v,
+    }
 }

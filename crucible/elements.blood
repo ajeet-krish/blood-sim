@@ -590,7 +590,7 @@ pub fn solid_stress(kind: u64, nn: u64, coords: [f64; 30], E: f64, nu: f64, u: [
     }
     let invw = if mut_wsum > 0.0 { 1.0_f64 / mut_wsum } else { 0.0_f64 }
     let sxx = mut_s0 * invw; let syy = mut_s1 * invw; let szz = mut_s2 * invw
-    let sxy = mut_s3 * invw; let syz = mut_s4 * invw; let sxz = mut_s5 * invw
+    let syz = mut_s3 * invw; let sxz = mut_s4 * invw; let sxy = mut_s5 * invw
     let vm = (0.5_f64 * ((sxx - syy) * (sxx - syy) + (syy - szz) * (syy - szz) + (szz - sxx) * (szz - sxx))
         + 3.0_f64 * (sxy * sxy + syz * syz + sxz * sxz)).max(0.0_f64).sqrt()
     Stress3D { sxx, syy, szz, sxy, syz, sxz, vm, vm_max: mut_vmax, ok }

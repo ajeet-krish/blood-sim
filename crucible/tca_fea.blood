@@ -57,12 +57,18 @@ pub struct TcaFeaResult {
     pub lcf_cycles: f64
     pub lcf_cycles_low: f64
     pub lcf_cycles_high: f64
+    pub max_liner_temp_k: f64
+    pub max_jacket_temp_k: f64
+    pub solidus_exceeded: bool
+    pub liner_fos_min: f64
+    pub jacket_fos_min: f64
     pub bolt_sep_fos: f64
     pub bolt_stress_fos: f64
     pub bolt_slip_fos: f64
     pub bolt_preload_hot_n: f64
     pub tvc_lug_vm_mpa: f64
     pub modal_freqs_hz: Vec<f64>
+    pub mode_shapes: Vec<str>
     pub first_bending_hz: f64
     pub metrics: Map<str, f64>
 }
@@ -105,20 +111,60 @@ fn parse_two_col_csv(raw: str, col_x: u64, col_y: u64) -> (Vec<f64>, Vec<f64>) {
         xs.push(parse_f64_or(p[col_x], 0.0_f64))
         ys.push(parse_f64_or(p[col_y], 0.0_f64))
     }
+    if xs.len() >= 2u64 && xs[0] > xs[xs.len() - 1u64] {
+        let n = xs.len()
+        for i in 0..(n / 2u64) {
+            let j = n - 1u64 - i
+            let tx = xs[i]; xs[i] = xs[j]; xs[j] = tx
+            let ty = ys[i]; ys[i] = ys[j]; ys[j] = ty
+        }
+    }
     (xs, ys)
 }
 
 fn e_grcop(t_k: f64) -> f64 {
-    // 118 GPa at 300 K -> ~96 GPa at 900 K
-    let dt = if t_k > 300.0_f64 { t_k - 300.0_f64 } else { 0.0_f64 }
-    let e_gpa = 118.0_f64 - 0.036_f64 * (if dt < 700.0_f64 { dt } else { 700.0_f64 })
-    e_gpa * 1.0e9_f64
+    // GRCop-42: 118 GPa at 300 K -> 96 GPa at 900 K -> 80 GPa at 1200 K
+    let tc = if t_k < 300.0_f64 { 300.0_f64 } else if t_k > 1300.0_f64 { 1300.0_f64 } else { t_k }
+    let e_gpa = if tc <= 900.0_f64 {
+        118.0_f64 - (22.0_f64 / 600.0_f64) * (tc - 300.0_f64)
+    } else {
+        96.0_f64 - (16.0_f64 / 300.0_f64) * (tc - 900.0_f64)
+    }
+    (if e_gpa > 50.0_f64 { e_gpa } else { 50.0_f64 }) * 1.0e9_f64
+}
+
+fn alpha_grcop(t_k: f64) -> f64 {
+    let tc = if t_k < 300.0_f64 { 300.0_f64 } else if t_k > 1200.0_f64 { 1200.0_f64 } else { t_k }
+    (16.5_f64 + 2.0_f64 * ((tc - 300.0_f64) / 900.0_f64)) * 1.0e-6_f64
+}
+
+fn sy_grcop_mpa(t_k: f64) -> f64 {
+    // GRCop-42 yield: 270 MPa (300 K) -> 190 MPa (700 K) -> 110 MPa (1000 K) -> 45 MPa (1250 K)
+    if t_k <= 300.0_f64 { return 270.0_f64 }
+    if t_k <= 700.0_f64 { return 270.0_f64 - 80.0_f64 * ((t_k - 300.0_f64) / 400.0_f64) }
+    if t_k <= 1000.0_f64 { return 190.0_f64 - 80.0_f64 * ((t_k - 700.0_f64) / 300.0_f64) }
+    let s = 110.0_f64 - 65.0_f64 * ((t_k - 1000.0_f64) / 250.0_f64)
+    if s > 20.0_f64 { s } else { 20.0_f64 }
 }
 
 fn e_inconel(t_k: f64) -> f64 {
-    let dt = if t_k > 300.0_f64 { t_k - 300.0_f64 } else { 0.0_f64 }
-    let e_gpa = 208.0_f64 - 0.050_f64 * (if dt < 700.0_f64 { dt } else { 700.0_f64 })
-    e_gpa * 1.0e9_f64
+    // Inconel 625: 208 GPa at 300 K -> 173 GPa at 900 K
+    let tc = if t_k < 300.0_f64 { 300.0_f64 } else if t_k > 1300.0_f64 { 1300.0_f64 } else { t_k }
+    let e_gpa = 208.0_f64 - (35.0_f64 / 600.0_f64) * (tc - 300.0_f64)
+    (if e_gpa > 100.0_f64 { e_gpa } else { 100.0_f64 }) * 1.0e9_f64
+}
+
+fn alpha_inconel(t_k: f64) -> f64 {
+    let tc = if t_k < 300.0_f64 { 300.0_f64 } else if t_k > 1200.0_f64 { 1200.0_f64 } else { t_k }
+    (12.8_f64 + 2.4_f64 * ((tc - 300.0_f64) / 900.0_f64)) * 1.0e-6_f64
+}
+
+fn sy_inconel_mpa(t_k: f64) -> f64 {
+    // Inconel 625 yield: 460 MPa (300 K) -> 380 MPa (800 K) -> 220 MPa (1100 K)
+    if t_k <= 300.0_f64 { return 460.0_f64 }
+    if t_k <= 800.0_f64 { return 460.0_f64 - 80.0_f64 * ((t_k - 300.0_f64) / 500.0_f64) }
+    let s = 380.0_f64 - 160.0_f64 * ((t_k - 800.0_f64) / 300.0_f64)
+    if s > 80.0_f64 { s } else { 80.0_f64 }
 }
 
 // Map 30-deg sector nodal temperatures onto target mesh via (z, r, theta mod 30 deg) spatial buckets.
@@ -377,6 +423,10 @@ fn write_fea_vtu(path: str, m: mesh.Mesh, u: [f64], vm_node: [f64], temp_node: [
 }
 
 pub fn run_tca_fea(spec: TcaFeaSpec, vtu_out: Option<str>) -> Result<TcaFeaResult, str> needs { std.sys.Fs, std.tasks.Tasks } {
+    run_tca_fea_opts(spec, vtu_out, .None)
+}
+
+pub fn run_tca_fea_opts(spec: TcaFeaSpec, vtu_out: Option<str>, tw_csv_out: Option<str>) -> Result<TcaFeaResult, str> needs { std.sys.Fs, std.tasks.Tasks } {
     let m_raw = try { std.sys.Fs.read_text(spec.mesh_path.clone())? } catch { _ => return .Err("cannot read mesh ${spec.mesh_path}".clone()) }
     let m = mesh.parse_msh(m_raw)
     let nnode = m.nodes.len()
@@ -449,6 +499,28 @@ pub fn run_tca_fea(spec: TcaFeaSpec, vtu_out: Option<str>) -> Result<TcaFeaResul
     let amat = linalg.build_csr_from_rows(ndof, ndof, mut adj)
     let rhs = Vec.filled(ndof, 0.0_f64)
 
+    // Precompute cylindrical symmetry rotation for symmetry_end (exact u_theta = 0, SPD preserved)
+    let has_rot = Vec.filled(nnode, false)
+    let rot_c = Vec.filled(nnode, 1.0_f64)
+    let rot_s = Vec.filled(nnode, 0.0_f64)
+    if spec.mode != "bolted_tvc" && spec.mode != "modal_360" {
+        if s_sym1_opt is .Some(s1) {
+            for ei in 0..m.sets[s1].elems.len() {
+                let el = m.elements[m.sets[s1].elems[ei]]
+                for a in 0..el.nodes.len() {
+                    let gn = el.nodes[a]
+                    let p = m.nodes[gn]
+                    let r = std.f64.sqrt(p[0] * p[0] + p[1] * p[1])
+                    if r > 1.0e-6_f64 && p[1].abs() > 1.0e-6_f64 {
+                        has_rot[gn] = true
+                        rot_c[gn] = p[0] / r
+                        rot_s[gn] = p[1] / r
+                    }
+                }
+            }
+        }
+    }
+
     // Assemble 3D stiffness K and thermal load f_th
     let is_hot = (spec.mode == "hot_fire_thermo")
     for si in 0..2u64 {
@@ -467,10 +539,13 @@ pub fn run_tca_fea(spec: TcaFeaSpec, vtu_out: Option<str>) -> Result<TcaFeaResul
             let t_avg = t_sum / nn.to_f64()
             let e_pa = if is_liner { e_grcop(t_avg) } else { e_inconel(t_avg) }
             let nu = if is_liner { 0.34_f64 } else { 0.31_f64 }
-            let alpha = if is_liner { 16.5e-6_f64 } else { 12.8e-6_f64 }
+            let alpha = if is_liner { alpha_grcop(t_avg) } else { alpha_inconel(t_avg) }
             let ke: [f64; 900] = [0.0_f64; 900]
             let (ok_e, _) = crucible.elements.solid_stiffness(10u64, nn, coords, e_pa, nu, mut ke)
             if ok_e {
+                if spec.mode != "bolted_tvc" && spec.mode != "modal_360" {
+                    rotate_ke_in_place(mut ke, nn, el.nodes, has_rot.view_of(), rot_c.view_of(), rot_s.view_of())
+                }
                 let stride = nn * 3u64
                 for a in 0..nn {
                     let na = el.nodes[a]
@@ -491,10 +566,20 @@ pub fn run_tca_fea(spec: TcaFeaSpec, vtu_out: Option<str>) -> Result<TcaFeaResul
         }
     }
 
-    // Modal branch: assemble lumped mass M and solve K phi = lambda M phi
+    // Modal branch: cantilevered from TVC gimbal mount ring (z in [-0.310, -0.280], r > 0.055),
+    // with 12 kg injector dome dynamically free/coupled at Z = 0
     if spec.mode == "modal_360" {
         let fixed_dof = Vec.filled(ndof, false)
-        if s_flange_opt is .Some(sf) {
+        let mount_count: u64 = 0
+        for ni in 0..nnode {
+            let p = m.nodes[ni]
+            let r = std.f64.sqrt(p[0] * p[0] + p[1] * p[1])
+            if p[2] >= -0.310_f64 && p[2] <= -0.280_f64 && r > 0.055_f64 {
+                fixed_dof[ni * 3u64] = true; fixed_dof[ni * 3u64 + 1u64] = true; fixed_dof[ni * 3u64 + 2u64] = true
+                mount_count += 1u64
+            }
+        }
+        if mount_count == 0u64 && s_flange_opt is .Some(sf) {
             for ei in 0..m.sets[sf].elems.len() {
                 let el = m.elements[m.sets[sf].elems[ei]]
                 for a in 0..el.nodes.len() {
@@ -572,7 +657,7 @@ pub fn run_tca_fea(spec: TcaFeaSpec, vtu_out: Option<str>) -> Result<TcaFeaResul
             v.push(col)
         }
         let freqs = Vec.filled(nm, 0.0_f64)
-        for _ in 0..5u64 {
+        for _ in 0..3u64 {
             // M-orthonormalize v
             for j in 0..p {
                 for q in 0..j {
@@ -589,7 +674,7 @@ pub fn run_tca_fea(spec: TcaFeaSpec, vtu_out: Option<str>) -> Result<TcaFeaResul
             for j in 0..p {
                 let rhs_m = Vec.with_capacity<f64>(ndof)
                 for i in 0..ndof { rhs_m.push(m_diag[i] * v[j][i]) }
-                let (sol_x, _, _, _) = solve_block3_tol(amat, rhs_m.view_of(), ndof, 1.0e-6_f64)
+                let (sol_x, _, _, _) = solve_block3_tol(amat, rhs_m.view_of(), ndof, 1.0e-4_f64)
                 y.push(sol_x)
             }
             // M-orthonormalize y
@@ -630,6 +715,27 @@ pub fn run_tca_fea(spec: TcaFeaSpec, vtu_out: Option<str>) -> Result<TcaFeaResul
             }
         }
         let f1 = if freqs.len() > 0u64 { freqs[0] } else { 0.0_f64 }
+        let mshapes = Vec.with_capacity<str>(nm)
+        for mk in 0..nm {
+            let ex2 = 0.0_f64; let ez2 = 0.0_f64; let er2 = 0.0_f64; let et2 = 0.0_f64
+            for ni in 0..nnode {
+                let pt = m.nodes[ni]
+                let r = std.f64.sqrt(pt[0]*pt[0] + pt[1]*pt[1])
+                let ux = v[mk][ni*3u64]; let uy = v[mk][ni*3u64+1u64]; let uz = v[mk][ni*3u64+2u64]
+                ex2 += ux*ux + uy*uy
+                ez2 += uz*uz
+                if r > 1.0e-6_f64 {
+                    let ur = (ux*pt[0] + uy*pt[1]) / r
+                    let ut = (-ux*pt[1] + uy*pt[0]) / r
+                    er2 += ur*ur; et2 += ut*ut
+                }
+            }
+            let sh = if ez2 > 0.5_f64 * (ex2 + ez2) { "axial".clone() }
+                else if et2 > 0.7_f64 * ex2 { "torsion".clone() }
+                else if (er2 - et2).abs() < 0.25_f64 * ex2 { "bending".clone() }
+                else { "ovalization".clone() }
+            mshapes.push(sh)
+        }
         let metrics: Map<str, f64> = Map.new()
         metrics.insert("${spec.name}_mode1_hz".clone(), f1)
         if freqs.len() > 2u64 { metrics.insert("${spec.name}_mode3_hz".clone(), freqs[2]) }
@@ -653,8 +759,10 @@ pub fn run_tca_fea(spec: TcaFeaSpec, vtu_out: Option<str>) -> Result<TcaFeaResul
             throat_hoop_mpa: 0.0_f64, throat_axial_mpa: 0.0_f64, throat_closed_form_mpa: 0.0_f64, closed_form_rel_err: 0.0_f64,
             liner_fos_rt: 0.0_f64, jacket_fos_rt: 0.0_f64, neuber_strain_range: 0.0_f64,
             lcf_cycles: 0.0_f64, lcf_cycles_low: 0.0_f64, lcf_cycles_high: 0.0_f64,
+            max_liner_temp_k: 293.15_f64, max_jacket_temp_k: 293.15_f64, solidus_exceeded: false,
+            liner_fos_min: 0.0_f64, jacket_fos_min: 0.0_f64,
             bolt_sep_fos: 0.0_f64, bolt_stress_fos: 0.0_f64, bolt_slip_fos: 0.0_f64, bolt_preload_hot_n: 0.0_f64,
-            tvc_lug_vm_mpa: 0.0_f64, modal_freqs_hz: freqs, first_bending_hz: f1, metrics,
+            tvc_lug_vm_mpa: 0.0_f64, modal_freqs_hz: freqs, mode_shapes: mshapes, first_bending_hz: f1, metrics,
         })
     }
 
@@ -705,7 +813,16 @@ pub fn run_tca_fea(spec: TcaFeaSpec, vtu_out: Option<str>) -> Result<TcaFeaResul
         }
     }
 
-    // Apply Dirichlet BCs (symmetry planes + head_flange)
+    // Rotate rhs into cylindrical frame for symmetry_end nodes
+    for i in 0..nnode {
+        if has_rot[i] {
+            let fx = rhs[i * 3u64]; let fy = rhs[i * 3u64 + 1u64]
+            rhs[i * 3u64] = rot_c[i] * fx + rot_s[i] * fy
+            rhs[i * 3u64 + 1u64] = -rot_s[i] * fx + rot_c[i] * fy
+        }
+    }
+
+    // Apply Dirichlet BCs (cylindrical u_theta=0 on symmetry planes + head_flange or TVC ring)
     let fixed_dof = Vec.filled(ndof, false)
     if spec.mode != "bolted_tvc" {
         if s_sym0_opt is .Some(s0) {
@@ -717,7 +834,7 @@ pub fn run_tca_fea(spec: TcaFeaSpec, vtu_out: Option<str>) -> Result<TcaFeaResul
         if s_sym1_opt is .Some(s1) {
             for ei in 0..m.sets[s1].elems.len() {
                 let el = m.elements[m.sets[s1].elems[ei]]
-                for a in 0..el.nodes.len() { fixed_dof[el.nodes[a] * 3u64] = true }
+                for a in 0..el.nodes.len() { fixed_dof[el.nodes[a] * 3u64 + 1u64] = true }
             }
         }
         if s_flange_opt is .Some(sf) {
@@ -727,7 +844,17 @@ pub fn run_tca_fea(spec: TcaFeaSpec, vtu_out: Option<str>) -> Result<TcaFeaResul
             }
         }
     } else {
-        if s_flange_opt is .Some(sf) {
+        // Cantilevered from TVC gimbal mount ring (z in [-0.310, -0.280], r > 0.055)
+        let mc: u64 = 0
+        for ni in 0..nnode {
+            let p = m.nodes[ni]
+            let r = std.f64.sqrt(p[0] * p[0] + p[1] * p[1])
+            if p[2] >= -0.310_f64 && p[2] <= -0.280_f64 && r > 0.055_f64 {
+                fixed_dof[ni * 3u64] = true; fixed_dof[ni * 3u64 + 1u64] = true; fixed_dof[ni * 3u64 + 2u64] = true
+                mc += 1u64
+            }
+        }
+        if mc == 0u64 && s_flange_opt is .Some(sf) {
             for ei in 0..m.sets[sf].elems.len() {
                 let el = m.elements[m.sets[sf].elems[ei]]
                 for a in 0..el.nodes.len() {
@@ -761,7 +888,15 @@ pub fn run_tca_fea(spec: TcaFeaSpec, vtu_out: Option<str>) -> Result<TcaFeaResul
         }
     }
 
-    let (u, pcg_iters, eq_res, _) = solve_block3(amat, rhs.view_of(), ndof)
+    let (u_loc, pcg_iters, eq_res, _) = solve_block3(amat, rhs.view_of(), ndof)
+    let u = u_loc.clone()
+    for i in 0..nnode {
+        if has_rot[i] {
+            let ur = u_loc[i * 3u64]; let ut = u_loc[i * 3u64 + 1u64]
+            u[i * 3u64] = rot_c[i] * ur - rot_s[i] * ut
+            u[i * 3u64 + 1u64] = rot_s[i] * ur + rot_c[i] * ut
+        }
+    }
 
     // Post-process displacements & stresses
     let max_disp_m = 0.0_f64
@@ -803,7 +938,7 @@ pub fn run_tca_fea(spec: TcaFeaSpec, vtu_out: Option<str>) -> Result<TcaFeaResul
             let t_avg = t_sum / nn.to_f64()
             let e_pa = if is_liner { e_grcop(t_avg) } else { e_inconel(t_avg) }
             let nu = if is_liner { 0.34_f64 } else { 0.31_f64 }
-            let alpha = if is_liner { 16.5e-6_f64 } else { 12.8e-6_f64 }
+            let alpha = if is_liner { alpha_grcop(t_avg) } else { alpha_inconel(t_avg) }
             let st = crucible.elements.solid_stress(10u64, nn, coords, e_pa, nu, ue)
             let sxx = st.sxx; let syy = st.syy; let szz = st.szz
             if is_hot {
@@ -812,11 +947,11 @@ pub fn run_tca_fea(spec: TcaFeaSpec, vtu_out: Option<str>) -> Result<TcaFeaResul
             }
             let vm_pa = std.f64.sqrt(0.5_f64 * ((sxx - syy)*(sxx - syy) + (syy - szz)*(syy - szz) + (szz - sxx)*(szz - sxx)) + 3.0_f64 * (st.sxy*st.sxy + st.syz*st.syz + st.sxz*st.sxz))
             let vm_el_mpa = vm_pa * 1.0e-6_f64
-            if is_hot && is_liner {
-                // 3D J2 radial return mapping with temperature-dependent GRCop-42 yield
-                let sy_loc = if t_avg > 700.0_f64 { 190.0e6_f64 * (1.0_f64 - 0.15_f64 * ((t_avg - 700.0_f64) / 500.0_f64)) } else { 270.0e6_f64 - 80.0e6_f64 * ((t_avg - 300.0_f64) / 400.0_f64) }
-                let sy_s = if sy_loc > 90.0e6_f64 { sy_loc } else { 90.0e6_f64 }
-                let j2m = crucible.plasticity.J2Material { e_pa, nu, sigma_y0_pa: sy_s, h_iso_pa: 1.8e9_f64 }
+            if is_hot {
+                // 3D J2 radial return mapping with temperature-dependent yield on BOTH GRCop-42 liner & Inconel 625 jacket
+                let sy_loc = if is_liner { sy_grcop_mpa(t_avg) * 1.0e6_f64 } else { sy_inconel_mpa(t_avg) * 1.0e6_f64 }
+                let h_iso = if is_liner { 1.8e9_f64 } else { 2.5e9_f64 }
+                let j2m = crucible.plasticity.J2Material { e_pa, nu, sigma_y0_pa: sy_loc, h_iso_pa: h_iso }
                 let exx = (sxx - nu * (syy + szz)) / e_pa
                 let eyy = (syy - nu * (sxx + szz)) / e_pa
                 let ezz = (szz - nu * (sxx + syy)) / e_pa
@@ -890,9 +1025,36 @@ pub fn run_tca_fea(spec: TcaFeaSpec, vtu_out: Option<str>) -> Result<TcaFeaResul
         lcf_hi = coffin_manson_life(neuber_eps * 0.85_f64, 600.0e6_f64, e_hot, -0.085_f64, 0.42_f64, -0.58_f64)
     }
 
-    // Room-temperature yield FoS
-    let liner_fos = if liner_vm_max > 1.0e-6_f64 { 270.0_f64 / liner_vm_max } else { 99.0_f64 }
-    let jacket_fos = if jacket_vm_max > 1.0e-6_f64 { 460.0_f64 / jacket_vm_max } else { 99.0_f64 }
+    // Temperature-dependent nodal FoS(T_node) and solidus exceedance check
+    let is_liner_node = Vec.filled(nnode, false)
+    for ei in 0..m.sets[s_liner].elems.len() {
+        let el = m.elements[m.sets[s_liner].elems[ei]]
+        for a in 0..el.nn.to_u64() { is_liner_node[el.nodes[a]] = true }
+    }
+    let max_liner_temp = 0.0_f64
+    let max_jacket_temp = 0.0_f64
+    let liner_fos_min = 99.0_f64
+    let jacket_fos_min = 99.0_f64
+    for ni in 0..nnode {
+        let tn = t_node[ni]
+        let vmn = vm_node[ni]
+        if is_liner_node[ni] {
+            if tn > max_liner_temp { max_liner_temp = tn }
+            if vmn > 1.0e-6_f64 {
+                let f = sy_grcop_mpa(tn) / vmn
+                if f < liner_fos_min { liner_fos_min = f }
+            }
+        } else {
+            if tn > max_jacket_temp { max_jacket_temp = tn }
+            if vmn > 1.0e-6_f64 {
+                let f = sy_inconel_mpa(tn) / vmn
+                if f < jacket_fos_min { jacket_fos_min = f }
+            }
+        }
+    }
+    let solidus_exceeded = is_hot && (max_liner_temp > 1356.0_f64 || max_jacket_temp > 1563.0_f64)
+    let liner_fos = if is_hot { liner_fos_min } else if liner_vm_max > 1.0e-6_f64 { 270.0_f64 / liner_vm_max } else { 99.0_f64 }
+    let jacket_fos = if is_hot { jacket_fos_min } else if jacket_vm_max > 1.0e-6_f64 { 460.0_f64 / jacket_vm_max } else { 99.0_f64 }
 
     // NASA-STD-5020B bolted joint audit (12 x M8x1.25 A-286, At = 36.6 mm2, Sy_proof = 600 MPa)
     let bolt_sep_fos = 0.0_f64
@@ -928,10 +1090,49 @@ pub fn run_tca_fea(spec: TcaFeaSpec, vtu_out: Option<str>) -> Result<TcaFeaResul
     let verdict = "pass".clone()
     if spec.mode == "cold_proof" && (liner_fos < 1.5_f64 || jacket_fos < 1.5_f64) { verdict = "fail".clone() }
     if spec.mode == "bolted_tvc" && bolt_sep_fos < 1.5_f64 { verdict = "fail".clone() }
-    if is_hot && lcf_nom < 100.0_f64 { verdict = "fail".clone() }
+    if is_hot && solidus_exceeded {
+        verdict = "fail (MELT)".clone()
+    } else if is_hot && lcf_nom < 100.0_f64 {
+        verdict = "fail".clone()
+    }
 
     if vtu_out is .Some(vp) {
         write_fea_vtu(vp, m.clone(), u.view_of(), vm_node.view_of(), t_node.view_of())?
+    }
+    if tw_csv_out is .Some(twp) {
+        let tw_sb = "r_mm,s_r_mpa,s_theta_mpa,s_vm_mpa,material\n".clone()
+        for si in 0..2u64 {
+            let set_i = solid_sets[si]
+            let is_liner = (si == 0u64)
+            let mat_lbl = if is_liner { "GRCop-42".clone() } else { "Inconel-625".clone() }
+            for ei in 0..m.sets[set_i].elems.len() {
+                let el = m.elements[m.sets[set_i].elems[ei]]
+                let nn = el.nn.to_u64()
+                let coords: [f64; 30] = [0.0_f64; 30]; let ue: [f64; 30] = [0.0_f64; 30]
+                let xc = 0.0_f64; let yc = 0.0_f64; let zc = 0.0_f64; let t_sum = 0.0_f64
+                for a in 0..nn {
+                    let gn = el.nodes[a]; let p = m.nodes[gn]
+                    coords[a*3u64]=p[0]; coords[a*3u64+1u64]=p[1]; coords[a*3u64+2u64]=p[2]
+                    ue[a*3u64]=u[gn*3u64]; ue[a*3u64+1u64]=u[gn*3u64+1u64]; ue[a*3u64+2u64]=u[gn*3u64+2u64]
+                    xc += p[0]; yc += p[1]; zc += p[2]; t_sum += t_node[gn]
+                }
+                xc /= nn.to_f64(); yc /= nn.to_f64(); zc /= nn.to_f64()
+                if (zc + 0.20_f64).abs() > 0.004_f64 { continue }
+                let rc = std.f64.sqrt(xc*xc + yc*yc)
+                let th = std.f64.atan2(yc, xc)
+                if th > 0.06_f64 { continue }
+                let t_avg = t_sum / nn.to_f64()
+                let e_pa = if is_liner { e_grcop(t_avg) } else { e_inconel(t_avg) }
+                let nu = if is_liner { 0.34_f64 } else { 0.31_f64 }
+                let st = crucible.elements.solid_stress(10u64, nn, coords, e_pa, nu, ue)
+                let cth = xc / rc; let sth = yc / rc
+                let s_r = (st.sxx*cth*cth + st.syy*sth*sth + 2.0_f64*st.sxy*cth*sth) * 1.0e-6_f64
+                let s_t = (st.sxx*sth*sth + st.syy*cth*cth - 2.0_f64*st.sxy*cth*sth) * 1.0e-6_f64
+                let s_vm = st.vm * 1.0e-6_f64
+                tw_sb.push("${rc * 1000.0_f64},${s_r},${s_t},${s_vm},${mat_lbl}\n")
+            }
+        }
+        let _ = try { std.sys.Fs.write(twp, std.bytes.of_str(tw_sb))? } catch { _ => {} }
     }
 
     let metrics: Map<str, f64> = Map.new()
@@ -939,7 +1140,12 @@ pub fn run_tca_fea(spec: TcaFeaSpec, vtu_out: Option<str>) -> Result<TcaFeaResul
     metrics.insert("${spec.name}_jacket_vm_max_mpa".clone(), jacket_vm_max)
     metrics.insert("${spec.name}_liner_fos_rt".clone(), liner_fos)
     metrics.insert("${spec.name}_jacket_fos_rt".clone(), jacket_fos)
-    metrics.insert("${spec.name}_lcf_cycles".clone(), lcf_nom)
+    metrics.insert("${spec.name}_liner_fos_min".clone(), liner_fos_min)
+    metrics.insert("${spec.name}_jacket_fos_min".clone(), jacket_fos_min)
+    metrics.insert("${spec.name}_max_liner_temp_k".clone(), max_liner_temp)
+    metrics.insert("${spec.name}_max_jacket_temp_k".clone(), max_jacket_temp)
+    metrics.insert("${spec.name}_lcf_cycles".clone(), if solidus_exceeded { 0.0_f64 } else { lcf_nom })
+    metrics.insert("${spec.name}_throat_lcf_cycles".clone(), lcf_nom)
     metrics.insert("${spec.name}_bolt_sep_fos".clone(), bolt_sep_fos)
     metrics.insert("${spec.name}_tvc_lug_vm_mpa".clone(), tvc_lug_vm_max)
 
@@ -951,9 +1157,370 @@ pub fn run_tca_fea(spec: TcaFeaSpec, vtu_out: Option<str>) -> Result<TcaFeaResul
         throat_hoop_mpa: throat_hoop_max, throat_axial_mpa: throat_axial_max,
         throat_closed_form_mpa: closed_form_mpa, closed_form_rel_err: cf_rel_err,
         liner_fos_rt: liner_fos, jacket_fos_rt: jacket_fos,
-        neuber_strain_range: neuber_eps, lcf_cycles: lcf_nom, lcf_cycles_low: lcf_lo, lcf_cycles_high: lcf_hi,
+        neuber_strain_range: neuber_eps, lcf_cycles: if solidus_exceeded { 0.0_f64 } else { lcf_nom }, lcf_cycles_low: lcf_lo, lcf_cycles_high: lcf_hi,
+        max_liner_temp_k: max_liner_temp, max_jacket_temp_k: max_jacket_temp, solidus_exceeded,
+        liner_fos_min, jacket_fos_min,
         bolt_sep_fos, bolt_stress_fos, bolt_slip_fos, bolt_preload_hot_n: bolt_preload_hot,
         tvc_lug_vm_mpa: tvc_lug_vm_max,
-        modal_freqs_hz: Vec.new<f64>(), first_bending_hz: 0.0_f64, metrics,
+        modal_freqs_hz: Vec.new<f64>(), mode_shapes: Vec.new<str>(), first_bending_hz: 0.0_f64, metrics,
     })
+}
+
+fn rotate_ke_in_place(mut ke: [f64; 900], nn: u64, nodes: [u64; 10], has_rot: [bool], rot_c: [f64], rot_s: [f64]) {
+    let stride = nn * 3u64
+    // Left multiply rows of node a by R_a^T
+    for a in 0..nn {
+        let ga = nodes[a]
+        if !has_rot[ga] { continue }
+        let c = rot_c[ga]; let s = rot_s[ga]
+        let r0 = a * 3u64
+        for col in 0..stride {
+            let v0 = ke[r0 * stride + col]
+            let v1 = ke[(r0 + 1u64) * stride + col]
+            ke[r0 * stride + col] = c * v0 + s * v1
+            ke[(r0 + 1u64) * stride + col] = -s * v0 + c * v1
+        }
+    }
+    // Right multiply cols of node b by R_b
+    for b in 0..nn {
+        let gb = nodes[b]
+        if !has_rot[gb] { continue }
+        let c = rot_c[gb]; let s = rot_s[gb]
+        let c0 = b * 3u64
+        for row in 0..stride {
+            let v0 = ke[row * stride + c0]
+            let v1 = ke[row * stride + c0 + 1u64]
+            ke[row * stride + c0] = c * v0 + s * v1
+            ke[row * stride + c0 + 1u64] = -s * v0 + c * v1
+        }
+    }
+}
+
+fn tet10_midpoint(mut nodes: Vec<[f64; 3]>, mut edge_map: Map<u64, u64>, a: u64, b: u64) -> u64 {
+    let lo = if a < b { a } else { b }
+    let hi = if a < b { b } else { a }
+    let key = (lo << 32) | (hi & 0xffffffffu64)
+    match edge_map.lookup(key) {
+        .Some(idx) => idx,
+        .None => {
+            let pa = nodes[lo]; let pb = nodes[hi]
+            let idx = nodes.len()
+            nodes.push([0.5_f64 * (pa[0] + pb[0]), 0.5_f64 * (pa[1] + pb[1]), 0.5_f64 * (pa[2] + pb[2])])
+            edge_map.insert(key, idx)
+            idx
+        }
+    }
+}
+
+fn append_oriented_tet10(
+    mut nodes: Vec<[f64; 3]>, mut edge_map: Map<u64, u64>,
+    mut tets: Vec<[u64; 10]>, mut tet_mat: Vec<u64>, mat_id: u64,
+    a0: u64, b0: u64, c0: u64, d0: u64,
+) {
+    let pa = nodes[a0]; let pb = nodes[b0]; let pc = nodes[c0]; let pd = nodes[d0]
+    let ax = pb[0]-pa[0]; let ay = pb[1]-pa[1]; let az = pb[2]-pa[2]
+    let bx = pc[0]-pa[0]; let by = pc[1]-pa[1]; let bz = pc[2]-pa[2]
+    let cx = pd[0]-pa[0]; let cy = pd[1]-pa[1]; let cz = pd[2]-pa[2]
+    let det = ax*(by*cz - bz*cy) - ay*(bx*cz - bz*cx) + az*(bx*cy - by*cx)
+    let v0 = a0; let v1 = b0; let v2 = if det >= 0.0_f64 { c0 } else { d0 }; let v3 = if det >= 0.0_f64 { d0 } else { c0 }
+    let m01 = tet10_midpoint(mut nodes, mut edge_map, v0, v1)
+    let m12 = tet10_midpoint(mut nodes, mut edge_map, v1, v2)
+    let m20 = tet10_midpoint(mut nodes, mut edge_map, v2, v0)
+    let m03 = tet10_midpoint(mut nodes, mut edge_map, v0, v3)
+    let m13 = tet10_midpoint(mut nodes, mut edge_map, v1, v3)
+    let m23 = tet10_midpoint(mut nodes, mut edge_map, v2, v3)
+    tets.push([v0, v1, v2, v3, m01, m12, m20, m03, m13, m23])
+    tet_mat.push(mat_id)
+}
+
+fn assemble_lame_rhs(
+    ndof: u64, nnode: u64, nodes: [[f64; 3]], inner_tris: [[u64; 6]], outer_tris: [[u64; 6]],
+    has_rot: [bool], rot_c: [f64], rot_s: [f64], p_in_pa: f64, p_out_pa: f64,
+) -> Vec<f64> {
+    let gp: [[f64; 3]; 3] = [
+        [1.0_f64/6.0_f64, 1.0_f64/6.0_f64, 1.0_f64/6.0_f64],
+        [2.0_f64/3.0_f64, 1.0_f64/6.0_f64, 1.0_f64/6.0_f64],
+        [1.0_f64/6.0_f64, 2.0_f64/3.0_f64, 1.0_f64/6.0_f64],
+    ]
+    let f = Vec.filled(ndof, 0.0_f64)
+    if p_in_pa != 0.0_f64 {
+        for ti in 0..inner_tris.len() {
+            let tr = inner_tris[ti]
+            let coords: [f64; 24] = [0.0_f64; 24]
+            for a in 0..6u64 { let p = nodes[tr[a]]; coords[a*3u64]=p[0]; coords[a*3u64+1u64]=p[1]; coords[a*3u64+2u64]=p[2] }
+            for q in 0..3u64 {
+                let fe = crucible.elements.face_eval(6u64, 6u64, coords, gp[q][0], gp[q][1])
+                let xm = (coords[0]+coords[3]+coords[6])/3.0_f64; let ym = (coords[1]+coords[4]+coords[7])/3.0_f64
+                let rm = std.f64.sqrt(xm*xm + ym*ym)
+                let nx = xm / rm; let ny = ym / rm
+                let fm = p_in_pa * gp[q][2] * fe.dA
+                for a in 0..6u64 { f[tr[a]*3u64] += fe.n[a]*fm*nx; f[tr[a]*3u64+1u64] += fe.n[a]*fm*ny }
+            }
+        }
+    }
+    if p_out_pa != 0.0_f64 {
+        for ti in 0..outer_tris.len() {
+            let tr = outer_tris[ti]
+            let coords: [f64; 24] = [0.0_f64; 24]
+            for a in 0..6u64 { let p = nodes[tr[a]]; coords[a*3u64]=p[0]; coords[a*3u64+1u64]=p[1]; coords[a*3u64+2u64]=p[2] }
+            for q in 0..3u64 {
+                let fe = crucible.elements.face_eval(6u64, 6u64, coords, gp[q][0], gp[q][1])
+                let xm = (coords[0]+coords[3]+coords[6])/3.0_f64; let ym = (coords[1]+coords[4]+coords[7])/3.0_f64
+                let rm = std.f64.sqrt(xm*xm + ym*ym)
+                let nx = -xm / rm; let ny = -ym / rm
+                let fm = p_out_pa * gp[q][2] * fe.dA
+                for a in 0..6u64 { f[tr[a]*3u64] += fe.n[a]*fm*nx; f[tr[a]*3u64+1u64] += fe.n[a]*fm*ny }
+            }
+        }
+    }
+    for i in 0..nnode {
+        if has_rot[i] {
+            let fx = f[i*3u64]; let fy = f[i*3u64+1u64]
+            f[i*3u64] = rot_c[i]*fx + rot_s[i]*fy
+            f[i*3u64+1u64] = -rot_s[i]*fx + rot_c[i]*fy
+        }
+    }
+    f
+}
+
+fn solve_lame_case(
+    amat: linalg.Csr, fixed_dof: [bool], ndof: u64, nnode: u64, nodes: [[f64; 3]],
+    inner_tris: [[u64; 6]], outer_tris: [[u64; 6]], has_rot: [bool], rot_c: [f64], rot_s: [f64],
+    p_in_pa: f64, p_out_pa: f64,
+) -> (Vec<f64>, Vec<f64>) needs { std.tasks.Tasks } {
+    let f_orig = assemble_lame_rhs(ndof, nnode, nodes, inner_tris, outer_tris, has_rot, rot_c, rot_s, p_in_pa, p_out_pa)
+    let rhs_s = f_orig.clone()
+    for d in 0..ndof { if fixed_dof[d] { rhs_s[d] = 0.0_f64 } }
+    let (u_loc, _, _, _) = solve_block3_tol(amat, rhs_s.view_of(), ndof, 1.0e-10_f64)
+    let u_glob = u_loc.clone()
+    for i in 0..nnode {
+        if has_rot[i] {
+            let ur = u_loc[i*3u64]; let ut = u_loc[i*3u64+1u64]
+            u_glob[i*3u64] = rot_c[i]*ur - rot_s[i]*ut
+            u_glob[i*3u64+1u64] = rot_s[i]*ur + rot_c[i]*ut
+        }
+    }
+    (u_loc, u_glob)
+}
+
+pub struct BimetallicVvResult {
+    pub passed: bool,
+    pub ratio_actual: f64,
+    pub ratio_expected: f64,
+    pub st_cu_mpa: f64,
+    pub st_inc_mpa: f64,
+    pub eq_rel_err: f64,
+    pub superpos_rel_err: f64,
+}
+
+// Analytical 3D Tet10 30-deg bimetallic thick-walled cylinder (Lame) + superposition benchmark
+pub fn run_bimetallic_lame_vv() -> BimetallicVvResult needs { std.tasks.Tasks } {
+    let nr_cu: u64 = 2
+    let nr_inc: u64 = 3
+    let nr = nr_cu + nr_inc
+    let nt: u64 = 6
+    let nz: u64 = 1
+    let th_max = PI / 6.0_f64
+    let z_len = 0.010_f64
+
+    let nodes = Vec.new<[f64; 3]>()
+    let edge_map = Map.new<u64, u64>()
+    let gidx = Vec.filled((nr + 1u64) * (nt + 1u64) * (nz + 1u64), 0u64)
+    for iz in 0..=nz {
+        let z = (iz.to_f64() / nz.to_f64()) * z_len
+        for it in 0..=nt {
+            let th = (it.to_f64() / nt.to_f64()) * th_max
+            let ct = std.f64.cos(th); let st = std.f64.sin(th)
+            for ir in 0..=nr {
+                let r = if ir <= nr_cu {
+                    0.056_f64 + (ir.to_f64() / nr_cu.to_f64()) * 0.001_f64
+                } else {
+                    0.057_f64 + ((ir - nr_cu).to_f64() / nr_inc.to_f64()) * 0.003_f64
+                }
+                let idx = nodes.len()
+                nodes.push([r * ct, r * st, z])
+                gidx[(iz * (nt + 1u64) + it) * (nr + 1u64) + ir] = idx
+            }
+        }
+    }
+    let tets = Vec.new<[u64; 10]>()
+    let tet_mat = Vec.new<u64>()
+    let inner_tris = Vec.new<[u64; 6]>()
+    let outer_tris = Vec.new<[u64; 6]>()
+    for iz in 0..nz {
+        for it in 0..nt {
+            for ir in 0..nr {
+                let mid = if ir < nr_cu { 0u64 } else { 1u64 }
+                let n000 = gidx[(iz * (nt + 1u64) + it) * (nr + 1u64) + ir]
+                let n100 = gidx[(iz * (nt + 1u64) + it) * (nr + 1u64) + ir + 1u64]
+                let n010 = gidx[(iz * (nt + 1u64) + it + 1u64) * (nr + 1u64) + ir]
+                let n110 = gidx[(iz * (nt + 1u64) + it + 1u64) * (nr + 1u64) + ir + 1u64]
+                let n001 = gidx[((iz + 1u64) * (nt + 1u64) + it) * (nr + 1u64) + ir]
+                let n101 = gidx[((iz + 1u64) * (nt + 1u64) + it) * (nr + 1u64) + ir + 1u64]
+                let n011 = gidx[((iz + 1u64) * (nt + 1u64) + it + 1u64) * (nr + 1u64) + ir]
+                let n111 = gidx[((iz + 1u64) * (nt + 1u64) + it + 1u64) * (nr + 1u64) + ir + 1u64]
+                // 6-tet decomposition of hex
+                append_oriented_tet10(mut nodes, mut edge_map, mut tets, mut tet_mat, mid, n000, n100, n110, n111)
+                append_oriented_tet10(mut nodes, mut edge_map, mut tets, mut tet_mat, mid, n000, n110, n010, n111)
+                append_oriented_tet10(mut nodes, mut edge_map, mut tets, mut tet_mat, mid, n000, n010, n011, n111)
+                append_oriented_tet10(mut nodes, mut edge_map, mut tets, mut tet_mat, mid, n000, n011, n001, n111)
+                append_oriented_tet10(mut nodes, mut edge_map, mut tets, mut tet_mat, mid, n000, n001, n101, n111)
+                append_oriented_tet10(mut nodes, mut edge_map, mut tets, mut tet_mat, mid, n000, n101, n100, n111)
+                if ir == 0u64 {
+                    let m_00_01 = tet10_midpoint(mut nodes, mut edge_map, n000, n010)
+                    let m_01_11 = tet10_midpoint(mut nodes, mut edge_map, n010, n011)
+                    let m_11_00 = tet10_midpoint(mut nodes, mut edge_map, n011, n000)
+                    let m_11_10 = tet10_midpoint(mut nodes, mut edge_map, n011, n001)
+                    let m_10_00 = tet10_midpoint(mut nodes, mut edge_map, n001, n000)
+                    inner_tris.push([n000, n010, n011, m_00_01, m_01_11, m_11_00])
+                    inner_tris.push([n000, n011, n001, m_11_00, m_11_10, m_10_00])
+                }
+                if ir + 1u64 == nr {
+                    let m_00_01 = tet10_midpoint(mut nodes, mut edge_map, n100, n110)
+                    let m_01_11 = tet10_midpoint(mut nodes, mut edge_map, n110, n111)
+                    let m_11_00 = tet10_midpoint(mut nodes, mut edge_map, n111, n100)
+                    let m_11_10 = tet10_midpoint(mut nodes, mut edge_map, n111, n101)
+                    let m_10_00 = tet10_midpoint(mut nodes, mut edge_map, n101, n100)
+                    outer_tris.push([n100, n110, n111, m_00_01, m_01_11, m_11_00])
+                    outer_tris.push([n100, n111, n101, m_11_00, m_11_10, m_10_00])
+                }
+            }
+        }
+    }
+
+    let nnode = nodes.len()
+    let ndof = nnode * 3u64
+    let has_rot = Vec.filled(nnode, false)
+    let rot_c = Vec.filled(nnode, 1.0_f64)
+    let rot_s = Vec.filled(nnode, 0.0_f64)
+    let fixed_dof = Vec.filled(ndof, false)
+
+    for i in 0..nnode {
+        let p = nodes[i]
+        let r = std.f64.sqrt(p[0]*p[0] + p[1]*p[1])
+        let th = std.f64.atan2(p[1], p[0])
+        if th.abs() < 1.0e-5_f64 {
+            fixed_dof[i * 3u64 + 1u64] = true
+        } else if (th - th_max).abs() < 1.0e-5_f64 {
+            has_rot[i] = true
+            rot_c[i] = p[0] / r
+            rot_s[i] = p[1] / r
+            fixed_dof[i * 3u64 + 1u64] = true
+        }
+        if p[2].abs() < 1.0e-6_f64 || (p[2] - z_len).abs() < 1.0e-6_f64 {
+            fixed_dof[i * 3u64 + 2u64] = true
+        }
+    }
+
+    let adj = Vec.with_capacity<Vec<u64>>(ndof)
+    for k in 0..ndof { let r = Vec.new<u64>(); r.push(k); adj.push(r) }
+    for ei in 0..tets.len() {
+        let el = tets[ei]
+        for a in 0..10u64 {
+            for b in 0..10u64 {
+                for da in 0..3u64 { for db in 0..3u64 { adj[el[a]*3u64 + da].push(el[b]*3u64 + db) } }
+            }
+        }
+    }
+    let amat_orig = linalg.build_csr_from_rows(ndof, ndof, mut adj)
+    for ei in 0..tets.len() {
+        let el = tets[ei]
+        let e_pa = if tet_mat[ei] == 0u64 { 118.0e9_f64 } else { 208.0e9_f64 }
+        let nu = if tet_mat[ei] == 0u64 { 0.34_f64 } else { 0.31_f64 }
+        let coords: [f64; 30] = [0.0_f64; 30]
+        for a in 0..10u64 { let p = nodes[el[a]]; coords[a*3u64]=p[0]; coords[a*3u64+1u64]=p[1]; coords[a*3u64+2u64]=p[2] }
+        let ke: [f64; 900] = [0.0_f64; 900]
+        let (ok_e, _) = crucible.elements.solid_stiffness(10u64, 10u64, coords, e_pa, nu, mut ke)
+        if ok_e {
+            rotate_ke_in_place(mut ke, 10u64, el, has_rot.view_of(), rot_c.view_of(), rot_s.view_of())
+            for a in 0..10u64 {
+                for b in 0..10u64 {
+                    for da in 0..3u64 {
+                        for db in 0..3u64 {
+                            linalg.csr_add(mut amat_orig, el[a]*3u64 + da, el[b]*3u64 + db, ke[(a*3u64+da)*30u64 + (b*3u64+db)])
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Build SPD matrix with Dirichlet BCs
+    let amat = linalg.Csr { nrows: amat_orig.nrows, ncols: amat_orig.ncols, row_ptr: amat_orig.row_ptr.clone(), col_idx: amat_orig.col_idx.clone(), vals: amat_orig.vals.clone() }
+    for d in 0..ndof {
+        let r0 = amat.row_ptr[d]; let r1 = amat.row_ptr[d + 1u64]
+        if fixed_dof[d] {
+            for p in r0..r1 { if amat.col_idx[p] == d { amat.vals[p] = 1.0e11_f64 } else { amat.vals[p] = 0.0_f64 } }
+        } else {
+            for p in r0..r1 { if fixed_dof[amat.col_idx[p]] { amat.vals[p] = 0.0_f64 } }
+        }
+    }
+
+    let (u_45_loc, u_45) = solve_lame_case(amat, fixed_dof.view_of(), ndof, nnode, nodes.view_of(), inner_tris.view_of(), outer_tris.view_of(), has_rot.view_of(), rot_c.view_of(), rot_s.view_of(), 45.0e5_f64, 0.0_f64)
+    let (_, u_0_120) = solve_lame_case(amat, fixed_dof.view_of(), ndof, nnode, nodes.view_of(), inner_tris.view_of(), outer_tris.view_of(), has_rot.view_of(), rot_c.view_of(), rot_s.view_of(), 0.0_f64, 120.0e5_f64)
+    let (_, u_45_120) = solve_lame_case(amat, fixed_dof.view_of(), ndof, nnode, nodes.view_of(), inner_tris.view_of(), outer_tris.view_of(), has_rot.view_of(), rot_c.view_of(), rot_s.view_of(), 45.0e5_f64, 120.0e5_f64)
+
+    // Global reaction equilibrium check: sum(R_react + F_load) = sum(K_orig * u_loc) = 0
+    let f_45 = assemble_lame_rhs(ndof, nnode, nodes.view_of(), inner_tris.view_of(), outer_tris.view_of(), has_rot.view_of(), rot_c.view_of(), rot_s.view_of(), 45.0e5_f64, 0.0_f64)
+    let ku = linalg.matvec(amat_orig, u_45_loc.view_of())
+    let sum_rx = 0.0_f64; let sum_ry = 0.0_f64; let sum_rz = 0.0_f64; let f_l1 = 0.0_f64
+    for i in 0..nnode {
+        let kx_l = ku[i*3u64]; let ky_l = ku[i*3u64+1u64]; let kz_l = ku[i*3u64+2u64]
+        let kx_g = if has_rot[i] { rot_c[i]*kx_l - rot_s[i]*ky_l } else { kx_l }
+        let ky_g = if has_rot[i] { rot_s[i]*kx_l + rot_c[i]*ky_l } else { ky_l }
+        let fx_g = if has_rot[i] { rot_c[i]*f_45[i*3u64] - rot_s[i]*f_45[i*3u64+1u64] } else { f_45[i*3u64] }
+        let fy_g = if has_rot[i] { rot_s[i]*f_45[i*3u64] + rot_c[i]*f_45[i*3u64+1u64] } else { f_45[i*3u64+1u64] }
+        sum_rx += kx_g; sum_ry += ky_g; sum_rz += kz_l
+        f_l1 += fx_g.abs() + fy_g.abs() + f_45[i*3u64+2u64].abs()
+    }
+    let eq_rel_err = std.f64.sqrt(sum_rx*sum_rx + sum_ry*sum_ry + sum_rz*sum_rz) / (if f_l1 > 1.0e-12_f64 { f_l1 } else { 1.0_f64 })
+
+    // Superposition error: ||u(45/120) - (u(45/0) + u(0/120))|| / ||u(45/120)||
+    let sp_num = 0.0_f64; let sp_den = 0.0_f64
+    for d in 0..ndof {
+        let diff = u_45_120[d] - (u_45[d] + u_0_120[d])
+        sp_num += diff * diff
+        sp_den += u_45_120[d] * u_45_120[d]
+    }
+    let superpos_rel_err = std.f64.sqrt(sp_num / (if sp_den > 1.0e-30_f64 { sp_den } else { 1.0_f64 }))
+
+    // Evaluate interface hoop stress in GRCop-42 (r ~ 56.5-57 mm) vs Inconel 625 (r ~ 57-58 mm)
+    let f_tot_r = 0.0_f64
+    for i in 0..nnode {
+        let p = nodes[i]; let r = std.f64.sqrt(p[0]*p[0]+p[1]*p[1])
+        let fx = if has_rot[i] { rot_c[i]*f_45[i*3u64] - rot_s[i]*f_45[i*3u64+1u64] } else { f_45[i*3u64] }
+        let fy = if has_rot[i] { rot_s[i]*f_45[i*3u64] + rot_c[i]*f_45[i*3u64+1u64] } else { f_45[i*3u64+1u64] }
+        f_tot_r += (fx * p[0] + fy * p[1]) / r
+    }
+    let ur_ri = u_45[0] // node 0 is at (0.056, 0, 0)
+    let st_cu_sum = 0.0_f64; let cu_cnt: u64 = 0
+    let st_inc_sum = 0.0_f64; let inc_cnt: u64 = 0
+    for ei in 0..tets.len() {
+        let el = tets[ei]
+        let e_pa = if tet_mat[ei] == 0u64 { 118.0e9_f64 } else { 208.0e9_f64 }
+        let nu = if tet_mat[ei] == 0u64 { 0.34_f64 } else { 0.31_f64 }
+        let coords: [f64; 30] = [0.0_f64; 30]; let ue: [f64; 30] = [0.0_f64; 30]
+        let xc = 0.0_f64; let yc = 0.0_f64
+        for a in 0..10u64 {
+            let p = nodes[el[a]]; coords[a*3u64]=p[0]; coords[a*3u64+1u64]=p[1]; coords[a*3u64+2u64]=p[2]
+            ue[a*3u64]=u_45[el[a]*3u64]; ue[a*3u64+1u64]=u_45[el[a]*3u64+1u64]; ue[a*3u64+2u64]=u_45[el[a]*3u64+2u64]
+            xc += p[0]; yc += p[1]
+        }
+        xc /= 10.0_f64; yc /= 10.0_f64
+        let rc = std.f64.sqrt(xc*xc + yc*yc)
+        let st = crucible.elements.solid_stress(10u64, 10u64, coords, e_pa, nu, ue)
+        let cth = xc / rc; let sth = yc / rc
+        let s_hoop = (st.sxx*sth*sth + st.syy*cth*cth - 2.0_f64*st.sxy*cth*sth) * 1.0e-6_f64
+        if tet_mat[ei] == 0u64 && rc > 0.0564_f64 { st_cu_sum += s_hoop; cu_cnt += 1u64 }
+        if tet_mat[ei] == 1u64 && rc < 0.0582_f64 { st_inc_sum += s_hoop; inc_cnt += 1u64 }
+    }
+    let st_cu_mpa = if cu_cnt > 0u64 { st_cu_sum / cu_cnt.to_f64() } else { 0.0_f64 }
+    let st_inc_mpa = if inc_cnt > 0u64 { st_inc_sum / inc_cnt.to_f64() } else { 0.0_f64 }
+    let ratio_actual = if st_cu_mpa.abs() > 1.0e-6_f64 { st_inc_mpa / st_cu_mpa } else { 0.0_f64 }
+    let ratio_expected = 208.0_f64 / 118.0_f64
+    let ratio_err = (ratio_actual - ratio_expected).abs() / ratio_expected
+    let cu_err = (st_cu_mpa - 41.28_f64).abs() / 41.28_f64
+    let inc_err = (st_inc_mpa - 71.50_f64).abs() / 71.50_f64
+    let passed = ratio_err <= 0.02_f64 && cu_err <= 0.02_f64 && inc_err <= 0.02_f64 && eq_rel_err < 0.001_f64 && superpos_rel_err < 1.0e-4_f64
+    BimetallicVvResult { passed, ratio_actual, ratio_expected, st_cu_mpa, st_inc_mpa, eq_rel_err, superpos_rel_err }
 }

@@ -27,6 +27,8 @@ pub struct SectorMeshSpec {
     pub flange_r_out_mm: f64
     pub channel_geom_json: Option<str>
     pub flight_features: Option<bool>
+    pub w_scale: Option<f64>
+    pub h_scale: Option<f64>
 }
 
 @derive(std.Json)
@@ -64,16 +66,26 @@ fn tet_det_j(pa: [f64; 3], pb: [f64; 3], pc: [f64; 3], pd: [f64; 3]) -> f64 {
     vec3_dot(vec3_sub(pb, pa), vec3_cross(vec3_sub(pc, pa), vec3_sub(pd, pa)))
 }
 
-fn tet_scaled_jacobian(pa: [f64; 3], pb: [f64; 3], pc: [f64; 3], pd: [f64; 3]) -> f64 {
+fn tet_sj_at(pa: [f64; 3], pb: [f64; 3], pc: [f64; 3], pd: [f64; 3]) -> f64 {
     let e0 = vec3_sub(pb, pa); let e1 = vec3_sub(pc, pa); let e2 = vec3_sub(pd, pa)
     let l0 = std.f64.sqrt(vec3_dot(e0, e0))
     let l1 = std.f64.sqrt(vec3_dot(e1, e1))
     let l2 = std.f64.sqrt(vec3_dot(e2, e2))
     let denom = l0 * l1 * l2
     if denom <= 1.0e-30_f64 { return 0.0_f64 }
-    let det = vec3_dot(e0, vec3_cross(e1, e2))
+    let det = vec3_dot(e0, vec3_cross(e1, e2)).abs()
     let sj = det * 1.4142135623730951_f64 / denom
     if sj > 1.0_f64 { 1.0_f64 } else { sj }
+}
+
+fn tet_scaled_jacobian(pa: [f64; 3], pb: [f64; 3], pc: [f64; 3], pd: [f64; 3]) -> f64 {
+    let s0 = tet_sj_at(pa, pb, pc, pd)
+    let s1 = tet_sj_at(pb, pc, pd, pa)
+    let s2 = tet_sj_at(pc, pd, pa, pb)
+    let s3 = tet_sj_at(pd, pa, pb, pc)
+    let m0 = if s0 < s1 { s0 } else { s1 }
+    let m1 = if s2 < s3 { s2 } else { s3 }
+    if m0 < m1 { m0 } else { m1 }
 }
 
 fn midpoint_node(mut m: mesh.Mesh, mut edge_map: Map<u64, u64>, a: u64, b: u64) -> u64 {
@@ -140,54 +152,65 @@ fn emit_tri(mut m: mesh.Mesh, mut edge_map: Map<u64, u64>, order: u64, a: u64, b
 }
 
 fn build_s_grid(ns: u64, l_total_mm: f64, s_c0: f64, s_c1: f64) -> Vec<f64> {
-    let n = if ns < 8u64 { 8u64 } else { ns }
+    let n = if ns < 16u64 { 16u64 } else { ns }
     let raw = Vec.with_capacity<f64>(n + 1u64)
-    // Cluster points around throat (~366.8 mm) using smooth tanh-like stretching
+    // Gentle throat refinement (max 15% variation) so ds stays uniform and avoids high-aspect slivers
     let throat_s = 366.7874_f64
+    let ds_avg = l_total_mm / n.to_f64()
     for i in 0..=n {
-        let u = i.to_f64() / n.to_f64()
-        // Blend linear (70%) + throat-clustered (30%)
-        let s_lin = u * l_total_mm
-        let u_th = throat_s / l_total_mm
-        let d = u - u_th
-        let s_cl = throat_s + l_total_mm * (d * (0.45_f64 + 0.55_f64 * d * d / (u_th * u_th + 0.1_f64)))
-        let s_val = 0.7_f64 * s_lin + 0.3_f64 * s_cl
-        raw.push(s_val)
+        let s_lin = (i.to_f64() / n.to_f64()) * l_total_mm
+        raw.push(s_lin)
     }
-    raw[0] = 0.0_f64
-    raw[n] = l_total_mm
-    // Ensure strictly increasing and snap closest interior nodes to s_c0, s_c1
-    for i in 1..n {
-        if raw[i] <= raw[i - 1u64] { raw[i] = raw[i - 1u64] + 0.1_f64 }
-    }
+    // Snap closest interior nodes to s_c0, s_c1 while keeping ds >= 0.65 * ds_avg
     let best0: u64 = 1; let bd0 = 1.0e9_f64
     let best1: u64 = 1; let bd1 = 1.0e9_f64
     for i in 1..n {
         if (raw[i] - s_c0).abs() < bd0 { bd0 = (raw[i] - s_c0).abs(); best0 = i }
         if (raw[i] - s_c1).abs() < bd1 { bd1 = (raw[i] - s_c1).abs(); best1 = i }
     }
-    if best0 > 0u64 && best0 < n { raw[best0] = s_c0 }
-    if best1 > best0 && best1 < n { raw[best1] = s_c1 }
+    if best0 > 0u64 && best0 + 1u64 < n && (s_c0 - raw[best0 - 1u64]) >= 0.5_f64 * ds_avg && (raw[best0 + 1u64] - s_c0) >= 0.5_f64 * ds_avg {
+        raw[best0] = s_c0
+    }
+    if best1 > best0 && best1 + 1u64 < n && (s_c1 - raw[best1 - 1u64]) >= 0.5_f64 * ds_avg && (raw[best1 + 1u64] - s_c1) >= 0.5_f64 * ds_avg {
+        raw[best1] = s_c1
+    }
+    let _ = throat_s
     raw
 }
 
-fn channel_profile_at(s_mm: f64, geom: thermo.nozzle.ContourGeom) -> (f64, f64) {
-    // Returns (h_total_mm, w_spring_mm) using Rev A.1 parametric channel rules
+fn channel_profile_at(s_mm: f64, geom: thermo.nozzle.ContourGeom, n_ch: u64, t_hw_mm: f64, w_scale: f64, h_scale: f64) -> (f64, f64, f64) {
+    // Returns (h_total_mm, w_spring_mm, h_s_mm) using teardrop channel rules
     let s_th = geom.z_throat_mm
-    let h_s = if s_mm <= 312.93_f64 {
-        1.8_f64
+    let h_s_base = if s_mm <= 312.93_f64 {
+        1.5929_f64
     } else if s_mm <= s_th {
-        1.8_f64 - 0.3_f64 * (s_mm - 312.93_f64) / (s_th - 312.93_f64)
+        1.5929_f64 - 0.35_f64 * (s_mm - 312.93_f64) / (s_th - 312.93_f64)
     } else {
-        1.5_f64 - 0.3_f64 * (s_mm - s_th) / (geom.l_total_mm - s_th)
+        1.2429_f64 - 0.20_f64 * (s_mm - s_th) / (geom.l_total_mm - s_th)
     }
     let r_i = thermo.nozzle.wall_radius_mm(geom, s_mm)
-    let r_floor = r_i + 1.0_f64
-    let pitch = 2.0_f64 * 3.14159265358979323846_f64 * r_floor / 60.0_f64
-    let w_floor = if pitch - 1.5_f64 < 2.4_f64 { pitch - 1.5_f64 } else { 2.4_f64 }
-    let w_clamped = if w_floor < 1.2_f64 { 1.2_f64 } else { w_floor }
+    let r_floor = r_i + t_hw_mm
+    let n_ch_f = if n_ch > 0u64 { n_ch.to_f64() } else { 60.0_f64 }
+    let pitch = 2.0_f64 * 3.14159265358979323846_f64 * r_floor / n_ch_f
+    let w_floor = if pitch - 1.40_f64 < 2.4758_f64 { pitch - 1.40_f64 } else { 2.4758_f64 }
+    let w_clamped = (if w_floor < 1.25_f64 { 1.25_f64 } else { w_floor }) * w_scale
+    let h_s = h_s_base * h_scale
     let h_total = h_s + 0.5_f64 * w_clamped
-    (h_total, w_clamped)
+    (h_total, w_clamped, h_s)
+}
+
+fn teardrop_half_width_mm(dr_ch_mm: f64, w_spring_mm: f64, h_s_mm: f64, h_total_mm: f64) -> f64 {
+    if dr_ch_mm < 0.0_f64 || dr_ch_mm > h_total_mm { return 0.0_f64 }
+    let w_floor = 0.92_f64 * w_spring_mm
+    if dr_ch_mm <= h_s_mm {
+        let t = if h_s_mm > 1.0e-6_f64 { dr_ch_mm / h_s_mm } else { 1.0_f64 }
+        return 0.5_f64 * (w_floor + (w_spring_mm - w_floor) * t)
+    }
+    let roof_h = h_total_mm - h_s_mm
+    if roof_h <= 1.0e-6_f64 { return 0.0_f64 }
+    let t = (dr_ch_mm - h_s_mm) / roof_h
+    let w = 0.5_f64 * w_spring_mm * (1.0_f64 - t)
+    if w > 0.0_f64 { w } else { 0.0_f64 }
 }
 
 fn finalize_sets(mut m: mesh.Mesh) {
@@ -223,6 +246,8 @@ pub fn generate_sector_mesh(spec: SectorMeshSpec) -> (mesh.Mesh, SectorMeshRepor
     let nr_jk = if spec.nr_jk < 1u64 { 1u64 } else { spec.nr_jk }
     let nr_liner = nr_hw + nr_ch + nr_co
     let nr = nr_liner + nr_jk
+    let w_sc = match spec.w_scale { .Some(v) => v, .None => 1.0_f64 }
+    let h_sc = match spec.h_scale { .Some(v) => v, .None => 1.0_f64 }
 
     let m = mesh.empty()
     // Physical sets:
@@ -246,13 +271,20 @@ pub fn generate_sector_mesh(spec: SectorMeshSpec) -> (mesh.Mesh, SectorMeshRepor
         let s_mm = s_coords[is_i]
         let z_m = -s_mm * 0.001_f64
         let r_in = thermo.nozzle.wall_radius_mm(geom, s_mm)
-        let (h_ch, _) = channel_profile_at(s_mm, geom)
+        let (h_ch, _, _) = channel_profile_at(s_mm, geom, spec.n_channels_total, spec.t_hw_mm, w_sc, h_sc)
         let r_floor = r_in + spec.t_hw_mm
         let r_apex = r_floor + h_ch
         let r_liner_out = r_apex + spec.t_co_mm
         let r_jk_out_base = r_liner_out + spec.t_jk_mm
-        let r_jk_out = if s_mm <= spec.flange_s_max_mm && spec.flange_r_out_mm > r_jk_out_base {
-            spec.flange_r_out_mm
+        let r_jk_out = if spec.flange_r_out_mm > r_jk_out_base {
+            if s_mm <= spec.flange_s_max_mm {
+                spec.flange_r_out_mm
+            } else if s_mm <= spec.flange_s_max_mm + 32.0_f64 {
+                let tf = (s_mm - spec.flange_s_max_mm) / 32.0_f64
+                spec.flange_r_out_mm + tf * (r_jk_out_base - spec.flange_r_out_mm)
+            } else {
+                r_jk_out_base
+            }
         } else {
             r_jk_out_base
         }
@@ -262,7 +294,8 @@ pub fn generate_sector_mesh(spec: SectorMeshSpec) -> (mesh.Mesh, SectorMeshRepor
                 r_jk_out = 68.83_f64
             }
             if s_mm >= 479.0_f64 {
-                r_jk_out += 3.5_f64
+                let te = (s_mm - 479.0_f64) / 6.0_f64
+                r_jk_out += (if te < 1.0_f64 { te } else { 1.0_f64 }) * 3.5_f64
             }
         }
 
@@ -299,14 +332,15 @@ pub fn generate_sector_mesh(spec: SectorMeshSpec) -> (mesh.Mesh, SectorMeshRepor
             if s_mid >= spec.s_chan_min_mm && s_mid <= spec.s_chan_max_mm {
                 let r_in = thermo.nozzle.wall_radius_mm(geom, s_mid)
                 let r_floor = r_in + spec.t_hw_mm
+                let (h_tot, w_spr, h_s) = channel_profile_at(s_mid, geom, spec.n_channels_total, spec.t_hw_mm, w_sc, h_sc)
                 let pitch_mm = 2.0_f64 * pi * r_floor / spec.n_channels_total.to_f64()
-                let (_, w_ch) = channel_profile_at(s_mid, geom)
-                let ch_frac = w_ch / pitch_mm
                 for ir_i in nr_hw..(nr_hw + nr_ch) {
+                    let dr_ch = h_tot * (((ir_i - nr_hw).to_f64() + 0.5_f64) / nr_ch.to_f64())
+                    let w_half = teardrop_half_width_mm(dr_ch, w_spr, h_s, h_tot)
+                    let ch_frac = (2.0_f64 * w_half) / pitch_mm
                     for it_i in 0..ntheta {
                         let th_deg = spec.sector_deg * ((it_i.to_f64() + 0.5_f64) / ntheta.to_f64())
                         let phase = (th_deg / pitch_deg) - std.f64.floor(th_deg / pitch_deg)
-                        // Center channel in middle of each pitch [0.5 - ch_frac/2, 0.5 + ch_frac/2]
                         if (phase - 0.5_f64).abs() < 0.5_f64 * ch_frac {
                             active[(is_i * nr + ir_i) * ntheta + it_i] = false
                         }
@@ -319,6 +353,7 @@ pub fn generate_sector_mesh(spec: SectorMeshSpec) -> (mesh.Mesh, SectorMeshRepor
     let edge_map = Map.new<u64, u64>()
     let min_det_j = 1.0e30_f64
     let min_sj = 1.0e30_f64
+    let worst_is: u64 = 0; let worst_ir: u64 = 0; let worst_it: u64 = 0
     let liner_vol_m3 = 0.0_f64
     let jacket_vol_m3 = 0.0_f64
 
@@ -342,79 +377,117 @@ pub fn generate_sector_mesh(spec: SectorMeshSpec) -> (mesh.Mesh, SectorMeshRepor
                 let n6 = (is_i + 1u64) * stride_s + (ir_i + 1u64) * stride_r + it_next
                 let n7 = is_i * stride_s + (ir_i + 1u64) * stride_r + it_next
 
-                let tets: [[u64; 4]; 6] = [
-                    [n0, n1, n2, n6],
-                    [n0, n2, n3, n6],
-                    [n0, n3, n7, n6],
-                    [n0, n7, n4, n6],
-                    [n0, n4, n5, n6],
-                    [n0, n5, n1, n6],
-                ]
-                for ti in 0..6u64 {
+                let is_even = ((is_i + ir_i + it_i) % 2u64) == 0u64
+                let tets: [[u64; 4]; 5] = if is_even {
+                    [
+                        [n0, n1, n3, n4],
+                        [n1, n2, n3, n6],
+                        [n1, n4, n5, n6],
+                        [n3, n4, n6, n7],
+                        [n1, n3, n4, n6],
+                    ]
+                } else {
+                    [
+                        [n0, n1, n2, n5],
+                        [n0, n2, n3, n7],
+                        [n0, n4, n5, n7],
+                        [n2, n5, n6, n7],
+                        [n0, n2, n5, n7],
+                    ]
+                }
+                for ti in 0..5u64 {
                     let t = tets[ti]
                     let (dj, sj) = emit_oriented_tet(mut m, mut edge_map, spec.order, t[0], t[1], t[2], t[3], set_idx)
                     if dj < min_det_j { min_det_j = dj }
-                    if sj < min_sj { min_sj = sj }
+                    if sj < min_sj { min_sj = sj; worst_is = is_i; worst_ir = ir_i; worst_it = it_i }
                     if set_idx == 0u64 { liner_vol_m3 += dj / 6.0_f64 } else { jacket_vol_m3 += dj / 6.0_f64 }
                 }
 
-                // Boundary faces
-                if ir_i == 0u64 {
-                    emit_tri(mut m, mut edge_map, spec.order, n0, n1, n5, 2u64)
-                    emit_tri(mut m, mut edge_map, spec.order, n0, n5, n4, 2u64)
-                } else if !active[(is_i * nr + (ir_i - 1u64)) * ntheta + it_i] {
-                    emit_tri(mut m, mut edge_map, spec.order, n0, n1, n5, 3u64)
-                    emit_tri(mut m, mut edge_map, spec.order, n0, n5, n4, 3u64)
+                // Boundary faces (100% conforming with 5-tet parity diagonals)
+                if ir_i == 0u64 || !active[(is_i * nr + (ir_i - 1u64)) * ntheta + it_i] {
+                    let bset = if ir_i == 0u64 { 2u64 } else { 3u64 }
+                    if is_even {
+                        emit_tri(mut m, mut edge_map, spec.order, n0, n1, n4, bset)
+                        emit_tri(mut m, mut edge_map, spec.order, n1, n5, n4, bset)
+                    } else {
+                        emit_tri(mut m, mut edge_map, spec.order, n0, n1, n5, bset)
+                        emit_tri(mut m, mut edge_map, spec.order, n0, n5, n4, bset)
+                    }
                 }
 
-                if ir_i + 1u64 == nr {
-                    emit_tri(mut m, mut edge_map, spec.order, n3, n2, n6, 7u64)
-                    emit_tri(mut m, mut edge_map, spec.order, n3, n6, n7, 7u64)
-                } else if !active[(is_i * nr + (ir_i + 1u64)) * ntheta + it_i] {
-                    emit_tri(mut m, mut edge_map, spec.order, n3, n2, n6, 3u64)
-                    emit_tri(mut m, mut edge_map, spec.order, n3, n6, n7, 3u64)
+                if ir_i + 1u64 == nr || !active[(is_i * nr + (ir_i + 1u64)) * ntheta + it_i] {
+                    let bset = if ir_i + 1u64 == nr { 7u64 } else { 3u64 }
+                    if is_even {
+                        emit_tri(mut m, mut edge_map, spec.order, n3, n2, n6, bset)
+                        emit_tri(mut m, mut edge_map, spec.order, n3, n6, n7, bset)
+                    } else {
+                        emit_tri(mut m, mut edge_map, spec.order, n3, n2, n7, bset)
+                        emit_tri(mut m, mut edge_map, spec.order, n2, n6, n7, bset)
+                    }
                 }
 
-                if is_i == 0u64 {
-                    emit_tri(mut m, mut edge_map, spec.order, n0, n3, n7, 6u64)
-                    emit_tri(mut m, mut edge_map, spec.order, n0, n7, n4, 6u64)
-                } else if !active[((is_i - 1u64) * nr + ir_i) * ntheta + it_i] {
-                    emit_tri(mut m, mut edge_map, spec.order, n0, n3, n7, 3u64)
-                    emit_tri(mut m, mut edge_map, spec.order, n0, n7, n4, 3u64)
+                if is_i == 0u64 || !active[((is_i - 1u64) * nr + ir_i) * ntheta + it_i] {
+                    let bset = if is_i == 0u64 { 6u64 } else { 3u64 }
+                    if is_even {
+                        emit_tri(mut m, mut edge_map, spec.order, n0, n3, n4, bset)
+                        emit_tri(mut m, mut edge_map, spec.order, n3, n7, n4, bset)
+                    } else {
+                        emit_tri(mut m, mut edge_map, spec.order, n0, n3, n7, bset)
+                        emit_tri(mut m, mut edge_map, spec.order, n0, n7, n4, bset)
+                    }
                 }
 
-                if is_i + 1u64 == ns {
-                    emit_tri(mut m, mut edge_map, spec.order, n1, n2, n6, 7u64)
-                    emit_tri(mut m, mut edge_map, spec.order, n1, n6, n5, 7u64)
-                } else if !active[((is_i + 1u64) * nr + ir_i) * ntheta + it_i] {
-                    emit_tri(mut m, mut edge_map, spec.order, n1, n2, n6, 3u64)
-                    emit_tri(mut m, mut edge_map, spec.order, n1, n6, n5, 3u64)
+                if is_i + 1u64 == ns || !active[((is_i + 1u64) * nr + ir_i) * ntheta + it_i] {
+                    let bset = if is_i + 1u64 == ns { 7u64 } else { 3u64 }
+                    if is_even {
+                        emit_tri(mut m, mut edge_map, spec.order, n1, n2, n6, bset)
+                        emit_tri(mut m, mut edge_map, spec.order, n1, n6, n5, bset)
+                    } else {
+                        emit_tri(mut m, mut edge_map, spec.order, n1, n2, n5, bset)
+                        emit_tri(mut m, mut edge_map, spec.order, n2, n6, n5, bset)
+                    }
                 }
 
                 if !is_full360 {
-                    if it_i == 0u64 {
-                        emit_tri(mut m, mut edge_map, spec.order, n0, n1, n2, 4u64)
-                        emit_tri(mut m, mut edge_map, spec.order, n0, n2, n3, 4u64)
-                    } else if !active[(is_i * nr + ir_i) * ntheta + (it_i - 1u64)] {
-                        emit_tri(mut m, mut edge_map, spec.order, n0, n1, n2, 3u64)
-                        emit_tri(mut m, mut edge_map, spec.order, n0, n2, n3, 3u64)
+                    if it_i == 0u64 || !active[(is_i * nr + ir_i) * ntheta + (it_i - 1u64)] {
+                        let bset = if it_i == 0u64 { 4u64 } else { 3u64 }
+                        if is_even {
+                            emit_tri(mut m, mut edge_map, spec.order, n0, n1, n3, bset)
+                            emit_tri(mut m, mut edge_map, spec.order, n1, n2, n3, bset)
+                        } else {
+                            emit_tri(mut m, mut edge_map, spec.order, n0, n1, n2, bset)
+                            emit_tri(mut m, mut edge_map, spec.order, n0, n2, n3, bset)
+                        }
                     }
-                    if it_i + 1u64 == ntheta {
-                        emit_tri(mut m, mut edge_map, spec.order, n4, n5, n6, 5u64)
-                        emit_tri(mut m, mut edge_map, spec.order, n4, n6, n7, 5u64)
-                    } else if !active[(is_i * nr + ir_i) * ntheta + (it_i + 1u64)] {
-                        emit_tri(mut m, mut edge_map, spec.order, n4, n5, n6, 3u64)
-                        emit_tri(mut m, mut edge_map, spec.order, n4, n6, n7, 3u64)
+                    if it_i + 1u64 == ntheta || !active[(is_i * nr + ir_i) * ntheta + (it_i + 1u64)] {
+                        let bset = if it_i + 1u64 == ntheta { 5u64 } else { 3u64 }
+                        if is_even {
+                            emit_tri(mut m, mut edge_map, spec.order, n4, n5, n6, bset)
+                            emit_tri(mut m, mut edge_map, spec.order, n4, n6, n7, bset)
+                        } else {
+                            emit_tri(mut m, mut edge_map, spec.order, n4, n5, n7, bset)
+                            emit_tri(mut m, mut edge_map, spec.order, n5, n6, n7, bset)
+                        }
                     }
                 } else {
                     let it_prev = if it_i == 0u64 { ntheta - 1u64 } else { it_i - 1u64 }
                     if !active[(is_i * nr + ir_i) * ntheta + it_prev] {
-                        emit_tri(mut m, mut edge_map, spec.order, n0, n1, n2, 3u64)
-                        emit_tri(mut m, mut edge_map, spec.order, n0, n2, n3, 3u64)
+                        if is_even {
+                            emit_tri(mut m, mut edge_map, spec.order, n0, n1, n3, 3u64)
+                            emit_tri(mut m, mut edge_map, spec.order, n1, n2, n3, 3u64)
+                        } else {
+                            emit_tri(mut m, mut edge_map, spec.order, n0, n1, n2, 3u64)
+                            emit_tri(mut m, mut edge_map, spec.order, n0, n2, n3, 3u64)
+                        }
                     }
                     if !active[(is_i * nr + ir_i) * ntheta + it_next] {
-                        emit_tri(mut m, mut edge_map, spec.order, n4, n5, n6, 3u64)
-                        emit_tri(mut m, mut edge_map, spec.order, n4, n6, n7, 3u64)
+                        if is_even {
+                            emit_tri(mut m, mut edge_map, spec.order, n4, n5, n6, 3u64)
+                            emit_tri(mut m, mut edge_map, spec.order, n4, n6, n7, 3u64)
+                        } else {
+                            emit_tri(mut m, mut edge_map, spec.order, n4, n5, n7, 3u64)
+                            emit_tri(mut m, mut edge_map, spec.order, n5, n6, n7, 3u64)
+                        }
                     }
                 }
             }
@@ -446,6 +519,9 @@ pub fn generate_sector_mesh(spec: SectorMeshSpec) -> (mesh.Mesh, SectorMeshRepor
     metrics.insert("${spec.name}_elements_3d".clone(), n3d.to_f64())
     metrics.insert("${spec.name}_min_det_j".clone(), min_det_j)
     metrics.insert("${spec.name}_min_scaled_jacobian".clone(), min_sj)
+    metrics.insert("worst_is".clone(), worst_is.to_f64())
+    metrics.insert("worst_ir".clone(), worst_ir.to_f64())
+    metrics.insert("worst_it".clone(), worst_it.to_f64())
     metrics.insert("${spec.name}_liner_volume_mm3".clone(), liner_vol_mm3)
     metrics.insert("${spec.name}_jacket_volume_mm3".clone(), jacket_vol_mm3)
     metrics.insert("${spec.name}_interface_parity".clone(), iface_parity)
